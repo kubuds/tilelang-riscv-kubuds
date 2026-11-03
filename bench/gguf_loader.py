@@ -60,7 +60,8 @@ class GGUF:
             self.tensors[name] = (dims, tt, off)
         self.base = (self.f.tell() + 31) // 32 * 32
         self.tokens = self.meta["tokenizer.ggml.tokens"]
-        self.theta = float(self.meta.get("qwen3.rope.freq_base", 10000.0))
+        rk = [k for k in self.meta if k.endswith("rope.freq_base")]
+        self.theta = float(self.meta[rk[0]]) if rk else 10000.0
 
     def read(self, name):
         dims, tt, off = self.tensors[name]
