@@ -31,22 +31,6 @@ static inline vfloat32m2_t vexp_s(vfloat32m2_t x, size_t vl) {
     vint32m2_t e = __riscv_vsll_vx_i32m2(__riscv_vadd_vx_i32m2(ni, 127, vl), 23, vl);
     return __riscv_vfmul_vv_f32m2(p, __riscv_vreinterpret_v_i32m2_f32m2(e), vl);
 }
-static inline vfloat32m4_t vexp_s4(vfloat32m4_t x, size_t vl) {
-    vfloat32m4_t z = __riscv_vfmul_vf_f32m4(x, 0.1275510732f, vl);
-    z = __riscv_vfmax_vf_f32m4(z, -80.0f, vl);
-    vint32m4_t ni = __riscv_vfcvt_x_f_v_i32m4(z, vl);
-    vfloat32m4_t n = __riscv_vfcvt_f_x_v_f32m4(ni, vl);
-    vfloat32m4_t f = __riscv_vfsub_vv_f32m4(z, n, vl);
-    vfloat32m4_t p = __riscv_vfmv_v_f_f32m4(0.0013333558f, vl);
-    p = __riscv_vfmadd_vv_f32m4(p, f, __riscv_vfmv_v_f_f32m4(0.0096181291f, vl), vl);
-    p = __riscv_vfmadd_vv_f32m4(p, f, __riscv_vfmv_v_f_f32m4(0.0555041087f, vl), vl);
-    p = __riscv_vfmadd_vv_f32m4(p, f, __riscv_vfmv_v_f_f32m4(0.2402265070f, vl), vl);
-    p = __riscv_vfmadd_vv_f32m4(p, f, __riscv_vfmv_v_f_f32m4(0.6931471806f, vl), vl);
-    p = __riscv_vfmadd_vv_f32m4(p, f, __riscv_vfmv_v_f_f32m4(1.0f, vl), vl);
-    vint32m4_t e = __riscv_vsll_vx_i32m4(__riscv_vadd_vx_i32m4(ni, 127, vl), 23, vl);
-    return __riscv_vfmul_vv_f32m4(p, __riscv_vreinterpret_v_i32m4_f32m4(e), vl);
-}
-
 // Same 8x8x8 tile dot as qk_block, but Q advances by an explicit stride so one
 // 64-row Q pack can serve all eight 8-row subgroups.
 static inline void qk_block_s(const f16 *q, const f16 *k, long kstride, long qstride, float *s) {
@@ -105,7 +89,6 @@ static void pack_v_fast(const f16 *V, int N, int h, f16 *vt) {
 
 // Pack 64 query rows: layout [kk][row][8], kk = dim/8, 16 KB for HD=128.
 static void pack_q64(const f16 *Q, int N, int h, int q0, f16 *qp) {
-    size_t vl8 = __riscv_vsetvl_e16m1(8);
     for (int kk = 0; kk < 16; kk++)
         for (int r = 0; r < BM64; r++) {
             const f16 *src = Q + ((size_t)h * N + q0 + r) * HD + kk * 8;
@@ -141,12 +124,6 @@ static uint64_t g_prof[4][9];
 #else
 #define TICK(i) do {} while (0)
 #endif
-
-static void copy_k_block(const f16 *kbase, int nkt, f16 *dst) {
-    size_t vlm = __riscv_vsetvl_e16m8(512);
-    for (int kk = 0; kk < 16; kk++)
-        __riscv_vse16_v_f16m8(dst + kk * 512, __riscv_vle16_v_f16m8(kbase + (size_t)kk * nkt * 64, vlm), vlm);
-}
 
 
 static void attn_head2(Wk2 &w, const Args &a, int h) {
