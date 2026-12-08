@@ -241,3 +241,29 @@ the 8 A rows, so m16 (two full 8-row groups per B read) halves the instruction c
 caps at 2x, not the 4x of the raw B-byte reduction; A packing/quantization and the C
 writes are unchanged. An m32 kernel (four 8-row groups) would halve the B bytes again.
 Not integrated into the engine yet; qwen_prefill_fwd still runs the 4-token m4 path.
+
+42. 16-token m16 prefill in qwen_prefill_fwd (2026-12-09, wave 9). With entry 41 fixing
+the probe, qwen_prefill_fwd now batches 16 tokens per GEMM block and runs the m16
+kernel (two full 8-row groups share one B decode) instead of four 4-token m4 passes.
+The decode graph is untouched; the token-by-token reference path still runs qwen_graph_fwd.
+   Code: riscv/qwen_graph.cpp. quantize_pack16() runs four quantize_a_4row_i8 blocks
+(one per 4 rows), packs them with m16_prep and calls m16_gemm. g_qa is sized 4 workers x
+16 rows (a_row*64); the per-worker A16 buffer is (FF/32)*1024+4096 B, 64-byte aligned.
+The qkv and FFN loops step i0 by 16 and tail-pad rows to 16; the lm_head path is unchanged.
+   Measured (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, same process, tlrun, load 5.34; the
+token-by-token path in the same run took 2.95/6.96/18.13/52.98 s):
+TTFT N=128/256/512/1024 = 0.497/0.992/2.017/4.204 s vs wave 7 0.62/1.25/2.54/5.23 s,
+i.e. 1.25x/1.26x/1.26x/1.24x better; speedup vs token-by-token 5.94x/7.02x/8.99x/12.60x.
+Greedy 16 ids identical to the token-by-token path at all four lengths; logit maxdiff
+0.31-0.46 (rel 1.1e-2..2.0e-2), unchanged from wave 7 (int8 activation quantization, not
+the m16 path).
+   Phase split at N=1024: qkv 1088 ms (gemm 578), FFN 2565 (o_proj 279, gate+up 874,
+down 828), attention 550. The down GEMM (K=3072) gains nothing: its A16 is 96 KB per
+worker and is re-read once per 32-column tile (8 tiles), so 768 KB of A traffic dominates
+295 KB of B; gate+up (K=1024, A16 32 KB) is B-dominated and gains 1.3x. The next lever is
+shrinking A16 - half of each 1024-byte k-block is the broadcast row-scale vectors
+(512 B), which could be stored as 16 f32 scales (64 B) and expanded in registers.
+   Tried and rejected: prefetch.r hints for the next B k-block (576/640(s1)) measured
+4.42 s vs 4.24 s without them at N=1024, i.e. neutral-to-negative under load, so they are
+not in the tree. A16 is padded past a 96 KB power-of-two stride to avoid set aliasing;
+that padding was not separately A/B tested.
