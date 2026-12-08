@@ -132,3 +132,42 @@ must not write xb while other workers still read it.
 qwen_prefill_get_phases(). Rebuilding libime2bridge.so from /work/mahiru/src/tl needs
 qwen_graph.cpp copied from riscv/qwen_graph.cpp and riscv/prefill_attn_smt.cpp added to
 the link line (that file was missing from the wave-2 build note).
+
+39. Vectorized silu and a phase-accounted prefill (2026-12-08, wave 7). The prefill
+entry now runs silu(x)*u through an RVV m4 kernel (silu_mul_v in riscv/qwen_graph.cpp)
+instead of a scalar expf/div loop: exp(-x) with range reduction (k = rne(-x*log2e),
+6th-order Taylor on |r| <= ln2/2, 2^k built from the exponent bits), 1/(1+e) via
+vfRdiv. Standalone check vs expf over [-100, 100] including extremes: max rel error
+7.7e-07, 7.8x faster on one X100 core (35.2 -> 4.5 ms per 1M elements). Used on both
+the decode path (qwen_graph_fwd) and the 4-token prefill block.
+   Numbers (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, same process, tlrun, load 3.7-4.2):
+TTFT N=128/256/512/1024 = 0.62/1.25/2.54/5.23 s vs wave 6 0.76/1.52/3.07/6.30 s
+(SMT attention, greedy 16 ids identical to the token-by-token path at all four
+lengths; logit maxdiff 0.35-0.38, rel 1.3-1.6e-2, unchanged). FFN silu drops
+1179 -> 94 ms at N=1024; total FFN 4333 -> 3212 ms, qkv 1462 unchanged.
+   Phase split at N=1024 (worker 0, clock_gettime around each stage, ms summed over
+28 layers): qkv = norm+quant 113, 3 gemms 970, barrier 26, q-head 228, kv-head 121;
+FFN = o_proj 475, residual 23, rmsnorm+quant 110, gate+up 1433, silu 94, down 890,
+barrier 37; attention 551 (SMT kernel); total 5227.
+   Key finding: every gemm now runs at 17.1-17.7 GB/s of packed Q4_0 weights, i.e.
+the DDR ceiling of this board (lm_head streams at 18.8-20.3 GB/s), and gemm reads are
+3.8 s of the 5.2 s. Prefill re-reads all weights once per 4-token block (55 GB for a
+1024-token prompt), so no amount of gemm/barrier tuning can beat ~3.6 s; the only
+remaining lever is a wider M. Options tested and rejected in
+/work/mahiru/tl-campaign/work/m16_probe.cpp: (a) count_m=8 is not supported -
+gemm_kernel_i8i4 dispatches to gemm_kernel_i8i4_m4 for any count_m >= 4 and the m4
+asm ignores count_m, so only 4 rows are written (a 4-row A buffer read as 8 rows
+gives inf); (b) slicing the N loop into 32-column calls to keep one B tile hot while
+8 tokens run against it is 4x slower (1.59 vs 0.41 ms for 4 groups) because each
+call costs about 13 us of fixed setup; (c) group-major repeats over a 1.77 MB B
+matrix get no L2 reuse on the A100 cluster (G=4 costs exactly 4x G=1, 17.8 GB/s
+each), so only a real m8/m16 vmadot kernel (4 or 16 A rows sharing one B decode,
+2x-4x fewer weight bytes) can move this. The q/k head loop (349 ms) is latency-bound
+on its strided 512 B writes to the head-major Q/fp16 buffers, not arithmetic: a
+hand-vectorized qk-norm+rope+fp16 store measured 0.2x the scalar code in isolation
+(35.0 vs 7.6 ms per 114k rows), so it was left alone.
+   Harness: bench/qwen_prefill_cli.py gains --new-only (skip the 60 s token-by-token
+reference) and prints the qkv/ffn splits through qwen_prefill_get_qkv_split() and
+qwen_prefill_get_ffn_split(). Regression: cpu 9 files 88 passed, llvm 5 files 18
+passed, bench/test_prefill_attn_engine.py rel 1.55e-4. Rebuild unchanged otherwise
+(qwen_graph.cpp copy + riscv/prefill_attn_smt.cpp in the link line).

@@ -25,6 +25,8 @@ lib.qwen_prefill_fwd.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_
 lib.qwen_prefill_set_attn.argtypes = [ctypes.c_int]
 lib.qwen_prefill_get_times.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_ulonglong)]
 lib.qwen_prefill_get_phases.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double)]
+lib.qwen_prefill_get_ffn_split.argtypes = [ctypes.POINTER(ctypes.c_double)]
+lib.qwen_prefill_get_qkv_split.argtypes = [ctypes.POINTER(ctypes.c_double)]
 
 LAST = {"attn_ms": 0.0, "tcm": 0, "qkv_ms": 0.0, "ffn_ms": 0.0}
 
@@ -119,6 +121,14 @@ def prefill_new(ids):
     qk = ctypes.c_double(); ff = ctypes.c_double()
     lib.qwen_prefill_get_phases(ctypes.byref(qk), ctypes.byref(ff))
     LAST["qkv_ms"], LAST["ffn_ms"] = qk.value, ff.value
+    if hasattr(lib, "qwen_prefill_get_ffn_split"):
+        fb = (ctypes.c_double * 8)()
+        lib.qwen_prefill_get_ffn_split(fb)
+        LAST["fb"] = list(fb)
+    if hasattr(lib, "qwen_prefill_get_qkv_split"):
+        qb = (ctypes.c_double * 8)()
+        lib.qwen_prefill_get_qkv_split(qb)
+        LAST["qb"] = list(qb)
     return greedy_first(), dt
 
 
@@ -137,6 +147,7 @@ def main():
     ap.add_argument("--ns", default="128,256,512,1024")
     ap.add_argument("--steps", type=int, default=16)
     ap.add_argument("--diag", action="store_true")
+    ap.add_argument("--new-only", action="store_true")
     ap.add_argument("--attn", default="smt", choices=["smt", "blas", "both"])
     args = ap.parse_args()
     print("lib", lib._name, "load", os.getloadavg()[0])
@@ -180,6 +191,16 @@ def main():
     modes = {"smt": [1], "blas": [0], "both": [1, 0]}[args.attn]
     for n in [int(x) for x in args.ns.split(",")]:
         ids = all_ids[:n]
+        if args.new_only:
+            for m in modes:
+                set_attn(m)
+                first_n, t_new = prefill_new(ids)
+                print(f"N={n:4d} {'smt' if m else 'blas'} new {t_new*1e3:8.1f} ms  first {first_n}  "
+                      f"attn {LAST['attn_ms']:7.1f} qkv {LAST['qkv_ms']:8.1f} ffn {LAST['ffn_ms']:8.1f}")
+                qb = LAST.get("qb"); fb = LAST.get("fb")
+                if qb: print(f"  qkv split ms: norm+quant {qb[0]:.0f} gemm {qb[1]:.0f} barrier {qb[2]:.0f} q-head {qb[3]:.0f} kv-head {qb[4]:.0f}")
+                if fb: print(f"  ffn split ms: o_proj {fb[0]:.0f} res {fb[1]:.0f} norm+quant {fb[2]:.0f} gate+up {fb[3]:.0f} silu {fb[4]:.0f} down {fb[5]:.0f} barrier {fb[6]:.0f}")
+            continue
         first_o, t_old = prefill_old(ids)
         lg_old = logits[:VOCAB].copy()
         gen_o = decode(first_o, n, args.steps)
@@ -195,6 +216,14 @@ def main():
                   f"speedup {t_old/t_new:5.2f}x  first {first_o}/{first_n}  "
                   f"ids_match {ok}  attn {LAST["attn_ms"]:7.1f} ms  qkv {LAST['qkv_ms']:8.1f} ffn {LAST['ffn_ms']:8.1f}  "
                   f"logit_maxdiff {d.max():.3e} rel {d.max()/(np.abs(lg_old).max()+1e-9):.2e}  tcm {LAST["tcm"]}")
+            if LAST.get("qb"):
+                qb = LAST["qb"]
+                print(f"  qkv split ms: norm+quant {qb[0]:.0f} gemm {qb[1]:.0f} barrier {qb[2]:.0f} "
+                      f"q-head {qb[3]:.0f} kv-head {qb[4]:.0f}")
+            if LAST.get("fb"):
+                fb = LAST["fb"]
+                print(f"  ffn split ms: o_proj {fb[0]:.0f} res {fb[1]:.0f} norm+quant {fb[2]:.0f} "
+                      f"gate+up {fb[3]:.0f} silu {fb[4]:.0f} down {fb[5]:.0f} barrier {fb[6]:.0f}")
             if not ok:
                 print("  MISMATCH old", [first_o] + gen_o)
                 print("  MISMATCH new", [first_n] + gen_n)
