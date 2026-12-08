@@ -98,3 +98,37 @@ still 3.9x faster than the host SGEMM attention. bench/test_prefill_attn_engine.
 the entry against a numpy reference on random inputs (rel 1.6e-4 at N=128/512); random
 data did not expose the block-max bug, only the real-model probe did, so keep a real-data
 check for any further softmax change.
+
+38. 4-token batch GEMM in the prefill entry (2026-12-08, wave 6). qwen_prefill_fwd now
+runs the qkv phase and the o_proj/FFN phase four tokens at a time through
+spacemit_kernels::ime2::gemm_kernel_i8i4 with count_m=4, fed by quantize_a_4row_i8.
+qwen_graph_fwd (decode) is unchanged and still uses m1. Per worker the A staging is
+4xK floats (was 1xK) and the quantized block is 4 scales + 4 sums + 4x32 int8 (152 B);
+the four spert workers keep their N/4 output-column slice and the C rows are the four
+tokens with ldc=N. Tail blocks (n%4 != 0) stage zero rows for the missing tokens.
+Probe: /work/mahiru/tl-campaign/work/m4_probe.cpp (must run inside a spert stream; the
+IME2 instructions are illegal on the X100 application cores). Synthetic repacked Q4_0
+B, K,N = 1024x2048, 1024x3072, 3072x1024: m4 output is bitwise equal to 4x m1
+(maxabs 0.0) and 2.55x/3.10x/2.94x faster per call over 1.18/1.77/1.77 MB of B.
+   Numbers (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, same process, tlrun, load 3.5-7.3):
+SMT TTFT N=128/256/512/1024 = 0.76/1.52/3.07/6.30 s vs wave 5 1.86/3.72/7.48/15.12 s
+and 3.16/7.46/20.08/62.70 s token-by-token (9.95x at 1024, 2.40x over wave 5). Phase
+split at N=1024: qkv 1.45 s, FFN 4.32 s, attention 0.53 s. Host OpenBLAS attention:
+0.80 s at N=128 and 7.91 s at N=1024.
+   Correctness: greedy 16 ids match the token-by-token path at N=128/256/512/1024
+(16/16 each); n=130/131 (non-multiple-of-4 tails) match as well. Logit maxdiff vs the
+token path stays 0.30-0.49 (rel 1.1-1.8e-2), the same as wave 5: with the OpenBLAS
+attention at N=1 the batch output is bitwise equal to the m1 output (maxdiff 0.0 over
+all logits), so the residual difference is the fp16 K/V rounding in the SMT attention.
+The SMT path at N=1 diverges from the fp32 scalar path after 5 greedy steps with logit
+maxdiff 4.6e-2; that is attention precision, not the batch.
+   Barrier trim tried and reverted: removing the end-of-block barrier in the qkv phase
+(after mapping each worker to the heads inside its own gemm column slice) and fusing the
+o_proj residual into a per-worker row copy raced - a worker read xb columns another
+worker had already updated - and grew the logit maxdiff to 2.4-6.0 with N=256 ids
+diverging, for only 75 ms of qkv time. The barrier version is kept; a future attempt
+must not write xb while other workers still read it.
+   Harness: bench/qwen_prefill_cli.py reports qkv/ffn ms via the new
+qwen_prefill_get_phases(). Rebuilding libime2bridge.so from /work/mahiru/src/tl needs
+qwen_graph.cpp copied from riscv/qwen_graph.cpp and riscv/prefill_attn_smt.cpp added to
+the link line (that file was missing from the wave-2 build note).

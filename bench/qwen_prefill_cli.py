@@ -24,8 +24,9 @@ lib.qwen_graph_fwd.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ct
 lib.qwen_prefill_fwd.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 lib.qwen_prefill_set_attn.argtypes = [ctypes.c_int]
 lib.qwen_prefill_get_times.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_ulonglong)]
+lib.qwen_prefill_get_phases.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double)]
 
-LAST = {"attn_ms": 0.0, "tcm": 0}
+LAST = {"attn_ms": 0.0, "tcm": 0, "qkv_ms": 0.0, "ffn_ms": 0.0}
 
 
 def set_attn(mode):
@@ -115,6 +116,9 @@ def prefill_new(ids):
     lib.qwen_prefill_get_times(ctypes.byref(am), ctypes.byref(tm), ctypes.byref(tc))
     LAST["attn_ms"] = am.value
     LAST["tcm"] = tc.value
+    qk = ctypes.c_double(); ff = ctypes.c_double()
+    lib.qwen_prefill_get_phases(ctypes.byref(qk), ctypes.byref(ff))
+    LAST["qkv_ms"], LAST["ffn_ms"] = qk.value, ff.value
     return greedy_first(), dt
 
 
@@ -189,7 +193,7 @@ def main():
             tag = "smt" if m else "blas"
             print(f"N={n:4d} {tag:4s} old {t_old*1e3:9.1f} ms  new {t_new*1e3:8.1f} ms  "
                   f"speedup {t_old/t_new:5.2f}x  first {first_o}/{first_n}  "
-                  f"ids_match {ok}  attn {LAST["attn_ms"]:7.1f} ms  "
+                  f"ids_match {ok}  attn {LAST["attn_ms"]:7.1f} ms  qkv {LAST['qkv_ms']:8.1f} ffn {LAST['ffn_ms']:8.1f}  "
                   f"logit_maxdiff {d.max():.3e} rel {d.max()/(np.abs(lg_old).max()+1e-9):.2e}  tcm {LAST["tcm"]}")
             if not ok:
                 print("  MISMATCH old", [first_o] + gen_o)

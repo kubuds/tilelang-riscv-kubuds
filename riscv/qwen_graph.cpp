@@ -49,6 +49,12 @@ static float g_xn[4][HID];
 static float g_q[NH * HD], g_k[NKV * HD], g_v[NKV * HD], g_att[NH * HD];
 static float g_g[FF], g_u[FF], g_o[HID], g_d[HID];
 static float g_sc[4][8192];
+// 4-token batch staging (prefill entry only; decode keeps the m1 path)
+static float g_xs[4][4][HID];                 // per-worker 4 input rows
+static float g_q4[4 * NH * HD], g_k4[4 * NKV * HD], g_v4[4 * NKV * HD];
+static float g_o4[4 * HID], g_d4[4 * HID];
+static float g_g4[4 * FF], g_u4[4 * FF];
+static float g_at4[4][4 * NH * HD];           // tail staging for att rows
 static uint8_t * g_qa = nullptr;
 static size_t g_qa_bytes = 0;
 
@@ -93,9 +99,9 @@ extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
     spert::Stream * st = get_stream();
     if (!st) return -1;
     const size_t a_row = (size_t)(FF / 32) * spacemit_kernels::q8_blk_size(32, true);
-    if (a_row * 4 > g_qa_bytes) {
+    if (a_row * 16 > g_qa_bytes) {
         free(g_qa);
-        g_qa_bytes = a_row * 4;
+        g_qa_bytes = a_row * 16;
         g_qa = (uint8_t *)aligned_alloc(64, g_qa_bytes);
     }
 
@@ -235,6 +241,8 @@ static size_t  g_qh_cap = 0, g_kvh_cap = 0;
 static int     g_attn_mode = 1;    // 1 = SMT block attention on A100, 0 = host OpenBLAS
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
+static double  g_qkv_ms = 0.0;
+static double  g_ffn_ms = 0.0;
 static unsigned long long g_attn_tcm = 0;
 static int g_cap_layer = -1;
 static int g_cap_n = 0;
@@ -345,64 +353,79 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             memset(g_qh + ((size_t)h * npad + n) * HD, 0,
                    (size_t)(npad - n) * HD * sizeof(_Float16));
     g_attn_ms = 0.0;
+    g_qkv_ms = 0.0;
+    g_ffn_ms = 0.0;
     const size_t a_row = (size_t)(FF / 32) * spacemit_kernels::q8_blk_size(32, true);
-    if (a_row * 4 > g_qa_bytes) {
+    if (a_row * 16 > g_qa_bytes) {
         free(g_qa);
-        g_qa_bytes = a_row * 4;
+        g_qa_bytes = a_row * 16;
         g_qa = (uint8_t *)aligned_alloc(64, g_qa_bytes);
     }
     openblas_set_num_threads(1);
 
     for (int l = 0; l < NL; ++l) {
         // A. qkv, qk-norm/rope, KV append for all tokens
+        struct timespec tq0, tq1;
+        clock_gettime(CLOCK_MONOTONIC, &tq0);
         auto fa = st->launch(
             spert::Grid{4u},
             [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
                float * xb, float * pq, _Float16 * pqh, _Float16 * pkh, _Float16 * pvh,
                int n, int npad, int l) {
                 const uint32_t ith = ctx->program_id(0);
-                uint8_t * qai = qa + (size_t)ith * a_row;
-                auto gemv_slice = [&](const void * w, const float * xs, float * y, int N, int K) {
+                const size_t a_row4 = a_row * 4;
+                uint8_t * qai = qa + (size_t)ith * a_row4;
+                auto gemv_slice4 = [&](const void * w, float * y, int N, int K) {
                     int per = (N + 3) / 4, n0 = ith * per, n1 = std::min(N, n0 + per);
                     if (n0 >= n1) return;
                     const size_t g = (size_t)(K / 32) * 576;
                     const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
-                    spacemit_kernels::ime2::gemm_kernel_i8i4(32, qai, b, nullptr, y + n0, 1,
+                    spacemit_kernels::ime2::gemm_kernel_i8i4(32, qai, b, nullptr, y + n0, 4,
                                                              (size_t)(n1 - n0), K / 32, N);
                 };
-                for (int i = 0; i < n; ++i) {
-                    const float * x = xb + (size_t)i * HID;
-                    rmsnorm(x, a->an[l], g_xn[ith], HID, 1e-6f);
-                    spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[ith], HID, qai);
-                    gemv_slice(a->wq[l], g_xn[ith], g_q, NH * HD, HID);
-                    gemv_slice(a->wk[l], g_xn[ith], g_k, NKV * HD, HID);
-                    gemv_slice(a->wv[l], g_xn[ith], g_v, NKV * HD, HID);
+                for (int i0 = 0; i0 < n; i0 += 4) {
+                    const int m = std::min(4, n - i0);
+                    for (int mi = 0; mi < 4; ++mi) {
+                        if (mi < m) rmsnorm(xb + (size_t)(i0 + mi) * HID, a->an[l], g_xs[ith][mi], HID, 1e-6f);
+                        else memset(g_xs[ith][mi], 0, HID * sizeof(float));
+                    }
+                    spacemit_kernels::rvv::quantize_a_4row_i8(32, g_xs[ith][0], HID, qai);
+                    gemv_slice4(a->wq[l], g_q4, NH * HD, HID);
+                    gemv_slice4(a->wk[l], g_k4, NKV * HD, HID);
+                    gemv_slice4(a->wv[l], g_v4, NKV * HD, HID);
                     ctx->sync();
                     for (int h = ith; h < NH; h += 4) {
-                        rmsnorm(g_q + h * HD, a->qn[l], g_q + h * HD, HD, 1e-6f);
-                        rope(g_q + h * HD, HD, i, a->cosT, a->sinT);
-                        memcpy(pq + ((size_t)h * n + i) * HD, g_q + h * HD, HD * sizeof(float));
-                        _Float16 * qd = pqh + ((size_t)h * npad + i) * HD;
-                        const float * qs = g_q + h * HD;
-                        for (int d = 0; d < HD; ++d) qd[d] = (_Float16)qs[d];
+                        for (int mi = 0; mi < m; ++mi) {
+                            const int i = i0 + mi;
+                            float * qv = g_q4 + (size_t)mi * (NH * HD) + h * HD;
+                            rmsnorm(qv, a->qn[l], qv, HD, 1e-6f);
+                            rope(qv, HD, i, a->cosT, a->sinT);
+                            memcpy(pq + ((size_t)h * n + i) * HD, qv, HD * sizeof(float));
+                            _Float16 * qd = pqh + ((size_t)h * npad + i) * HD;
+                            for (int d = 0; d < HD; ++d) qd[d] = (_Float16)qv[d];
+                        }
                     }
                     for (int h = ith; h < NKV; h += 4) {
-                        rmsnorm(g_k + h * HD, a->kn[l], g_k + h * HD, HD, 1e-6f);
-                        rope(g_k + h * HD, HD, i, a->cosT, a->sinT);
-                        memcpy(a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD,
-                               g_k + h * HD, HD * sizeof(float));
-                        memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD,
-                               g_v + h * HD, HD * sizeof(float));
-                        _Float16 * kd = pkh + ((size_t)h * npad + i) * HD;
-                        _Float16 * vd = pvh + ((size_t)h * npad + i) * HD;
-                        const float * ks = g_k + h * HD, * vs = g_v + h * HD;
-                        for (int d = 0; d < HD; ++d) { kd[d] = (_Float16)ks[d]; vd[d] = (_Float16)vs[d]; }
+                        for (int mi = 0; mi < m; ++mi) {
+                            const int i = i0 + mi;
+                            float * kv = g_k4 + (size_t)mi * (NKV * HD) + h * HD;
+                            float * vv = g_v4 + (size_t)mi * (NKV * HD) + h * HD;
+                            rmsnorm(kv, a->kn[l], kv, HD, 1e-6f);
+                            rope(kv, HD, i, a->cosT, a->sinT);
+                            memcpy(a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD, kv, HD * sizeof(float));
+                            memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD, vv, HD * sizeof(float));
+                            _Float16 * kd = pkh + ((size_t)h * npad + i) * HD;
+                            _Float16 * vd = pvh + ((size_t)h * npad + i) * HD;
+                            for (int d = 0; d < HD; ++d) { kd[d] = (_Float16)kv[d]; vd[d] = (_Float16)vv[d]; }
+                        }
                     }
                     ctx->sync();
                 }
             },
             &a, g_qa, a_row, xb, g_pq, g_qh, g_kh, g_vh, n, npad, l);
         fa.sync();
+        clock_gettime(CLOCK_MONOTONIC, &tq1);
+        g_qkv_ms += (tq1.tv_sec - tq0.tv_sec) * 1e3 + (tq1.tv_nsec - tq0.tv_nsec) * 1e-6;
 
         // B. blocked causal attention. Default: SMT block matmul on the A100 cluster
         //    (fp16 Q/K/V, same kv cache written above); host OpenBLAS is the reference
@@ -441,13 +464,16 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         }
 
         // C. o_proj + residual + FFN for all tokens; lm_head once on the last layer
+        struct timespec tf0, tf1;
+        clock_gettime(CLOCK_MONOTONIC, &tf0);
         auto fc = st->launch(
             spert::Grid{4u},
             [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
                float * xb, float * pa, int n, int l) {
                 const uint32_t ith = ctx->program_id(0);
-                uint8_t * qai = qa + (size_t)ith * a_row;
-                auto gemv_slice = [&](const void * w, const float * xs, float * y, int N, int K) {
+                const size_t a_row4 = a_row * 4;
+                uint8_t * qai = qa + (size_t)ith * a_row4;
+                auto gemv_slice1 = [&](const void * w, const float * xs, float * y, int N, int K) {
                     int per = (N + 3) / 4, n0 = ith * per, n1 = std::min(N, n0 + per);
                     if (n0 >= n1) return;
                     const size_t g = (size_t)(K / 32) * 576;
@@ -455,42 +481,58 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     spacemit_kernels::ime2::gemm_kernel_i8i4(32, qai, b, nullptr, y + n0, 1,
                                                              (size_t)(n1 - n0), K / 32, N);
                 };
-                for (int i = 0; i < n; ++i) {
-                    float * x = xb + (size_t)i * HID;
-                    const float * att = pa + (size_t)i * NH * HD;
-                    spacemit_kernels::rvv::quantize_a_row_i8(32, att, NH * HD, qai);
-                    gemv_slice(a->wo[l], att, g_o, HID, NH * HD);
-                    ctx->sync();
-                    {
-                        int per = (HID + 3) / 4, n0 = ith * per, n1 = std::min((int)HID, n0 + per);
-                        for (int j = n0; j < n1; ++j) x[j] += g_o[j];
+                auto gemv_slice4 = [&](const void * w, float * y, int N, int K) {
+                    int per = (N + 3) / 4, n0 = ith * per, n1 = std::min(N, n0 + per);
+                    if (n0 >= n1) return;
+                    const size_t g = (size_t)(K / 32) * 576;
+                    const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
+                    spacemit_kernels::ime2::gemm_kernel_i8i4(32, qai, b, nullptr, y + n0, 4,
+                                                             (size_t)(n1 - n0), K / 32, N);
+                };
+                const int per_o = (HID + 3) / 4, o0 = ith * per_o, o1 = std::min((int)HID, o0 + per_o);
+                const int per_f = (FF + 3) / 4, f0 = ith * per_f, f1 = std::min((int)FF, f0 + per_f);
+                for (int i0 = 0; i0 < n; i0 += 4) {
+                    const int m = std::min(4, n - i0);
+                    if (m == 4) {
+                        spacemit_kernels::rvv::quantize_a_4row_i8(32, pa + (size_t)i0 * (NH * HD), NH * HD, qai);
+                    } else {
+                        for (int mi = 0; mi < 4; ++mi) {
+                            if (mi < m) memcpy(g_at4[ith] + (size_t)mi * (NH * HD),
+                                               pa + (size_t)(i0 + mi) * (NH * HD), NH * HD * sizeof(float));
+                            else memset(g_at4[ith] + (size_t)mi * (NH * HD), 0, NH * HD * sizeof(float));
+                        }
+                        spacemit_kernels::rvv::quantize_a_4row_i8(32, g_at4[ith], NH * HD, qai);
                     }
+                    gemv_slice4(a->wo[l], g_o4, HID, NH * HD);
                     ctx->sync();
-                    rmsnorm(x, a->fn[l], g_xn[ith], HID, 1e-6f);
-                    spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[ith], HID, qai);
-                    gemv_slice(a->wg[l], g_xn[ith], g_g, FF, HID);
-                    gemv_slice(a->wu[l], g_xn[ith], g_u, FF, HID);
+                    for (int mi = 0; mi < m; ++mi)
+                        for (int j = o0; j < o1; ++j) xb[(size_t)(i0 + mi) * HID + j] += g_o4[(size_t)mi * HID + j];
                     ctx->sync();
-                    {
-                        int per = (FF + 3) / 4, n0 = ith * per, n1 = std::min((int)FF, n0 + per);
-                        for (int j = n0; j < n1; ++j)
-                            g_g[j] = (g_g[j] / (1.0f + expf(-g_g[j]))) * g_u[j];
-                    }
+                    for (int mi = 0; mi < m; ++mi)
+                        rmsnorm(xb + (size_t)(i0 + mi) * HID, a->fn[l], g_xs[ith][mi], HID, 1e-6f);
+                    for (int mi = m; mi < 4; ++mi) memset(g_xs[ith][mi], 0, HID * sizeof(float));
+                    spacemit_kernels::rvv::quantize_a_4row_i8(32, g_xs[ith][0], HID, qai);
+                    gemv_slice4(a->wg[l], g_g4, FF, HID);
+                    gemv_slice4(a->wu[l], g_u4, FF, HID);
                     ctx->sync();
-                    spacemit_kernels::rvv::quantize_a_row_i8(32, g_g, FF, qai);
-                    gemv_slice(a->wd[l], g_g, g_d, HID, FF);
+                    for (int mi = 0; mi < m; ++mi)
+                        for (int j = f0; j < f1; ++j) {
+                            float gv = g_g4[(size_t)mi * FF + j];
+                            g_g4[(size_t)mi * FF + j] = (gv / (1.0f + expf(-gv))) * g_u4[(size_t)mi * FF + j];
+                        }
                     ctx->sync();
-                    {
-                        int per = (HID + 3) / 4, n0 = ith * per, n1 = std::min((int)HID, n0 + per);
-                        for (int j = n0; j < n1; ++j) x[j] += g_d[j];
-                    }
+                    spacemit_kernels::rvv::quantize_a_4row_i8(32, g_g4, FF, qai);
+                    gemv_slice4(a->wd[l], g_d4, HID, FF);
+                    ctx->sync();
+                    for (int mi = 0; mi < m; ++mi)
+                        for (int j = o0; j < o1; ++j) xb[(size_t)(i0 + mi) * HID + j] += g_d4[(size_t)mi * HID + j];
                     ctx->sync();
                 }
                 if (l == NL - 1) {
                     const float * xl = xb + (size_t)(n - 1) * HID;
                     rmsnorm(xl, a->nf, g_xn[ith], HID, 1e-6f);
                     spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[ith], HID, qai);
-                    gemv_slice(a->lm, g_xn[ith], a->logits, VOCAB, HID);
+                    gemv_slice1(a->lm, g_xn[ith], a->logits, VOCAB, HID);
                     ctx->sync();
                     if (ith == 0) {
                         int best = 0;
@@ -502,6 +544,8 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             },
             &a, g_qa, a_row, xb, g_pa, n, l);
         fc.sync();
+        clock_gettime(CLOCK_MONOTONIC, &tf1);
+        g_ffn_ms += (tf1.tv_sec - tf0.tv_sec) * 1e3 + (tf1.tv_nsec - tf0.tv_nsec) * 1e-6;
     }
     struct timespec tt1;
     clock_gettime(CLOCK_MONOTONIC, &tt1);
@@ -517,6 +561,11 @@ extern "C" void qwen_prefill_get_times(double * attn_ms, double * total_ms,
     if (attn_ms) *attn_ms = qg::g_attn_ms;
     if (total_ms) *total_ms = qg::g_total_ms;
     if (tcm) *tcm = qg::g_attn_tcm;
+}
+
+extern "C" void qwen_prefill_get_phases(double * qkv_ms, double * ffn_ms) {
+    if (qkv_ms) *qkv_ms = qg::g_qkv_ms;
+    if (ffn_ms) *ffn_ms = qg::g_ffn_ms;
 }
 
 extern "C" void * qwen_prefill_stream() { return (void *)qg::get_stream(); }
