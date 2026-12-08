@@ -171,3 +171,52 @@ reference) and prints the qkv/ffn splits through qwen_prefill_get_qkv_split() an
 qwen_prefill_get_ffn_split(). Regression: cpu 9 files 88 passed, llvm 5 files 18
 passed, bench/test_prefill_attn_engine.py rel 1.55e-4. Rebuild unchanged otherwise
 (qwen_graph.cpp copy + riscv/prefill_attn_smt.cpp in the link line).
+
+40. Wider-M IME2 GEMM probe and the m16 kernel attempt (2026-12-08, wave 8). Wave 7 left
+one lever for prefill TTFT: every gemm runs at 17.1-17.7 GB/s, i.e. the DDR ceiling, and
+prefill re-reads all weights once per 4-token block (55 GB for a 1024-token prompt). This
+wave built the infrastructure for a 16-row vmadot kernel and measured it, but the kernel
+is NOT correct yet and is not integrated; the engine is unchanged.
+   ISA facts established by probe (all inside a spert stream; the X100 application cores
+raise SIGILL on IME instructions, and their VLEN is 256 vs the A100's 1024):
+   - smt.vmadot i4 (int32) is 8x8x32, C row-major 8x8 int32 in Vd/Vd+1 (Vd even), A rows
+     are 32 nibbles each (16 B), B columns are 32 nibbles each (16 B, column-major), and A
+     nibble values are sign-extended (a nibble 8 in row 7 reads as -8: 32*(1..7,8) ->
+     32,64,...,224,-256).
+   - This binutils rejects any nonzero offset in vector loads/stores (vle8.v v3,128(a0) is
+     an error); the vendor kernels always advance the base register with addi instead.
+   - EEW > SEW is illegal: vle32.v under vtype e8 has EMUL=4, needs a 4-aligned
+     destination, and silently clobbers the next three registers (this destroyed a
+     constant held in v14). Set e32 before the 32-bit loads and e16/e8 afterwards.
+   - vfwcvt.f.f.v with an odd Vd traps (widening destination occupies two registers and
+     must be 2-aligned). vfwmul.vv with a vector of fp16 1.0 under vtype e16 widens to
+     fp32 and does not trap; use that as the fp16->fp32 conversion.
+   - vnpack4.vv imm2 = 0/1/2/3 interleaves the two sources at 8/16/32/64-element
+     granularity (empirically: imm=1 gives [lo(16 elements) 8 B][hi(16) 8 B] per group),
+     so it cannot produce a pure [all-lo][all-hi] block; the m16 probe packs nibbles with
+     two vrgather.vv (even/odd byte indices) instead, 12 instructions per 128 B.
+   - quantize_a_4row_i8 writes one 4-row block of k_blks*152 B (per k-block: 4 f32 scales,
+     4 i16 negated sums, 4x32 int8), not k_blks*38 per row; sizing the per-worker buffer
+     as a_row*4 instead of a_row*16 corrupts the heap (a crash that looks like a spert bug).
+   - vendor gemm_kernel_i8i4 m4 checked against an independent float reference (dequantize
+     B nibbles to (n-8)*scale, exact int32 dot over the quantized A): maxabs 3.3e-04,
+     |ref|max 1.17, rel 2.8e-04 on K=1024, N=128 random data - the reference path the
+     engine uses is sound at that accuracy.
+   The m16 design: 16 rows split into two 8-row groups; per k-block the group's A is
+   [lo 8 rows][hi 8 rows] u4 (128 B each) plus per-row scale broadcast vectors, one
+   vmadotus.hp (unsigned lo x signed B) and one vmadot.hp (signed hi x signed B) accumulate
+   into the same fp16 8x8 tile with V0 = the 32 column scales and V1 = 16*V0, B nibbles
+   XORed with 0x88 (Q4_0 stores w+8, so XOR 8 gives two's-complement w and removes the
+   zero-point sum correction), then vfwmul-by-1.0 to fp32 and vfmacc with the A scales.
+   Status: with k_blks=1 the kernel matches the vendor m4 path to rel 5.3e-04 (K=32, N=128).
+   At k_blks>=2 it returns ~1e33 garbage, so the k-loop pointer advance or the per-block
+   fp16 tile state is still wrong. On the K=1024, N=3072 FFN shape the (incorrect) kernel
+   runs 0.24 ms vs 0.40 ms for 4x m4 per worker, i.e. 7.5 vs 4.4 GB/s of weight traffic -
+   the B-reuse direction is real but nothing may be quoted until the numerics pass.
+   Files: bench/m16k_probe.cpp (probe + reference + packing), bench/gemm_ref_check.c
+   (vendor m4 vs float reference). Build: g++ -O3 -fopenmp -ffast-math -march=rv64gcv_zfh_
+   zvfh_zba_zbb_zbs_zicbop_zihintpause_zawrs_zicond_zvbb_xsmtvdotii with ime2_kernels.o,
+   rvv_kernels.o, repack.o from /work/mahiru/spine-test/imebuild, -lggml-base -lspert
+   -lopenblas; run inside a spert stream. Next: dump the per-k-block A/B pointers and the
+   fp16 tile for k_blks=2, or restructure the kernel to recompute the A pointers from a
+   single base per k-block.
