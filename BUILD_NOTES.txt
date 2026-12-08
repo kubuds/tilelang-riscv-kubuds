@@ -61,3 +61,40 @@ TileLang v0.1.15 RISC-V build notes (K3)
 35. SMT fp16 block attention prototype (2026-12-08, wave 3). bench/attn_prefill_smt.cpp: causal prefill attention on the A100 cluster using smt.vfwmadot (FP16 x FP16 -> FP32, 8x8x8 tiles), 4 spert workers, BM=8 query rows, BN=64 keys, online softmax, row-limit masking, per-head K/V tile packing. Q/K/V are fp16 head-major, O fp32. Correctness vs the OpenBLAS fp32 reference: rel 1.9e-05..4.0e-05 (maxabs <= 3.1e-04) at N=128/256/512/1024, NH=16, HD=128. Measured instruction throughput of smt.vfwmadot on one A100 core: 1349 M instr/s (691 GMAC/s, 1.38 TFLOPS), so the dot products alone would be ~0.8 ms per layer; the prototype does not reach that. Per layer (NH=16, causal): N=1024 53.1 ms compute + 12.8 ms K/V packing = 65.9 ms; N=512 14.5 + 7.8 = 22.3 ms; N=128 1.44 + 1.5 = 2.95 ms. The blocked OpenBLAS path measures 176 ms/layer in the same process (OMP 8, OPENBLAS_NUM_THREADS=1) and 74.9 ms in the first-wave probe. Per-block cost breakdown (single core, N=1024): QK 1.09 us, scale 0.59, tile-wise max 0.5, exp+narrow 1.0, row sums+rescale ~1.0, PV 2.27, rest overhead; 9.2 us per 64x8x128 block means the kernel is dominated by non-matrix work, not by vfwmadot. Traps found while building: (a) the even Vd pair must both be zeroed before accumulating (clearing v16 under e16/m1 leaves v17 garbage); (b) GCC RVV intrinsics take the read-modify-write operand first, so vfmadd_vv(vd, f, c) computes f*vd+c and clobbers the first argument, and repeated vadd_vx on a cached vector corrupts it; (c) vector loads/stores accept no offsets, and addi reaches only +/-2047, so 2 KB strides need two adds; (d) the causal mask must trigger on kb*BN+BN-1 > q0, not > qmax (rows q0..q0+7 have different limits); (e) PV must offset the packed V^T by the key block (kb*8 key groups) or every block reuses keys 0..63. Next: amortize the per-block overhead (vector row reductions without vrgather, BN=128), cut K/V pack cost (pack_v strided loads are 10x pack_k), then wire it into qwen_prefill_fwd as a per-layer launch.
 
 36. BM=64 TCM block attention (2026-12-08, wave 4). bench/attn_prefill_smt_bm64.cpp reuses the wave-3 smt.vfwmadot kernels but restructures the loop: 64 query rows per task visited key-block-major, so each K/V block is staged in TCM once per (head, key block) for 8 subgroups; O accumulators (32 KB) and the 64-row Q pack (16 KB) also live in TCM (the per-program shared buffer measures 384 KB; base deltas 0x60000). Online softmax uses a block-wide running max (one vfredmax plus a scalar alpha=exp((m_old-m_new)*1/sqrt(HD)); rows share m, which is exact up to fp32 underflow and measured stable), per-lane l accumulation with the row reduction deferred to one rowsum8 per qblock, O rescaled only when the max changes, and pack_v rewritten as a scalar 8x8 transpose: an 8-element vlse16 costs about 145 ns on this core, while the equivalent scalar loop with autovectorization disabled runs the whole head in 0.089 ms (26x). Per layer (NH=16, causal, 4 A100 workers, warm, same process, tlrun): N=128 0.99 ms, 256 2.18, 512 5.31, 1024 14.51, 2048 56.14 (compute only 0.71/1.59/4.28/12.50/49.92) vs wave 3 2.95/6.92/21.18/65.24 (4.3x at 1024). Numerics vs the OpenBLAS fp32 reference: maxabs <= 9.0e-04, rel 1.9e-05..6.1e-05 at N=128..2048, deterministic. Phase shares at N=1024 (9 clock_gettime ticks per subgroup-block): qk 17.6, pv 17.4, epilogue+packq 18.7, exp 17.4, copykv 8.3, max 7.3, alpha 4.5, rescale 4.5, rowsum 4.4 percent. Remaining wall: every 8q x 64k x 128d subgroup-block streams 32 KB through TCM at about 30 GB/s per core, so 2 ms per layer would need a 16-row A tile or 8 cores; the wave-3 Triton reference ran 8 threads. The K pack stays in TCM only when it fits (N=1024: 256 KB; N=2048 falls back to BSS and still passes).
+
+37. SMT block attention in the engine (2026-12-08, wave 5). qwen_prefill_fwd now runs
+attention on the A100 cluster with the wave-4 BM=64 smt.vfwmadot kernel instead of the
+host OpenBLAS SGEMMs. New riscv/prefill_attn_smt.cpp is the engine entry
+tl_prefill_attn_smt(stream, Q, K, V, O, N, NH, nkvg, orow, ohead): Q fp16 head-major
+[NH][N][HD], K/V fp16 head-major by KV head [NKV][N][HD] (query head h reads KV head
+h/nkvg), O fp32 token-major with caller strides, N a multiple of 64. The spert stream is
+passed in from qwen_graph.cpp because one process may hold only one 4-core stream.
+qwen_prefill_fwd pads the prompt to npad = ceil(n/64)*64, stages fp16 Q/K/V in the qkv
+phase (the fp32 Q buffer and the per-layer KV cache are unchanged, so the per-token
+OpenBLAS path stays selectable with qwen_prefill_set_attn(0)), and reports attention time
+through qwen_prefill_get_times. Decode (qwen_graph_fwd) is untouched and resumes at pos=n
+on the same KV. Harness: bench/qwen_prefill_cli.py --attn smt|blas|both; the debug hook
+qwen_prefill_capture(layer) + qwen_prefill_capture_ptrs dumps the fp16 inputs, the fp32 Q
+and the attention output of one layer for offline comparison.
+   Numbers (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, same process, tlrun, load 3.6-4.4):
+TTFT N=128/256/512/1024 = 1.86/3.72/7.48/15.12 s with the SMT path vs 1.91/3.85/7.89/
+16.71 s with host OpenBLAS and 3.36/8.29/22.61/68.09 s token-by-token (4.50x at 1024).
+Attention alone 30.7/71.1/188.0/547.0 ms total (28 layers: 1.1/2.5/6.7/19.5 ms per layer)
+vs 73.3/199.8/601.5/2139.7 ms for the host path (3.9x at 1024).
+   Greedy ids: SMT matches the token-by-token path at N=128/256/512/1024 (16/16) and
+15/16 on a Chinese 300-token prompt where the OpenBLAS blocked path matches 4/16; logit
+maxdiff vs the token path is 0.30-0.49 (rel 1.1-1.8e-2), the same order as the OpenBLAS
+blocked path (0.30-0.67, 1.1-1.2e-2), because int8 activation quantization in the FFN
+amplifies fp32 ordering differences. Exact id equality is not a property of either
+blocked path on every prompt.
+   Critical fix vs the wave-4 bench kernel: the block-wide shared max (one vfredmax for
+the 8-row subgroup) underflows when a row own score max is far below the block max. With
+real layer-0 logits spanning 4..48, exp() drops below the fp16 subnormal range, the P
+tile becomes all zeros and those rows return a zero attention output: layer-0 attention
+differed from the fp32 reference by up to 1.12 (rel 0.32). Restoring the wave-3 per-row
+max inside the BM=64 loop (per-row m and alpha, row reduction still deferred) brings the
+same comparison to max 3.4e-4, rel 8.9e-5. Cost: 19.5 vs 14.5 ms per layer at N=1024,
+still 3.9x faster than the host SGEMM attention. bench/test_prefill_attn_engine.py checks
+the entry against a numpy reference on random inputs (rel 1.6e-4 at N=128/512); random
+data did not expose the block-max bug, only the real-model probe did, so keep a real-data
+check for any further softmax change.

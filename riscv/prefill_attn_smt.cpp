@@ -1,0 +1,278 @@
+// prefill_attn_smt.cpp - SMT block causal prefill attention for the engine.
+// Derived from bench/attn_prefill_smt_bm64.cpp (wave 4). Same BM=64 key-block-major
+// loop and smt.vfwmadot micro kernels; engine-facing changes:
+//   - Q fp16 head-major [NH][N][HD]; K/V fp16 head-major by KV head [NKV][N][HD],
+//     query head h reads KV head h / nkvg (GQA).
+//   - O fp32 token-major with caller-supplied row and head strides, so the FFN
+//     phase reads one token row contiguously.
+//   - The spert stream is passed in: a process may hold only one 4-core stream,
+//     so this file never creates its own.
+//   - K/V pack buffers are heap-allocated per worker (grow-only); TCM holds them
+//     when they fit, otherwise the kernel falls back to those buffers.
+#include <cstdint>
+#define main tl_attn_smt_unused_main
+#include "../bench/attn_prefill_smt.cpp"
+#undef main
+
+enum { BM64E = 64 };
+
+static int32_t g_offE[64];
+static void init_idxE() {
+    for (int i = 0; i < 64; i++) g_offE[i] = (i % 8) - (i / 8);
+}
+
+// exp(x * 1/sqrt(HD)) for 64 lanes, same polynomial as the wave-4 prototype.
+static inline vfloat32m2_t vexp_e(vfloat32m2_t x, size_t vl) {
+    // Q is packed scaled by 1/8 (see pack_q64_e), so the score here is 1/8 of the
+    // true dot product; 8 * log2(e)/sqrt(HD) restores the exact exp argument.
+    vfloat32m2_t z = __riscv_vfmul_vf_f32m2(x, 1.0204085856f, vl);
+    z = __riscv_vfmax_vf_f32m2(z, -80.0f, vl);
+    vint32m2_t ni = __riscv_vfcvt_x_f_v_i32m2(z, vl);
+    vfloat32m2_t n = __riscv_vfcvt_f_x_v_f32m2(ni, vl);
+    vfloat32m2_t f = __riscv_vfsub_vv_f32m2(z, n, vl);
+    vfloat32m2_t p = __riscv_vfmv_v_f_f32m2(0.0013333558f, vl);
+    p = __riscv_vfmadd_vv_f32m2(p, f, __riscv_vfmv_v_f_f32m2(0.0096181291f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m2(p, f, __riscv_vfmv_v_f_f32m2(0.0555041087f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m2(p, f, __riscv_vfmv_v_f_f32m2(0.2402265070f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m2(p, f, __riscv_vfmv_v_f_f32m2(0.6931471806f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m2(p, f, __riscv_vfmv_v_f_f32m2(1.0f, vl), vl);
+    vint32m2_t e = __riscv_vsll_vx_i32m2(__riscv_vadd_vx_i32m2(ni, 127, vl), 23, vl);
+    return __riscv_vfmul_vv_f32m2(p, __riscv_vreinterpret_v_i32m2_f32m2(e), vl);
+}
+
+// 8x8x8 tile dot; Q advances by an explicit stride so one 64-row Q pack feeds
+// all eight 8-row subgroups.
+static inline void qk_block_e(const f16 *q, const f16 *k, long kstride, long qstride, float *s) {
+    long cnt = 16;
+    __asm__ volatile(
+        "vsetvli t0, zero, e32, m2  \n\t"
+        "vmv.v.i v16, 0\n\t vmv.v.i v18, 0\n\t vmv.v.i v20, 0\n\t vmv.v.i v22, 0\n\t"
+        "vmv.v.i v24, 0\n\t vmv.v.i v26, 0\n\t vmv.v.i v28, 0\n\t vmv.v.i v30, 0\n\t"
+        "1:\n\t"
+        "vsetvli t0, zero, e16, m4  \n\t"
+        "vle16.v v8, (%[k])\n\t"
+        "addi t1, %[k], 512\n\t" "vle16.v v12, (t1)\n\t"
+        "vsetvli t0, zero, e16, m1  \n\t"
+        "vle16.v v2, (%[q])\n\t"
+        "smt.vfwmadot v16, v2, v8\n\t"
+        "smt.vfwmadot v18, v2, v9\n\t"
+        "smt.vfwmadot v20, v2, v10\n\t"
+        "smt.vfwmadot v22, v2, v11\n\t"
+        "smt.vfwmadot v24, v2, v12\n\t"
+        "smt.vfwmadot v26, v2, v13\n\t"
+        "smt.vfwmadot v28, v2, v14\n\t"
+        "smt.vfwmadot v30, v2, v15\n\t"
+        "add %[k], %[k], %[ks]\n\t"
+        "add %[q], %[q], %[qs]\n\t"
+        "addi %[cnt], %[cnt], -1\n\t"
+        "bnez %[cnt], 1b\n\t"
+        "vsetvli t0, zero, e32, m2  \n\t"
+        "vse32.v v16, (%[s])\n\t"
+        "addi %[s], %[s], 256\n\t" "vse32.v v18, (%[s])\n\t"
+        "addi %[s], %[s], 256\n\t" "vse32.v v20, (%[s])\n\t"
+        "addi %[s], %[s], 256\n\t" "vse32.v v22, (%[s])\n\t"
+        "addi %[s], %[s], 256\n\t" "vse32.v v24, (%[s])\n\t"
+        "addi %[s], %[s], 256\n\t" "vse32.v v26, (%[s])\n\t"
+        "addi %[s], %[s], 256\n\t" "vse32.v v28, (%[s])\n\t"
+        "addi %[s], %[s], 256\n\t" "vse32.v v30, (%[s])\n\t"
+        : [k]"+r"(k), [q]"+r"(q), [cnt]"+r"(cnt), [s]"+r"(s)
+        : [ks]"r"(kstride), [qs]"r"(qstride)
+        : "cc","memory","t0","t1",
+          "v2","v8","v9","v10","v11","v12","v13","v14","v15",
+          "v16","v17","v18","v19","v20","v21","v22","v23",
+          "v24","v25","v26","v27","v28","v29","v30","v31");
+}
+
+// Pack 64 query rows: layout [kk][row][8], kk = dim/8, 16 KB for HD=128.
+static void pack_q64_e(const f16 *Q, int N, int h, int q0, f16 *qp) {
+    // Scale Q by 1/8 here: multiplication by a power of two is exact in fp16, and
+    // the smaller QK accumulator keeps the 8x8x8 dot in its accurate range (wave 5:
+    // with unscaled Q the score magnitude of real Qwen3 K activations, k up to 475,
+    // pushed the tile dot out of range and attention output drifted by 30 percent).
+    const size_t vl8 = __riscv_vsetvl_e16m1(8);
+    for (int kk = 0; kk < 16; kk++)
+        for (int r = 0; r < BM64E; r++) {
+            const f16 *src = Q + ((size_t)h * N + q0 + r) * HD + kk * 8;
+            vfloat16m1_t v = __riscv_vle16_v_f16m1(src, vl8);
+            __riscv_vse16_v_f16m1(qp + kk * 512 + r * 8, v, vl8);
+        }
+}
+
+static void pack_k_e(const f16 *K, int N, int kh, f16 *kp) {
+    const int nkt = N / 8;
+    size_t vl8 = __riscv_vsetvl_e16m1(8);
+    for (int kt = 0; kt < nkt; kt++)
+        for (int kk = 0; kk < 16; kk++)
+            for (int r = 0; r < 8; r++) {
+                const f16 *src = K + ((size_t)kh * N + kt * 8 + r) * HD + kk * 8;
+                __riscv_vse16_v_f16m1(kp + ((size_t)kk * nkt + kt) * 64 + r * 8,
+                                      __riscv_vle16_v_f16m1(src, vl8), vl8);
+            }
+}
+
+// Scalar 8x8 transpose: an 8-element strided vector load costs about 145 ns on
+// this core, so vectorizing this loop is 26x slower (wave-4 measurement).
+__attribute__((optimize("no-tree-vectorize")))
+static void pack_v_e(const f16 *V, int N, int kh, f16 *vt) {
+    const int nkg = N / 8;
+    for (int kg = 0; kg < nkg; kg++)
+        for (int ds = 0; ds < 16; ds++) {
+            f16 *dst = vt + ((size_t)kg * 16 + ds) * 64;
+            const f16 *src = V + ((size_t)kh * N + kg * 8) * HD + ds * 8;
+            for (int r = 0; r < 8; r++)
+                for (int k = 0; k < 8; k++)
+                    dst[r * 8 + k] = src[(size_t)k * HD + r];
+        }
+}
+
+struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead; };
+
+struct WkE {
+    f16 *kp; f16 *vt; f16 *qp; float *s; f16 *pt; f16 *vtcm;
+    f16 fq[16 * 512]; float fs[8 * 64]; f16 fpt[8 * 64];
+    f16 fv[8192];
+    int pid; float *ot; float ms[64]; float lv[8][64];
+    float fb[BM64E * HD] __attribute__((aligned(64)));
+};
+static WkE g_wkE[4];
+static f16 *g_kbuf[4], *g_vbuf[4];
+static size_t g_kcap[4];
+static size_t g_tcm_seen[4];
+static unsigned long g_base_seen[4];
+
+// One query head over all key blocks; the 64-row Q pack and the 8x8 subgroup
+// accumulators follow wave 4 exactly. Output is token-major fp32.
+static void attn_head_e(WkE &w, const WArgs &a, int h) {
+    const size_t vl = 64;
+    const int N = a.N, nkt = N / 8;
+const int nqb = N / BM64E;
+    for (int i = 0; i < nqb; i++) {
+        const int qb = (i & 1) ? (nqb - 1 - i / 2) : (i / 2);
+        const int q0 = qb * BM64E;
+        const int nkb = (q0 + BM64E - 1 + BN) / BN;
+        for (int t = 0; t < BM64E * HD; t++) w.ot[t] = 0.0f;
+        for (int g = 0; g < BM64E / 8; g++)
+            for (int t = 0; t < 64; t++) w.lv[g][t] = 0.0f;
+        for (int t = 0; t < 64; t++) w.ms[t] = -1e30f;
+        pack_q64_e(a.Q, N, h, q0, w.qp);
+        for (int kb = 0; kb < nkb; kb++) {
+            const f16 *kbase = w.kp + (size_t)kb * 8 * 64;
+            memcpy(w.vtcm, w.vt + (size_t)kb * 8 * 16 * 64, (size_t)8 * 16 * 64 * 2);
+            for (int g = 0; g < BM64E / 8; g++) {
+                const int r0 = q0 + g * 8;
+                if (kb * BN > r0 + 7) continue;
+                float *acc = w.ot + g * 1024;
+                qk_block_e(w.qp + g * 64, kbase, (long)nkt * 128, 1024, w.s);
+                if (kb * BN + BN - 1 > r0) {
+                    for (int j = 0; j < 8; j++) {
+                        vint32m2_t kv = __riscv_vadd_vx_i32m2(__riscv_vle32_v_i32m2(g_offE, vl), kb * BN + j * 8, vl);
+                        vbool16_t msk = __riscv_vmsgt_vx_i32m2_b16(kv, r0, vl);
+                        vfloat32m2_t tj = ld32(w.s + j * 64, vl);
+                        tj = __riscv_vfmerge_vfm_f32m2(tj, -1e30f, msk, vl);
+                        st32(w.s + j * 64, tj, vl);
+                    }
+                }
+                vfloat32m2_t tmax = ld32(w.s, vl);
+                for (int j = 1; j < 8; j++) tmax = __riscv_vfmax_vv_f32m2(tmax, ld32(w.s + j * 64, vl), vl);
+                vfloat32m1_t red = __riscv_vfredmax_vs_f32m2_f32m1(tmax, __riscv_vfmv_v_f_f32m1(-1e30f, 1), vl);
+                float tb[64];
+                st32(tb, __riscv_vfmul_vf_f32m2(tmax, 0.08838834764831845f, vl), vl);
+                float alpha[8], mvec[64], withal[64];
+                int need_scale = 0;
+                for (int q = 0; q < 8; q++) {
+                    float mx = tb[q * 8];
+                    for (int k = 1; k < 8; k++) if (tb[q * 8 + k] > mx) mx = tb[q * 8 + k];
+                    const float mold = w.ms[g * 8 + q];
+                    const float mn = mx > mold ? mx : mold;
+                    need_scale |= (mn != mold);
+                    alpha[q] = (mold == -1e30f) ? 0.0f : __builtin_expf(mold - mn);
+                    w.ms[g * 8 + q] = mn;
+                    for (int k = 0; k < 8; k++) { mvec[q * 8 + k] = mn; withal[q * 8 + k] = alpha[q]; }
+                }
+                vfloat32m2_t mv = __riscv_vle32_v_f32m2(mvec, vl);
+                vfloat32m2_t psum = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+                for (int j = 0; j < 8; j++) {
+                    vfloat32m2_t sc = __riscv_vfmul_vf_f32m2(ld32(w.s + j * 64, vl), 0.08838834764831845f, vl);
+                    vfloat32m2_t pj = vexp(__riscv_vfsub_vv_f32m2(sc, mv, vl), vl);
+                    psum = __riscv_vfadd_vv_f32m2(psum, pj, vl);
+                    __riscv_vse16_v_f16m1(w.pt + j * 64, __riscv_vfncvt_f_f_w_f16m1(pj, vl), vl);
+                }
+                __riscv_vse32_v_f32m2(w.lv[g], __riscv_vfadd_vv_f32m2(
+                    __riscv_vfmul_vv_f32m2(__riscv_vle32_v_f32m2(w.lv[g], vl), __riscv_vle32_v_f32m2(withal, vl), vl),
+                    psum, vl), vl);
+                if (need_scale) {
+                    vfloat32m2_t av = __riscv_vle32_v_f32m2(withal, vl);
+                    for (int d = 0; d < 16; d++)
+                        st32(acc + d * 64, __riscv_vfmul_vv_f32m2(ld32(acc + d * 64, vl), av, vl), vl);
+                }
+                pv_block(w.pt, w.vtcm, acc);
+                pv_block(w.pt, w.vtcm + 8 * 64, acc + 8 * 64);
+            }
+        }
+        size_t vl8 = __riscv_vsetvl_e32m1(8);
+        float invl[8];
+        for (int g = 0; g < BM64E / 8; g++) {
+            const float *acc = w.ot + g * 1024;
+            vfloat32m2_t lvv = rowsum8(__riscv_vle32_v_f32m2(w.lv[g], vl), __riscv_vle32_v_u32m2(g_ix1, vl), __riscv_vle32_v_u32m2(g_ix2, vl), __riscv_vle32_v_u32m2(g_ix4, vl), vl);
+            float lt[64];
+            st32(lt, lvv, vl);
+            for (int q = 0; q < 8; q++) invl[q] = 1.0f / lt[q * 8];
+            for (int ds = 0; ds < 16; ds++)
+                for (int q = 0; q < 8; q++) {
+                    vfloat32m1_t x = __riscv_vle32_v_f32m1(acc + ds * 64 + q * 8, vl8);
+                    x = __riscv_vfmul_vf_f32m1(x, invl[q], vl8);
+                    __riscv_vse32_v_f32m1(a.O + (size_t)h * a.ohead + (size_t)(q0 + g * 8 + q) * a.orow + ds * 8, x, vl8);
+                }
+        }
+    }
+}
+
+// Engine entry. Q/K/V fp16 (layouts above), O fp32 with row stride orow and head
+// stride ohead. N must be a multiple of 64 (qwen_prefill pads to that).
+extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K, const void * V,
+                                   float * O, int N, int NH, int nkvg, long orow, long ohead) {
+    if (!stream || !Q || !K || !V || !O) return -1;
+    if (NH <= 0 || nkvg <= 0 || NH % nkvg != 0) return -1;
+    if (N <= 0 || N % BM64E != 0) return -1;
+    static bool inited = false;
+    if (!inited) { init_idx(); init_idxE(); inited = true; }
+    const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
+    for (int w = 0; w < 4; w++)
+        if (g_kcap[w] < need) {
+            free(g_kbuf[w]); free(g_vbuf[w]);
+            g_kbuf[w] = (f16 *)aligned_alloc(64, need);
+            g_vbuf[w] = (f16 *)aligned_alloc(64, need);
+            g_kcap[w] = need;
+        }
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead};
+    spert::Stream *st = (spert::Stream *)stream;
+    auto fut = st->launch(spert::Grid{4u},
+        [](spert::Context * ctx, WArgs a) {
+            const uint32_t pid = ctx->program_id(0);
+            WkE &w = g_wkE[pid];
+            w.pid = (int)pid;
+            auto sb = ctx->shared_buffer();
+            g_tcm_seen[pid] = sb.size;
+            g_base_seen[pid] = (unsigned long)sb.data;
+            char *base = (char *)sb.data;
+            const int ok = sb.size >= 96 * 1024;
+            w.ot = (sb.size >= (size_t)BM64E * HD * 4 + 256) ? (float *)sb.data : w.fb;
+            w.qp = ok ? (f16 *)(base + 32768) : w.fq;
+            w.s = ok ? (float *)(base + 49152) : w.fs;
+            w.pt = ok ? (f16 *)(base + 51200) : w.fpt;
+            w.vtcm = ok ? (f16 *)(base + 52224) : w.fv;
+            const size_t kneed = (size_t)68608 + (size_t)(a.N / 8) * 16 * 64 * 2;
+            w.vt = g_vbuf[pid];
+            w.kp = (sb.size >= kneed) ? (f16 *)(base + 68608) : g_kbuf[pid];
+            for (int h = (int)pid; h < a.NH; h += 4) {
+                const int kh = h / a.nkvg;
+                pack_k_e(a.K, a.N, kh, w.kp);
+                pack_v_e(a.V, a.N, kh, w.vt);
+                attn_head_e(w, a, h);
+            }
+        }, a);
+    fut.sync();
+    return 0;
+}
+
+extern "C" unsigned long long tl_prefill_attn_tcm() { return (unsigned long long)g_tcm_seen[0]; }

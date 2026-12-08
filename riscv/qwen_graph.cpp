@@ -8,6 +8,8 @@
 #include "ggml-spacemit/repack.h"
 #include "spert.hpp"
 #include <cstdlib>
+#include <cstdio>
+#include <ctime>
 #include <cmath>
 #include <cstring>
 #include <algorithm>
@@ -216,11 +218,28 @@ extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
 // for the last token only. Decode (qwen_graph_fwd) is unchanged and resumes at
 // pos = n. Q is head-major [NH][n][HD] so each SGEMM row block is contiguous.
 // ---------------------------------------------------------------------------
+extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K, const void * V,
+                                   float * O, int N, int NH, int nkvg, long orow, long ohead);
+extern "C" unsigned long long tl_prefill_attn_tcm();
+
 namespace qg {
 
-static float * g_pq = nullptr;   // head-major Q      [NH][n][HD]
-static float * g_pa = nullptr;   // token-major attn  [n][NH*HD]
+static float * g_pq = nullptr;   // head-major Q      [NH][n][HD]   (OpenBLAS path)
+static float * g_pa = nullptr;   // token-major attn  [npad][NH*HD]
 static size_t  g_pq_cap = 0;     // elements per buffer
+static size_t  g_pa_cap = 0;
+static _Float16 * g_qh = nullptr;  // fp16 Q  [NH][npad][HD]  (SMT attention)
+static _Float16 * g_kh = nullptr;  // fp16 K  [NKV][npad][HD]
+static _Float16 * g_vh = nullptr;  // fp16 V  [NKV][npad][HD]
+static size_t  g_qh_cap = 0, g_kvh_cap = 0;
+static int     g_attn_mode = 1;    // 1 = SMT block attention on A100, 0 = host OpenBLAS
+static double  g_attn_ms = 0.0;
+static double  g_total_ms = 0.0;
+static unsigned long long g_attn_tcm = 0;
+static int g_cap_layer = -1;
+static int g_cap_n = 0;
+static _Float16 * g_cap_q = nullptr, * g_cap_k = nullptr, * g_cap_v = nullptr;
+static float * g_cap_o = nullptr, * g_cap_qf = nullptr;
 
 static void prefill_attn(const float * Q, const float * KC, const float * VC, float * O,
                          int n, int maxT, int BM) {
@@ -270,6 +289,8 @@ static void prefill_attn(const float * Q, const float * KC, const float * VC, fl
 extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT) {
     using namespace qg;
     if (n <= 0 || n > maxT) return -2;
+    struct timespec tt0;
+    clock_gettime(CLOCK_MONOTONIC, &tt0);
     Args a{};
     int pi = 0;
     for (int l = 0; l < NL; ++l) {
@@ -294,14 +315,36 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
 
     spert::Stream * st = get_stream();
     if (!st) return -1;
+    const int npad = (n + 63) & ~63;
     const size_t need = (size_t)n * NH * HD;
     if (need > g_pq_cap) {
         free(g_pq);
-        free(g_pa);
         g_pq_cap = need;
         g_pq = (float *)aligned_alloc(64, need * sizeof(float));
-        g_pa = (float *)aligned_alloc(64, need * sizeof(float));
     }
+    const size_t paneed = (size_t)npad * NH * HD;
+    if (paneed > g_pa_cap) {
+        free(g_pa);
+        g_pa_cap = paneed;
+        g_pa = (float *)aligned_alloc(64, paneed * sizeof(float));
+    }
+    const size_t qneed = (size_t)NH * npad * HD, kvneed = (size_t)NKV * npad * HD;
+    if (qneed > g_qh_cap) {
+        free(g_qh);
+        g_qh = (_Float16 *)calloc(qneed, sizeof(_Float16));
+        g_qh_cap = qneed;
+    }
+    if (kvneed > g_kvh_cap) {
+        free(g_kh); free(g_vh);
+        g_kh = (_Float16 *)calloc(kvneed, sizeof(_Float16));
+        g_vh = (_Float16 *)calloc(kvneed, sizeof(_Float16));
+        g_kvh_cap = kvneed;
+    }
+    if (npad > n)
+        for (int h = 0; h < NH; ++h)
+            memset(g_qh + ((size_t)h * npad + n) * HD, 0,
+                   (size_t)(npad - n) * HD * sizeof(_Float16));
+    g_attn_ms = 0.0;
     const size_t a_row = (size_t)(FF / 32) * spacemit_kernels::q8_blk_size(32, true);
     if (a_row * 4 > g_qa_bytes) {
         free(g_qa);
@@ -315,7 +358,8 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         auto fa = st->launch(
             spert::Grid{4u},
             [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
-               float * xb, float * pq, int n, int l) {
+               float * xb, float * pq, _Float16 * pqh, _Float16 * pkh, _Float16 * pvh,
+               int n, int npad, int l) {
                 const uint32_t ith = ctx->program_id(0);
                 uint8_t * qai = qa + (size_t)ith * a_row;
                 auto gemv_slice = [&](const void * w, const float * xs, float * y, int N, int K) {
@@ -338,6 +382,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         rmsnorm(g_q + h * HD, a->qn[l], g_q + h * HD, HD, 1e-6f);
                         rope(g_q + h * HD, HD, i, a->cosT, a->sinT);
                         memcpy(pq + ((size_t)h * n + i) * HD, g_q + h * HD, HD * sizeof(float));
+                        _Float16 * qd = pqh + ((size_t)h * npad + i) * HD;
+                        const float * qs = g_q + h * HD;
+                        for (int d = 0; d < HD; ++d) qd[d] = (_Float16)qs[d];
                     }
                     for (int h = ith; h < NKV; h += 4) {
                         rmsnorm(g_k + h * HD, a->kn[l], g_k + h * HD, HD, 1e-6f);
@@ -346,16 +393,52 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                                g_k + h * HD, HD * sizeof(float));
                         memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD,
                                g_v + h * HD, HD * sizeof(float));
+                        _Float16 * kd = pkh + ((size_t)h * npad + i) * HD;
+                        _Float16 * vd = pvh + ((size_t)h * npad + i) * HD;
+                        const float * ks = g_k + h * HD, * vs = g_v + h * HD;
+                        for (int d = 0; d < HD; ++d) { kd[d] = (_Float16)ks[d]; vd[d] = (_Float16)vs[d]; }
                     }
                     ctx->sync();
                 }
             },
-            &a, g_qa, a_row, xb, g_pq, n, l);
+            &a, g_qa, a_row, xb, g_pq, g_qh, g_kh, g_vh, n, npad, l);
         fa.sync();
 
-        // B. blocked causal attention on the host
-        prefill_attn(g_pq, a.KC + (size_t)l * NKV * maxT * HD,
-                     a.VC + (size_t)l * NKV * maxT * HD, g_pa, n, maxT, 64);
+        // B. blocked causal attention. Default: SMT block matmul on the A100 cluster
+        //    (fp16 Q/K/V, same kv cache written above); host OpenBLAS is the reference
+        //    and fallback path, selected with qwen_prefill_set_attn(0).
+        struct timespec ta0, ta1;
+        clock_gettime(CLOCK_MONOTONIC, &ta0);
+        int arc = -1;
+        if (g_attn_mode == 1)
+            arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+                                      (long)NH * HD, (long)HD);
+        if (arc != 0) {
+            if (g_attn_mode == 1)
+                fprintf(stderr, "prefill_attn: smt rc=%d, falling back to OpenBLAS\n", arc);
+            prefill_attn(g_pq, a.KC + (size_t)l * NKV * maxT * HD,
+                         a.VC + (size_t)l * NKV * maxT * HD, g_pa, n, maxT, 64);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &ta1);
+        g_attn_ms += (ta1.tv_sec - ta0.tv_sec) * 1e3 + (ta1.tv_nsec - ta0.tv_nsec) * 1e-6;
+        if (l == g_cap_layer) {
+            const size_t qn = (size_t)NH * npad * HD, kn = (size_t)NKV * npad * HD;
+            const size_t on = (size_t)npad * NH * HD;
+            if (g_cap_n != npad) {
+                free(g_cap_q); free(g_cap_k); free(g_cap_v); free(g_cap_o); free(g_cap_qf);
+                g_cap_q = (_Float16 *)malloc(qn * 2);
+                g_cap_k = (_Float16 *)malloc(kn * 2);
+                g_cap_v = (_Float16 *)malloc(kn * 2);
+                g_cap_o = (float *)malloc(on * 4);
+                g_cap_qf = (float *)malloc(on * 4);
+                g_cap_n = npad;
+            }
+            memcpy(g_cap_q, g_qh, qn * 2);
+            memcpy(g_cap_k, g_kh, kn * 2);
+            memcpy(g_cap_v, g_vh, kn * 2);
+            memcpy(g_cap_o, g_pa, on * 4);
+            memcpy(g_cap_qf, g_pq, (size_t)n * NH * HD * 4);
+        }
 
         // C. o_proj + residual + FFN for all tokens; lm_head once on the last layer
         auto fc = st->launch(
@@ -420,5 +503,32 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             &a, g_qa, a_row, xb, g_pa, n, l);
         fc.sync();
     }
+    struct timespec tt1;
+    clock_gettime(CLOCK_MONOTONIC, &tt1);
+    g_total_ms = (tt1.tv_sec - tt0.tv_sec) * 1e3 + (tt1.tv_nsec - tt0.tv_nsec) * 1e-6;
+    g_attn_tcm = tl_prefill_attn_tcm();
     return 0;
+}
+
+extern "C" void qwen_prefill_set_attn(int mode) { qg::g_attn_mode = mode ? 1 : 0; }
+
+extern "C" void qwen_prefill_get_times(double * attn_ms, double * total_ms,
+                                       unsigned long long * tcm) {
+    if (attn_ms) *attn_ms = qg::g_attn_ms;
+    if (total_ms) *total_ms = qg::g_total_ms;
+    if (tcm) *tcm = qg::g_attn_tcm;
+}
+
+extern "C" void * qwen_prefill_stream() { return (void *)qg::get_stream(); }
+
+extern "C" void qwen_prefill_capture(int layer) { qg::g_cap_layer = layer; }
+
+extern "C" void qwen_prefill_capture_ptrs(void ** q, void ** k, void ** v, void ** o,
+                                          void ** qf, int * npad) {
+    if (q) *q = qg::g_cap_q;
+    if (k) *k = qg::g_cap_k;
+    if (v) *v = qg::g_cap_v;
+    if (o) *o = qg::g_cap_o;
+    if (qf) *qf = qg::g_cap_qf;
+    if (npad) *npad = qg::g_cap_n;
 }

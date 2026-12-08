@@ -22,6 +22,14 @@ lib = ctypes.CDLL(os.environ.get("QWEN_LIB", "/work/mahiru/src/tl/libime2bridge.
 lib.ime2_repack_q4.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 lib.qwen_graph_fwd.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_int]
 lib.qwen_prefill_fwd.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+lib.qwen_prefill_set_attn.argtypes = [ctypes.c_int]
+lib.qwen_prefill_get_times.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_ulonglong)]
+
+LAST = {"attn_ms": 0.0, "tcm": 0}
+
+
+def set_attn(mode):
+    lib.qwen_prefill_set_attn(mode)
 
 g = GGUF(MODEL)
 bpe = QwenBPE(g.tokens, g.meta["tokenizer.ggml.merges"])
@@ -103,6 +111,10 @@ def prefill_new(ids):
     rc = lib.qwen_prefill_fwd(arr, xb.ctypes.data, n, MAXT)
     dt = time.perf_counter() - t0
     assert rc == 0, rc
+    am = ctypes.c_double(); tm = ctypes.c_double(); tc = ctypes.c_ulonglong()
+    lib.qwen_prefill_get_times(ctypes.byref(am), ctypes.byref(tm), ctypes.byref(tc))
+    LAST["attn_ms"] = am.value
+    LAST["tcm"] = tc.value
     return greedy_first(), dt
 
 
@@ -121,6 +133,7 @@ def main():
     ap.add_argument("--ns", default="128,256,512,1024")
     ap.add_argument("--steps", type=int, default=16)
     ap.add_argument("--diag", action="store_true")
+    ap.add_argument("--attn", default="smt", choices=["smt", "blas", "both"])
     args = ap.parse_args()
     print("lib", lib._name, "load", os.getloadavg()[0])
     text = ("The history of computing is a long story of ideas that became machines. "
@@ -131,8 +144,10 @@ def main():
     assert len(all_ids) >= max(int(x) for x in args.ns.split(","))
 
     warm = all_ids[:8]
+    set_attn(0 if args.attn == "blas" else 1)
     prefill_old(warm)
     prefill_new(warm)
+    print("attn modes", args.attn)
 
     if args.diag:
         n = max(int(x) for x in args.ns.split(","))
@@ -158,23 +173,27 @@ def main():
               f"norm {np.abs(ho).max():.2f}  top2gap old {gap(la)[0]:.3f} new {gap(lc)[0]:.3f} ids {gap(la)[1]}/{gap(lc)[1]}")
         return
 
+    modes = {"smt": [1], "blas": [0], "both": [1, 0]}[args.attn]
     for n in [int(x) for x in args.ns.split(",")]:
         ids = all_ids[:n]
         first_o, t_old = prefill_old(ids)
         lg_old = logits[:VOCAB].copy()
         gen_o = decode(first_o, n, args.steps)
-        first_n, t_new = prefill_new(ids)
-        lg_new = logits[:VOCAB].copy()
-        gen_n = decode(first_n, n, args.steps)
-        d = np.abs(lg_old - lg_new)
-        ok = (first_o == first_n) and (gen_o == gen_n)
-        print(f"N={n:4d} old {t_old*1e3:9.1f} ms  new {t_new*1e3:8.1f} ms  "
-              f"speedup {t_old/t_new:5.2f}x  first {first_o}/{first_n}  "
-              f"ids_match {ok}  gen_old {gen_o[:4]} gen_new {gen_n[:4]}  "
-              f"logit_maxdiff {d.max():.3e} rel {d.max()/(np.abs(lg_old).max()+1e-9):.2e}")
-        if not ok:
-            print("  MISMATCH old", [first_o] + gen_o)
-            print("  MISMATCH new", [first_n] + gen_n)
+        for m in modes:
+            set_attn(m)
+            first_n, t_new = prefill_new(ids)
+            lg_new = logits[:VOCAB].copy()
+            gen_n = decode(first_n, n, args.steps)
+            d = np.abs(lg_old - lg_new)
+            ok = (first_o == first_n) and (gen_o == gen_n)
+            tag = "smt" if m else "blas"
+            print(f"N={n:4d} {tag:4s} old {t_old*1e3:9.1f} ms  new {t_new*1e3:8.1f} ms  "
+                  f"speedup {t_old/t_new:5.2f}x  first {first_o}/{first_n}  "
+                  f"ids_match {ok}  attn {LAST["attn_ms"]:7.1f} ms  "
+                  f"logit_maxdiff {d.max():.3e} rel {d.max()/(np.abs(lg_old).max()+1e-9):.2e}  tcm {LAST["tcm"]}")
+            if not ok:
+                print("  MISMATCH old", [first_o] + gen_o)
+                print("  MISMATCH new", [first_n] + gen_n)
 
 
 if __name__ == "__main__":
