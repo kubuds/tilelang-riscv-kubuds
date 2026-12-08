@@ -267,3 +267,33 @@ shrinking A16 - half of each 1024-byte k-block is the broadcast row-scale vector
 4.42 s vs 4.24 s without them at N=1024, i.e. neutral-to-negative under load, so they are
 not in the tree. A16 is padded past a 96 KB power-of-two stride to avoid set aliasing;
 that padding was not separately A/B tested.
+
+43. A16 in per-program TCM for the m16 prefill GEMMs (2026-12-09, wave 10). The m16 kernel
+re-reads its packed A16 once per 32-column tile (8 times for the K=3072 down GEMV), so the
+wave-9 note proposed shrinking A16. Two probes came first: bench/m16k_probe.cpp mode 2 (A16
+in ctx->shared_buffer(), 384 KB measured) is byte-identical and gives 0.238 -> 0.223 ms
+(K=1024, N=3072) and 0.220 -> 0.200 ms (K=3072, N=1024), 6-10%. qwen_prefill_fwd now takes
+A16 from shared_buffer() when it fits (pick_a16(), 96 KB needed for K=3072, fallback to the
+static g_a16 when TCM is smaller); the q8 staging stays global, the decode graph is untouched.
+   Measured (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, same process, tlrun; baseline and new .so
+in separate runs, load 3.5 and 7.0; the token-by-token path took 2.95/6.96/18.13/52.89 s in
+the same runs): TTFT N=128/256/512/1024 = 466/934/1909/3956 ms vs 496/993/2034/4202 ms for
+the wave-9 .so, i.e. 1.06x at every length; greedy 16 ids identical at all four lengths and
+the logit maxdiff vs the token-by-token path unchanged (0.38 at N=1024). Phase split at
+N=1024: qkv gemm 583 -> 552, o_proj 279 -> 252, gate+up 887 -> 830, down 818 -> 730.
+   Why only 6%: bench/vrate.cpp measures smt.vmadot (8x8x32) at 5.56 ns in one dependent
+chain and 3.33 ns with two independent destinations (615 GMAC/s per core), while the GEMM
+spends about 34 ns per 8x8 tile per k-block, i.e. ~8 instructions per tile-k-block at ~4 ns
+each. Three controls pin the limit to the instruction stream, not memory and not the fold:
+removing both vfmacc fold lines (nofold) gives 0.223 -> 0.218 ms (2%), aliasing every B tile
+to one 576-byte block (BALIAS, L1-hot) leaves 0.238 ms unchanged, and A16 in TCM buys 6-10%.
+A wider M does not help either: vmadot is already 8 rows, so m32 would not reduce the vmadot
+count, and the wave-9 B-byte argument is moot because B streaming is not the limit.
+   Next lever: amortize the per-tile zero/widen/fold over 4 k-blocks by quantizing A with one
+scale per 128 elements (A is our activation; the per-32 B scales stay as they are): about 14
+instructions per 4 k-blocks per tile instead of 32, an estimated 2x on the GEMM phase
+(2.56 s -> ~1.3 s, TTFT ~2.9 s); the accuracy cost of the coarser A block must be measured.
+   Build: libime2bridge.so from /work/mahiru/src/tl (qwen_graph.cpp copy + ds1b_graph.cpp +
+ime2_bridge.cpp + riscv/prefill_attn_smt.cpp + tl_gen_add.o + ime2_kernels.o/rvv_kernels.o/
+repack.o, -lggml-base -lspert -lopenblas); libime2bridge.w10.so was smoke-tested before it
+replaced the wave-9 .so.

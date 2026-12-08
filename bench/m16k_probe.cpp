@@ -1,4 +1,6 @@
 // m16k_probe.cpp - 16-token Q4_0 GEMM on the A100 cluster (wave 8)
+// wave 10 adds mode 2: the same m16 kernel with A16 staged in the per-program TCM
+// (ctx->shared_buffer(), 384 KB); mode 1 keeps the global A16 for comparison.
 //
 // A: 16 int8 rows from four quantize_a_4row_i8 blocks, repacked per 8-row group
 //    per k-block into [lo 8 rows][hi 8 rows] u4 (128 B each, 32 nibbles per row)
@@ -30,6 +32,7 @@ static float frand() { rng = rng * 1664525u + 1013904223u; return (rng >> 8) * (
 static _Float16 c16v = (_Float16)16.0f;
 static _Float16 c1v[64];
 static uint8_t c88[128];
+static size_t g_sb[4];
 
 static inline void pack128(const uint8_t * src, uint8_t * dlo, uint8_t * dhi) {
     size_t vl = __riscv_vsetvl_e8m1(128);
@@ -193,6 +196,7 @@ struct P {
     uint8_t * a16[4];   // per-worker packed u4
     float * C;
     float * Cref;
+    float * C2;
     float * tms;        // [0]=ref [1]=m16
     int K, N, kb, nblk;
 };
@@ -227,6 +231,7 @@ int main(int argc, char ** argv) {
     p.B = B; p.A = A; p.K = K; p.N = N; p.kb = kb; p.nblk = nblk;
     p.C = (float *)aligned_alloc(64, (size_t)16 * N * 4);
     p.Cref = (float *)aligned_alloc(64, (size_t)16 * N * 4);
+    p.C2 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
     p.tms = (float *)aligned_alloc(64, 64);
 
     spert::StreamConfig c; c.n_cores = 4;
@@ -247,6 +252,14 @@ int main(int argc, char ** argv) {
                 }
                 if (getenv("QUANTONLY")) return;
                 prep16(q8, p->a16[ith], p->kb);
+                uint8_t * a16p = p->a16[ith];
+                if (mode == 2) {
+                    auto sb = ctx->shared_buffer();
+                    g_sb[ith] = sb.size;
+                    if (sb.size < (size_t)p->kb * 1024) return;
+                    memcpy(sb.data, p->a16[ith], (size_t)p->kb * 1024);
+                    a16p = (uint8_t *)sb.data;
+                }
                 if (getenv("PREPONLY")) return;
                 if (!getenv("NOSYNC")) ctx->sync();
                 double t0 = now_ms();
@@ -257,7 +270,7 @@ int main(int argc, char ** argv) {
                                                p->Cref + (size_t)g * 4 * p->N + n0, 4,
                                                (size_t)(n1 - n0), p->kb, p->N);
                 } else {
-                    gemm16(p->a16[ith], p->B + (size_t)(n0 / 32) * p->kb * 576, p->C + n0, (size_t)(n1 - n0), p->kb, p->N);
+                    gemm16(a16p, p->B + (size_t)(n0 / 32) * p->kb * 576, (mode == 2 ? p->C2 : p->C) + n0, (size_t)(n1 - n0), p->kb, p->N);
                 }
                 double t1 = now_ms();
                 if (ith == 0) p->tms[mode] = (float)(t1 - t0);
@@ -266,27 +279,30 @@ int main(int argc, char ** argv) {
         return fut.sync();
     };
 
-    memset(p.C, 0, (size_t)16 * N * 4); memset(p.Cref, 0, (size_t)16 * N * 4);
-    run(0); if (!getenv("ONLYREF")) run(1);
+    memset(p.C, 0, (size_t)16 * N * 4); memset(p.Cref, 0, (size_t)16 * N * 4); memset(p.C2, 0, (size_t)16 * N * 4);
+    run(0); if (!getenv("ONLYREF")) { run(1); run(2); }
     double md = 0, mc = 0;
     for (size_t i = 0; i < (size_t)16 * N; ++i) {
         md = std::max(md, fabs((double)p.Cref[i] - p.C[i]));
         mc = std::max(mc, fabs((double)p.Cref[i]));
     }
     printf("K=%d N=%d  maxabs %.3e  |C|max %.2f  rel %.2e\n", K, N, md, mc, md / (mc + 1e-9));
+    double m2 = 0;
+    for (size_t i = 0; i < (size_t)16 * N; ++i) m2 = std::max(m2, fabs((double)p.Cref[i] - p.C2[i]));
+    printf("  tcm  maxabs %.3e  rel %.2e   sb_size %zu\n", m2, m2 / (mc + 1e-9), g_sb[0]);
     for (int i = 0; i < 4; ++i) printf("  C[%d] %.4f  Cref[%d] %.4f\n", i, p.C[i], i, p.Cref[i]);
     { float * va = (float *)(p.a16[0] + (size_t)p.kb * 512); printf("  va0 %.6f %.6f %.6f  va_g1 %.6f  lo0 %02x %02x\n", va[0], va[1], va[8], va[32], p.a16[0][0], p.a16[0][1]); }
 
-    double best[2] = {1e30, 1e30};
+    double best[3] = {1e30, 1e30, 1e30};
     for (int r = 0; r < reps + 1; ++r) {
-        for (int mode = 0; mode < (getenv("ONLYREF") ? 1 : 2); ++mode) {
+        for (int mode = 0; mode < (getenv("ONLYREF") ? 1 : 3); ++mode) {
             p.tms[mode] = 0;
             run(mode);
             if (r > 0) best[mode] = std::min(best[mode], (double)p.tms[mode]);
         }
     }
-    printf("B %.2f MB  m4x4 %.3f ms  m16 %.3f ms  speedup %.2fx  (GB/s: %.1f -> %.1f)\n",
-           b_bytes / 1e6, best[0], best[1], best[0] / best[1],
-           b_bytes / (best[0] * 1e6), b_bytes / (best[1] * 1e6));
+    printf("B %.2f MB  m4x4 %.3f ms  m16 %.3f ms  m16tcm %.3f ms  speedup %.2fx -> %.2fx  (GB/s: %.1f -> %.1f -> %.1f)\n",
+           b_bytes / 1e6, best[0], best[1], best[2], best[0] / best[1], best[0] / best[2],
+           b_bytes / (best[0] * 1e6), b_bytes / (best[1] * 1e6), b_bytes / (best[2] * 1e6));
     return 0;
 }

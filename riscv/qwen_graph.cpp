@@ -274,6 +274,14 @@ static void m16_init_consts() {
     done = true;
 }
 
+// wave 10: A16 can live in the per-program TCM (shared_buffer) when it fits;
+// the m16 GEMM re-reads it once per 32-column tile, so this keeps that traffic
+// off the global path. Falls back to the static buffer when TCM is too small.
+static inline uint8_t * pick_a16(spert::Context * ctx, uint32_t ith, size_t need) {
+    auto sb = ctx->shared_buffer();
+    if (sb.data && sb.size >= need) return (uint8_t *)sb.data;
+    return g_a16[ith];
+}
 static inline void quantize_pack16(const float * a, int K, uint8_t * qa, uint8_t * a16) {
     const int kb = K / 32;
     const size_t qstride = (size_t)kb * 4 * spacemit_kernels::q8_blk_size(32, true);
@@ -621,13 +629,13 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         if (mi < m) rmsnorm(xb + (size_t)(i0 + mi) * HID, a->an[l], g_xs[ith][mi], HID, 1e-6f);
                         else memset(g_xs[ith][mi], 0, HID * sizeof(float));
                     }
-                    quantize_pack16(g_xs[ith][0], HID, qai, g_a16[ith]);
+                    quantize_pack16(g_xs[ith][0], HID, qai, pick_a16(ctx, ith, (size_t)(FF / 32) * 1024));
                     double t1 = now_ms();
                     if (ith == 0) g_qb[0] += t1 - t0;
                     t0 = now_ms();
-                    gemm16_slice(a->wq[l], g_a16[ith], g_q4, NH * HD, HID);
-                    gemm16_slice(a->wk[l], g_a16[ith], g_k4, NKV * HD, HID);
-                    gemm16_slice(a->wv[l], g_a16[ith], g_v4, NKV * HD, HID);
+                    gemm16_slice(a->wq[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_q4, NH * HD, HID);
+                    gemm16_slice(a->wk[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_k4, NKV * HD, HID);
+                    gemm16_slice(a->wv[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_v4, NKV * HD, HID);
                     t1 = now_ms();
                     if (ith == 0) g_qb[1] += t1 - t0;
                     t0 = now_ms();
@@ -742,17 +750,17 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                                 for (int i0 = 0; i0 < n; i0 += 16) {
                     const int m = std::min(16, n - i0);
                     if (m == 16) {
-                        quantize_pack16(pa + (size_t)i0 * (NH * HD), NH * HD, qai, g_a16[ith]);
+                        quantize_pack16(pa + (size_t)i0 * (NH * HD), NH * HD, qai, pick_a16(ctx, ith, (size_t)(FF / 32) * 1024));
                     } else {
                         for (int mi = 0; mi < 16; ++mi) {
                             if (mi < m) memcpy(g_at4[ith] + (size_t)mi * (NH * HD),
                                                pa + (size_t)(i0 + mi) * (NH * HD), NH * HD * sizeof(float));
                             else memset(g_at4[ith] + (size_t)mi * (NH * HD), 0, NH * HD * sizeof(float));
                         }
-                        quantize_pack16(g_at4[ith], NH * HD, qai, g_a16[ith]);
+                        quantize_pack16(g_at4[ith], NH * HD, qai, pick_a16(ctx, ith, (size_t)(FF / 32) * 1024));
                     }
                     double t0 = now_ms();
-                    gemm16_slice(a->wo[l], g_a16[ith], g_o4, HID, NH * HD);
+                    gemm16_slice(a->wo[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_o4, HID, NH * HD);
                     double t1 = now_ms();
                     if (ith == 0) g_fb[0] += t1 - t0;
                     ctx->sync();
@@ -767,12 +775,12 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         if (mi < m) rmsnorm(xb + (size_t)(i0 + mi) * HID, a->fn[l], g_xs[ith][mi], HID, 1e-6f);
                         else memset(g_xs[ith][mi], 0, HID * sizeof(float));
                     }
-                    quantize_pack16(g_xs[ith][0], HID, qai, g_a16[ith]);
+                    quantize_pack16(g_xs[ith][0], HID, qai, pick_a16(ctx, ith, (size_t)(FF / 32) * 1024));
                     t1 = now_ms();
                     if (ith == 0) g_fb[2] += t1 - t0;
                     t0 = now_ms();
-                    gemm16_slice(a->wg[l], g_a16[ith], g_g4, FF, HID);
-                    gemm16_slice(a->wu[l], g_a16[ith], g_u4, FF, HID);
+                    gemm16_slice(a->wg[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_g4, FF, HID);
+                    gemm16_slice(a->wu[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_u4, FF, HID);
                     t1 = now_ms();
                     if (ith == 0) g_fb[3] += t1 - t0;
                     t0 = now_ms();
@@ -789,8 +797,8 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     t1 = now_ms();
                     if (ith == 0) g_fb[6] += t1 - t0;
                     t0 = now_ms();
-                    quantize_pack16(g_g4, FF, qai, g_a16[ith]);
-                    gemm16_slice(a->wd[l], g_a16[ith], g_d4, HID, FF);
+                    quantize_pack16(g_g4, FF, qai, pick_a16(ctx, ith, (size_t)(FF / 32) * 1024));
+                    gemm16_slice(a->wd[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_d4, HID, FF);
                     t1 = now_ms();
                     if (ith == 0) g_fb[5] += t1 - t0;
                     t0 = now_ms();
