@@ -220,3 +220,24 @@ raise SIGILL on IME instructions, and their VLEN is 256 vs the A100's 1024):
    -lopenblas; run inside a spert stream. Next: dump the per-k-block A/B pointers and the
    fp16 tile for k_blks=2, or restructure the kernel to recompute the A pointers from a
    single base per k-block.
+
+
+41. m16 vmadot probe k-block stride fix (2026-12-09, wave 9). The wave-8 m16 kernel was
+correct for k_blks=1 but returned ~1e33 for k_blks>=2. Root cause: prep16 used
+q8_blk_size(32, true) = 38 B as the per-k-block stride, but quantize_a_4row_i8 writes
+4*38 = 152 B per k-block for a 4-row group (4 scales + 4 sums + 4x32 int8). At k_blks=1
+the stride is only used at offset 0, so it passed; at k_blks>=2 block 1 was packed from
+38 bytes into block 0 and the per-row scales came from int8 data (~1e33).
+   Fix: const size_t blk = 4 * q8_blk_size(32, true);  (bench/m16k_probe.cpp only).
+   Validation (random A and B, vs the vendor m4 path on the same quantized A):
+K=64/128/1024/3072, N=128/1024/3072/4096 all pass; maxabs 3.6e-4..1.8e-3,
+rel 3.5e-4..5.3e-4 (the vendor m4 itself is 2.8e-4 from a float reference, gemm_ref_check).
+   Speed (same process, 4 workers, per-worker N/4, load 4.4-7.2 with a FlagGems pytest
+in the background): K=1024 N=3072 0.409 -> 0.239 ms (1.71x, 4.3 -> 7.4 GB/s);
+K=3072 N=1024 0.452 -> 0.233 (1.94x, 3.9 -> 7.6); K=1024 N=4096 0.534 -> 0.319 (1.68x);
+K=1024 N=128 0.017 -> 0.009 (1.89x). Correctness repeated 3x per shape, deterministic.
+   Ceiling: smt.vmadot is an 8-row instruction and the vendor m4 kernel fills only 4 of
+the 8 A rows, so m16 (two full 8-row groups per B read) halves the instruction count and
+caps at 2x, not the 4x of the raw B-byte reduction; A packing/quantization and the C
+writes are unchanged. An m32 kernel (four 8-row groups) would halve the B bytes again.
+Not integrated into the engine yet; qwen_prefill_fwd still runs the 4-token m4 path.

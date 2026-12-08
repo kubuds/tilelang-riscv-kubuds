@@ -52,7 +52,7 @@ static inline void pack128(const uint8_t * src, uint8_t * dlo, uint8_t * dhi) {
 // q8[4]: four 4-row blocks, each k_blks*152 B.
 // out per k-block (1024 B): lo g0 | lo g1 | hi g0 | hi g1 | va g0 lo | va g0 hi | va g1 lo | va g1 hi
 static void prep16(const uint8_t * q8[4], uint8_t * out, int k_blks) {
-    const size_t blk = q8_blk_size(32, true);   // 152
+    const size_t blk = 4 * q8_blk_size(32, true);   // 152 per k-block of a 4-row group
     for (int kb = 0; kb < k_blks; ++kb) {
         for (int g = 0; g < 2; ++g) {
             uint8_t * lo_base = out + (size_t)kb * 256;
