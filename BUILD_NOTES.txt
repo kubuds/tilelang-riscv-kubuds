@@ -476,6 +476,6 @@ token in the same session 2.94/6.94/18.14/53.19 s): TTFT N=128/256/512/1024 =
 token-by-token 8.97x/10.62x/13.73x/19.25x; greedy 16 ids identical to the token-by-token
 path at all four lengths (first token 6551/6777/2613/311), logit maxdiff 0.54-0.94 (same
 class as waves 11-15).
-   Regression: cpu atomic + vec 27 passed, llvm atomic 3 passed (per file, TL_PRELOAD=1).
+   Regression: full per-file suite cpu 9 files 88 passed, llvm 5 files 18 passed (TL_PRELOAD=1); the subset during development was 27+3.
    Build: same libime2bridge line as wave 10 with tilelang-0.1.15/riscv/prefill_attn_smt.cpp;
    product built as libime2bridge.w16.so and smoke-tested before replacing.
