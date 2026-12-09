@@ -431,3 +431,28 @@ so the fault is in the copy/use plumbing, not the kernel transform; shelved.
    eight vmadot instructions (j0 149.48 vs 144.63), while the shipped kernel matches exactly
    (144.6250). The vendor smt.vfwmadot changes behaviour in the new register pattern; shelved
    with the reproducer at /work/mahiru/tl-campaign/work/attn_w14_v5.cpp.
+48. Prefill attention 16-row A tile halves K/V TCM reads (2026-12-10, wave 15).
+   riscv/prefill_attn_smt.cpp: the wave-4 kernel handles 8 query rows per K/V TCM
+   read. On A100 one smt.vfwmadot A operand is one 8x8 fp16 tile (VLEN 1024), so
+   16 rows cost a second A register, not a second pass over K. New qk_block_m16
+   (rows 0-7 in v2, rows 8-15 in v3, 4 key tiles per pass through one e16 m4 load,
+   D v16..v31, two passes cover the 8 key tiles of a 64-key block) and
+   pv_block_m16 (P tiles [kg][half][64], 4 Vt tiles per pass, two 8-row O blocks,
+   O layout unchanged). vmadot count is unchanged (8 rows per instruction); K and
+   V TCM traffic per row halves.
+   Wave 14's "two A registers change vmadot results" was a prototype addressing
+   bug, not hardware: the reproducer advanced the K pass by 256 B (2 tiles)
+   instead of 512 B, loaded the second A half into v4 but still issued both
+   vmadot groups with v2, and advanced P by 128 B per key group. bench/w15_probe.cpp
+   runs the corrected kernels against the shipped 8-row kernels: QK and PV match
+   bitwise (maxabs 0.000e+00) at 16 rows x 64 keys x 128 dims.
+   Engine (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, same process, tlrun): kernel
+   output bitwise identical to the wave-14 library at N=1024 and 256 (cmp of the
+   exported O buffers); greedy 16 ids identical to the token-by-token path at
+   128/256/512/1024 (first tokens 6551/6777/2613/311). Attention phase 484.9 ->
+   420.7 ms at N=1024 (1.15x); TTFT 332/664/1348/2845 -> 329/658/1340/2791 ms
+   (1.01x/1.01x/1.01x/1.02x over token-by-token 8.9x/10.5x/13.5x/18.9x).
+   Kernel unit check rel 1.654e-04 (N=256) / 1.744e-04 (N=1024), unchanged.
+   Standalone 4-worker driver, N=1024, 3 runs: 16.3 -> 15.3 ms/layer (1.06x).
+   TCM layout shifts: score buffer 4 KB at 49152, P 2 KB at 53248, V staging at
+   55296, K pack at 71680 (was 68608); WkE fallback arrays grow to 16-row tiles.
