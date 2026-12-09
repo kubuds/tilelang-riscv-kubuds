@@ -130,41 +130,66 @@ static inline void m16_pack128(const uint8_t * src, uint8_t * dlo, uint8_t * dhi
 
 // q8[4]: four 4-row blocks, each k_blks*152 B.
 // out per k-block (1024 B): lo g0 | lo g1 | hi g0 | hi g1 | va g0 lo | va g0 hi | va g1 lo | va g1 hi
-static void m16_prep(const uint8_t * q8[4], uint8_t * out, int k_blks) {
-    const size_t blk = 4 * spacemit_kernels::q8_blk_size(32, true);   // 152 per k-block of a 4-row group
-    for (int kb = 0; kb < k_blks; ++kb) {
+// wave 11: one activation scale per 128 elements.  A16 layout per 128-element
+// group (2304 B), g = the 8-row group (0 = rows 0-7):
+//   [g0 lo 4x128][g0 hi 4x128][g0 va 64xf16][g1 lo 4x128][g1 hi 4x128][g1 va 64xf16]
+// The scale is shared by the four k-blocks of the group, so each 8x8 f16 tile
+// accumulates four k-blocks and one widening vfwmacc folds it into the f32 ACCs.
+static inline float m16_absmax128(const float * src) {
+    size_t vl = __riscv_vsetvl_e32m4(128);
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(src, vl);
+    vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
+    vfloat32m1_t m = __riscv_vfredmax_vs_f32m4_f32m1(__riscv_vfabs_v_f32m4(v, vl), seed, vl);
+    return __riscv_vfmv_f_s_f32m1_f32(m);
+}
+
+static inline void m16_quant128(const float * src, float scale, int8_t * dst) {
+    size_t vl = __riscv_vsetvl_e32m4(128);
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(src, vl);
+    vfloat32m4_t q = __riscv_vfmul_vf_f32m4(v, 1.0f / scale, vl);
+    vint32m4_t qi = __riscv_vfcvt_x_f_v_i32m4(q, vl);
+    qi = __riscv_vmax_vx_i32m4(qi, -127, vl);
+    qi = __riscv_vmin_vx_i32m4(qi, 127, vl);
+    vint16m2_t q16 = __riscv_vncvt_x_x_w_i16m2(qi, vl);
+    vint8m1_t q8 = __riscv_vncvt_x_x_w_i8m1(q16, vl);
+    __riscv_vse8_v_i8m1(dst, q8, vl);
+}
+
+static void m16_qpack128(const float * a, int K, uint8_t * out) {
+    const int ng = K / 128;
+    int8_t tmp[16 * 128] __attribute__((aligned(64)));
+    uint8_t blk[128] __attribute__((aligned(64)));
+    for (int gi = 0; gi < ng; ++gi) {
+        uint8_t * gb = out + (size_t)gi * 2304;
+        float sc[16];
+        for (int r = 0; r < 16; ++r) {
+            const float * row = a + (size_t)r * K + (size_t)gi * 128;
+            float mx = m16_absmax128(row);
+            _Float16 h = (_Float16)(mx > 1e-12f ? mx / 127.0f : 1.0f);
+            if ((float)h <= 0.f) h = (_Float16)1.0f;
+            float s = (float)h;
+            sc[r] = s;
+            m16_quant128(row, s, tmp + r * 128);
+        }
         for (int g = 0; g < 2; ++g) {
-            uint8_t * lo_base = out + (size_t)kb * 256;
-            uint8_t * hi_base = out + (size_t)k_blks * 256 + (size_t)kb * 256;
-            uint8_t * va_base = out + (size_t)k_blks * 512 + (size_t)kb * 512;
-            uint8_t * o_lo = lo_base + g * 128;
-            uint8_t * o_hi = hi_base + g * 128;
-            uint8_t * o_va = va_base + g * 256;
-            const uint8_t * b0 = q8[2 * g] + kb * blk;
-            const uint8_t * b1 = q8[2 * g + 1] + kb * blk;
-            m16_pack128(b0 + 24, o_lo, o_hi);
-            m16_pack128(b1 + 24, o_lo + 64, o_hi + 64);
-            const float * s0 = (const float *)b0;
-            const float * s1 = (const float *)b1;
-            float * vl_ = (float *)o_va;
-            float * vh_ = (float *)(o_va + 128);
-            for (int r = 0; r < 4; ++r)
-                for (int c2 = 0; c2 < 8; ++c2) { vl_[r * 8 + c2] = s0[r]; vh_[r * 8 + c2] = s1[r]; }
+            for (int kb = 0; kb < 4; ++kb) {
+                for (int sub = 0; sub < 2; ++sub) {
+                    for (int r = 0; r < 4; ++r) {
+                        const int8_t * src = tmp + (g * 8 + sub * 4 + r) * 128 + kb * 32;
+                        for (int j = 0; j < 32; ++j) blk[r * 32 + j] = (uint8_t)src[j];
+                    }
+                    m16_pack128(blk, gb + g * 1152 + kb * 128 + sub * 64,
+                                gb + g * 1152 + 512 + kb * 128 + sub * 64);
+                }
+            }
+            _Float16 * va = (_Float16 *)(gb + g * 1152 + 1024);
+            for (int r = 0; r < 8; ++r) {
+                _Float16 h = (_Float16)sc[g * 8 + r];
+                for (int j = 0; j < 8; ++j) va[r * 8 + j] = h;
+            }
         }
     }
 }
-
-// one 8-row group on one column tile: zero the f16 tile, accumulate lo and hi,
-// widen to f32 and fold the A row scales into the f32 accumulators
-#define VHP(ACC0, ACC1, BREG, T) \
-    "vsetvli t0, x0, e16, m1\n\t" \
-    "vmv.v.i v8, 0\n\t" \
-    "vmadotus.hp v8, v2, " BREG ", v0, " #T ", i4\n\t" \
-    "vmadot.hp   v8, v3, " BREG ", v1, " #T ", i4\n\t" \
-    "vfwmul.vv   v10, v8, v15\n\t" \
-    "vsetvli t0, x0, e32, m1\n\t" \
-    "vfmacc.vv " ACC0 ", v10, v12\n\t" \
-    "vfmacc.vv " ACC1 ", v11, v13\n\t"
 
 #define VZERO(R) "vxor.vv " R ", " R ", " R "\n\t"
 
@@ -180,58 +205,65 @@ static void m16_prep(const uint8_t * q8[4], uint8_t * out, int k_blks) {
     "vslidedown.vi v9, " ACC ", 24\n\t" \
     "vse32.v v9, (t5)\n\t"
 
-#define AGROUP(LO, HI, VA) \
-    "vsetvli t0, x0, e8, m1\n\t" \
-    "vle8.v v2, (" LO ")\n\t" \
-    "vle8.v v3, (" HI ")\n\t" \
-    "vsetvli t0, x0, e32, m1\n\t" \
-    "vle32.v v12, (" VA ")\n\t" \
-    "addi t1, " VA ", 128\n\t" \
-    "vle32.v v13, (t1)\n\t" \
-    "addi " LO ", " LO ", 128\n\t" \
-    "addi " HI ", " HI ", 128\n\t" \
-    "addi " VA ", " VA ", 256\n\t" \
-    "vsetvli t0, x0, e16, m1\n\t"
+#define VMAD(ACC, BREG, T) \
+    "vmadotus.hp " ACC ", v2, " BREG ", v0, " #T ", i4\n\t" \
+    "vmadot.hp   " ACC ", v3, " BREG ", v1, " #T ", i4\n\t"
+
+// one 8-row group over one 128-element k group
+#define VG(A0, A1, A2, A3) \
+    "addi s3, s2, 512\n\t" \
+    "addi s4, s2, 1024\n\t" \
+    "vsetvli t0, x0, e16, m1\n\t" \
+    "vle16.v v12, (s4)\n\t" \
+    "vmv.v.i v8, 0\n\t" "vmv.v.i v9, 0\n\t" "vmv.v.i v10, 0\n\t" "vmv.v.i v11, 0\n\t" \
+    "li t2, 4\n\t" \
+    "2:\n\t" \
+    "li t1, 32\n\t" \
+    "vsetvli t0, t1, e16\n\t" \
+    "vle16.v v0, (s1)\n\t" \
+    "addi s1, s1, 64\n\t" \
+    "vfmul.vf v1, v0, fa5\n\t" \
+    "vsetvli t0, x0, e8\n\t" \
+    "vl4r.v v4, (s1)\n\t" \
+    "addi s1, s1, 512\n\t" \
+    "vxor.vv v4, v4, v14\n\t" "vxor.vv v5, v5, v14\n\t" \
+    "vxor.vv v6, v6, v14\n\t" "vxor.vv v7, v7, v14\n\t" \
+    "vle8.v v2, (s2)\n\t" \
+    "vle8.v v3, (s3)\n\t" \
+    "vsetvli t0, x0, e16, m1\n\t" \
+    VMAD("v8", "v4", 0) VMAD("v9", "v5", 1) VMAD("v10", "v6", 2) VMAD("v11", "v7", 3) \
+    "addi s2, s2, 128\n\t" \
+    "addi s3, s3, 128\n\t" \
+    "addi t2, t2, -1\n\t" \
+    "bnez t2, 2b\n\t" \
+    "vfwmacc.vv " A0 ", v8, v12\n\t" \
+    "vfwmacc.vv " A1 ", v9, v12\n\t" \
+    "vfwmacc.vv " A2 ", v10, v12\n\t" \
+    "vfwmacc.vv " A3 ", v11, v12\n\t" \
+    "addi s2, s2, 640\n\t"
 
 static void m16_gemm(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n, size_t k_blks, size_t ldc) {
     const size_t ldc_b = ldc * 4;
+    const int ng = (int)(k_blks / 4);
     for (size_t ni = 0; ni < count_n; ni += 32) {
         const uint8_t * bp = b + (ni / 32) * k_blks * 576;
         float * dst = c + ni;
         asm volatile(
             "vsetvli t0, x0, e8, m1\n\t"
             "vle8.v v14, (%[C88])\n\t"
-            "vsetvli t0, x0, e16, m1\n\t"
-            "vle16.v v15, (%[C1])\n\t"
+            "flh fa5, (%[S16])\n\t"
             "vsetvli t0, x0, e32, m1\n\t"
             VZERO("v16") VZERO("v17") VZERO("v18") VZERO("v19") VZERO("v20") VZERO("v21")
             VZERO("v22") VZERO("v23") VZERO("v24") VZERO("v25") VZERO("v26") VZERO("v27")
             VZERO("v28") VZERO("v29") VZERO("v30") VZERO("v31")
             "mv s1, %[BP]\n\t"
             "mv s2, %[AP]\n\t"
-            "li t1, 256\n\t"
-            "mul t2, %[BK], t1\n\t"
-            "add s3, s2, t2\n\t"
-            "add s4, s3, t2\n\t"
-            "mv t4, %[BK]\n\t"
+            "mv t4, %[NG]\n\t"
             "1:\n\t"
-            "li t1, 32\n\t"
-            "vsetvli t0, t1, e16, m1\n\t"
-            "vle16.v v0, (s1)\n\t"
-            "addi s1, s1, 64\n\t"
-            "flh fa5, (%[S16])\n\t"
-            "vfmul.vf v1, v0, fa5\n\t"
-            "vsetvli t0, x0, e8, m1\n\t"
-            "vl4r.v v4, (s1)\n\t"
-            "addi s1, s1, 512\n\t"
-            "vxor.vv v4, v4, v14\n\t"
-            "vxor.vv v5, v5, v14\n\t"
-            "vxor.vv v6, v6, v14\n\t"
-            "vxor.vv v7, v7, v14\n\t"
-            AGROUP("s2", "s3", "s4")
-            VHP("v16", "v17", "v4", 0) VHP("v18", "v19", "v5", 1) VHP("v20", "v21", "v6", 2) VHP("v22", "v23", "v7", 3)
-            AGROUP("s2", "s3", "s4")
-            VHP("v24", "v25", "v4", 0) VHP("v26", "v27", "v5", 1) VHP("v28", "v29", "v6", 2) VHP("v30", "v31", "v7", 3)
+            "mv s5, s1\n\t"
+            VG("v16", "v18", "v20", "v22")
+            "mv s1, s5\n\t"
+            VG("v24", "v26", "v28", "v30")
             "addi t4, t4, -1\n\t"
             "bnez t4, 1b\n\t"
             "li t6, 8\n\t"
@@ -257,14 +289,13 @@ static void m16_gemm(const uint8_t * a16, const uint8_t * b, float * c, size_t c
             "addi t5, s3, 96\n\t"      VSTR("v30")
             "addi t5, s3, 96\n\t"      "add t5, t5, t4\n\t" VSTR("v31")
             : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst)
-            : [BK] "r"(k_blks), [LDC] "r"(ldc_b), [S16] "r"(&g_c16v), [C1] "r"(&g_c1v), [C88] "r"(g_c88)
-            : "t0", "t1", "t2", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "fa5",
-              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+            : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&g_c16v), [C88] "r"(g_c88)
+            : "t0", "t1", "t2", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "fa5",
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14",
               "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
               "v28", "v29", "v30", "v31", "memory");
     }
 }
-
 
 static void m16_init_consts() {
     static bool done = false;
@@ -283,16 +314,8 @@ static inline uint8_t * pick_a16(spert::Context * ctx, uint32_t ith, size_t need
     return g_a16[ith];
 }
 static inline void quantize_pack16(const float * a, int K, uint8_t * qa, uint8_t * a16) {
-    const int kb = K / 32;
-    const size_t qstride = (size_t)kb * 4 * spacemit_kernels::q8_blk_size(32, true);
-    uint8_t * q8[4];
-    const uint8_t * q8c[4];
-    for (int g = 0; g < 4; ++g) {
-        q8[g] = qa + g * qstride;
-        q8c[g] = q8[g];
-        spacemit_kernels::rvv::quantize_a_4row_i8(32, a + (size_t)g * 4 * K, K, q8[g]);
-    }
-    m16_prep(q8c, a16, kb);
+    (void)qa;   // wave 11: the vendor per-32 q8 blocks are no longer needed for prefill
+    m16_qpack128(a, K, a16);
 }
 
 static spert::Stream * get_stream() {
@@ -629,13 +652,13 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         if (mi < m) rmsnorm(xb + (size_t)(i0 + mi) * HID, a->an[l], g_xs[ith][mi], HID, 1e-6f);
                         else memset(g_xs[ith][mi], 0, HID * sizeof(float));
                     }
-                    quantize_pack16(g_xs[ith][0], HID, qai, pick_a16(ctx, ith, (size_t)(FF / 32) * 1024));
+                    quantize_pack16(g_xs[ith][0], HID, qai, pick_a16(ctx, ith, (size_t)(FF / 128) * 2304));
                     double t1 = now_ms();
                     if (ith == 0) g_qb[0] += t1 - t0;
                     t0 = now_ms();
-                    gemm16_slice(a->wq[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_q4, NH * HD, HID);
-                    gemm16_slice(a->wk[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_k4, NKV * HD, HID);
-                    gemm16_slice(a->wv[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_v4, NKV * HD, HID);
+                    gemm16_slice(a->wq[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_q4, NH * HD, HID);
+                    gemm16_slice(a->wk[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_k4, NKV * HD, HID);
+                    gemm16_slice(a->wv[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_v4, NKV * HD, HID);
                     t1 = now_ms();
                     if (ith == 0) g_qb[1] += t1 - t0;
                     t0 = now_ms();
@@ -750,17 +773,17 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                                 for (int i0 = 0; i0 < n; i0 += 16) {
                     const int m = std::min(16, n - i0);
                     if (m == 16) {
-                        quantize_pack16(pa + (size_t)i0 * (NH * HD), NH * HD, qai, pick_a16(ctx, ith, (size_t)(FF / 32) * 1024));
+                        quantize_pack16(pa + (size_t)i0 * (NH * HD), NH * HD, qai, pick_a16(ctx, ith, (size_t)(FF / 128) * 2304));
                     } else {
                         for (int mi = 0; mi < 16; ++mi) {
                             if (mi < m) memcpy(g_at4[ith] + (size_t)mi * (NH * HD),
                                                pa + (size_t)(i0 + mi) * (NH * HD), NH * HD * sizeof(float));
                             else memset(g_at4[ith] + (size_t)mi * (NH * HD), 0, NH * HD * sizeof(float));
                         }
-                        quantize_pack16(g_at4[ith], NH * HD, qai, pick_a16(ctx, ith, (size_t)(FF / 32) * 1024));
+                        quantize_pack16(g_at4[ith], NH * HD, qai, pick_a16(ctx, ith, (size_t)(FF / 128) * 2304));
                     }
                     double t0 = now_ms();
-                    gemm16_slice(a->wo[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_o4, HID, NH * HD);
+                    gemm16_slice(a->wo[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_o4, HID, NH * HD);
                     double t1 = now_ms();
                     if (ith == 0) g_fb[0] += t1 - t0;
                     ctx->sync();
@@ -775,12 +798,12 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         if (mi < m) rmsnorm(xb + (size_t)(i0 + mi) * HID, a->fn[l], g_xs[ith][mi], HID, 1e-6f);
                         else memset(g_xs[ith][mi], 0, HID * sizeof(float));
                     }
-                    quantize_pack16(g_xs[ith][0], HID, qai, pick_a16(ctx, ith, (size_t)(FF / 32) * 1024));
+                    quantize_pack16(g_xs[ith][0], HID, qai, pick_a16(ctx, ith, (size_t)(FF / 128) * 2304));
                     t1 = now_ms();
                     if (ith == 0) g_fb[2] += t1 - t0;
                     t0 = now_ms();
-                    gemm16_slice(a->wg[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_g4, FF, HID);
-                    gemm16_slice(a->wu[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_u4, FF, HID);
+                    gemm16_slice(a->wg[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_g4, FF, HID);
+                    gemm16_slice(a->wu[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_u4, FF, HID);
                     t1 = now_ms();
                     if (ith == 0) g_fb[3] += t1 - t0;
                     t0 = now_ms();
@@ -797,8 +820,8 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     t1 = now_ms();
                     if (ith == 0) g_fb[6] += t1 - t0;
                     t0 = now_ms();
-                    quantize_pack16(g_g4, FF, qai, pick_a16(ctx, ith, (size_t)(FF / 32) * 1024));
-                    gemm16_slice(a->wd[l], pick_a16(ctx, ith, (size_t)(FF / 32) * 1024), g_d4, HID, FF);
+                    quantize_pack16(g_g4, FF, qai, pick_a16(ctx, ith, (size_t)(FF / 128) * 2304));
+                    gemm16_slice(a->wd[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_d4, HID, FF);
                     t1 = now_ms();
                     if (ith == 0) g_fb[5] += t1 - t0;
                     t0 = now_ms();

@@ -297,3 +297,43 @@ instructions per 4 k-blocks per tile instead of 32, an estimated 2x on the GEMM 
 ime2_bridge.cpp + riscv/prefill_attn_smt.cpp + tl_gen_add.o + ime2_kernels.o/rvv_kernels.o/
 repack.o, -lggml-base -lspert -lopenblas); libime2bridge.w10.so was smoke-tested before it
 replaced the wave-9 .so.
+
+44. Per-128 A scales and a four-k-block f16 tile in the m16 prefill GEMM (2026-12-09, wave 11).
+The wave-10 instruction count per 8x8 tile per k-block (~8: zero, two vmadot, widen, two
+vfmacc, vsetvli) was attacked by giving the activation one scale per 128 elements, so the
+zero/widen/fold is paid once per four k-blocks. A16 is now (K/128) groups of 2304 B:
+[g0 lo 4x128][g0 hi 4x128][g0 va 64xf16][g1 same], the four k-blocks of a group accumulate
+into four f16 tiles (one per 8-column subtile), and one widening vfwmacc per tile folds the
+shared row scale into the f32 accumulators (vfwmacc replaces vfwmul + two vfmacc). The weight
+side is untouched: still per-32 B scales, Q4_0 nibbles XORed with 0x88.
+   Packer: m16_qpack128 replaces the vendor quantize_a_4row_i8 + m16_prep pair for prefill;
+absmax and quantization are RVV (e32m4 load, vfredmax, vfmul.vf, vfcvt, clip, two narrowing
+converts), the scale is rounded to f16 once so the stored va is exactly what the kernel
+multiplies by. A scalar first version cost 25-90 ms per prefill block (TTFT 466 -> 555 ms at
+N=128) and was replaced before integration.
+   Probe (bench/m16g_probe.cpp, new file; modes 0 m4x4, 1 m16, 2 m16 TCM, 3 m16g, 4 m16h with
+the fold every two k-blocks; 4 workers, per-worker N/4, best of 5, tlrun, load 3.4-4.4):
+K=1024 N=3072 m4x4 0.408 / m16 0.239 / m16tcm 0.224 / m16g 0.156 / m16h 0.157 ms
+(2.62x / 1.44x over m16tcm); K=3072 N=1024 0.424 / 0.230 / 0.200 / 0.150 / 0.147
+(2.82x / 1.33x); K=2048 N=1024 0.298 / 0.149 / 0.137 / 0.098 / -- (3.04x / 1.40x).
+   Numerics vs the vendor m4 reference: m16 3.4-4.1e-04 relative, m16g 4.2-4.7e-03,
+m16h 4.7e-03. Two PREQ controls (A pre-rounded to the per-128 grid before both paths): m16
+4.0e-04, m16g 3.5e-03, m16h 3.6e-03, so roughly 1.2e-03 of the loss is the coarser activation
+scale and the rest is the f16 tile path; folding every two k-blocks does not recover it, and
+the fold count is not the cause. 4.5e-03 is accepted for prefill because the engine's own
+int8 activation path already differs from the m1 path by 1.1-2.0e-02 in logits.
+   Engine (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, same process, tlrun; baseline .so and new
+.so in separate runs of the same session, load 3.2 and 4.4; the token-by-token path took
+2.97/6.99/18.18/53.07 s): TTFT N=128/256/512/1024 = 360/720/1474/3115 ms vs 466/938/1913/3956
+for the wave-10 .so, i.e. 1.29/1.30/1.30/1.27x; speedup over token-by-token 8.25x/9.70x/
+12.33x/17.04x. GEMM phases at N=1024: qkv 548 -> 366, o_proj 252 -> 167, gate+up 829 -> 621,
+down 734 -> 508 ms (GEMM total 2363 -> 1662, 1.42x); norm+quant 171 -> 131 (the packer is
+faster than the vendor quantize + m16_prep it replaced). Greedy 16 ids identical to the
+token-by-token path at N=128/256/512/1024 plus 130/1000; logit maxdiff vs that path 0.69/
+0.83/0.74/0.78 (rel 2.7-3.0e-02) at the four lengths, up from 0.31-0.46 (1.1-2.0e-02) in
+wave 10, consistent with the 4.5e-03 GEMM change.
+   Constraint: k_blks must be a multiple of 4 (K a multiple of 128); HID/FF/NH*HD/NKV*HD all
+are. qwen_prefill_set_attn and the decode graph are untouched; the wave-10 .so is kept on the
+board as libime2bridge.w10keep.so.
+   Regression: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
+bench/test_prefill_attn_engine.py unchanged.
