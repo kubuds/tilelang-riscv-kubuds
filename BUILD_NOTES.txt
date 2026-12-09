@@ -410,3 +410,24 @@ so the fault is in the copy/use plumbing, not the kernel transform; shelved.
    bitwise logit compare) and --repeat k; /work/mahiru/tl-campaign/bin/tlrun.sh now
    also waits for triton313 pytest runs and requires a 20 s quiet window, because two
    concurrent spert streams corrupt each other's TCM.
+
+47. Prefill attention epilogue written row-contiguous (2026-12-09, wave 14).
+   riscv/prefill_attn_smt.cpp: the per-8-row epilogue looped the output-dim group (ds)
+   outside the query row (q), so a row 128 output floats went out as 16 separate 32-byte
+   stores, 512 B apart, before the loop moved to the next dim group. Swapped to q outside,
+   ds inside: a row is written as 16 consecutive 32-byte stores. Same arithmetic and values.
+   Kernel check bench/test_prefill_attn_engine.py rel 1.654e-04 (N=256) and 1.744e-04 (N=1024),
+   unchanged from wave 13. Greedy gate (bench/qwen_prefill_cli.py, 128/256/512/1024, 16 ids):
+   ids_match True at all four lengths, first-token argmax identical (6551/6777/2613/311).
+   Standalone kernel harness (4 workers, N=1024, NH=16, nkvg=2, warm, 3 runs): 19.6 -> 16.1 ms
+   per layer (1.21x). Engine (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, same process, tlrun,
+   load 3.4): TTFT N=128/256/512/1024 = 330/658/1346/2843 ms (wave 13: 333/665/1368/2830);
+   attention phase 25.4/58.0/153.3/472.2 ms (wave 13: 465 at N=1024). The epilogue win does not
+   show in the engine attention timer at N=1024; committed as a kernel-level cleanup with the
+   isolated measurement recorded, engine delta within run-to-run noise.
+   Also tried and left out: a 16-row A tile that shares one K/V TCM tile read between two
+   8-row halves (the wave-4 lever). Standalone 15.0 ms/layer vs 16.1 here (1.07x), but the QK
+   scores do not match CPU dots even when both halves are fed the same 8-row Q pack and the same
+   eight vmadot instructions (j0 149.48 vs 144.63), while the shipped kernel matches exactly
+   (144.6250). The vendor smt.vfwmadot changes behaviour in the new register pattern; shelved
+   with the reproducer at /work/mahiru/tl-campaign/work/attn_w14_v5.cpp.

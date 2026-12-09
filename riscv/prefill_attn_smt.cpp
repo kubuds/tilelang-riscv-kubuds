@@ -224,12 +224,15 @@ const int nqb = N / BM64E;
             float lt[64];
             st32(lt, lvv, vl);
             for (int q = 0; q < 8; q++) invl[q] = 1.0f / lt[q * 8];
-            for (int ds = 0; ds < 16; ds++)
-                for (int q = 0; q < 8; q++) {
+            for (int q = 0; q < 8; q++) {
+                float *dst = a.O + (size_t)h * a.ohead + (size_t)(q0 + g * 8 + q) * a.orow;
+                float inv = invl[q];
+                for (int ds = 0; ds < 16; ds++) {
                     vfloat32m1_t x = __riscv_vle32_v_f32m1(acc + ds * 64 + q * 8, vl8);
-                    x = __riscv_vfmul_vf_f32m1(x, invl[q], vl8);
-                    __riscv_vse32_v_f32m1(a.O + (size_t)h * a.ohead + (size_t)(q0 + g * 8 + q) * a.orow + ds * 8, x, vl8);
+                    x = __riscv_vfmul_vf_f32m1(x, inv, vl8);
+                    __riscv_vse32_v_f32m1(dst + ds * 8, x, vl8);
                 }
+            }
         }
     }
 }
