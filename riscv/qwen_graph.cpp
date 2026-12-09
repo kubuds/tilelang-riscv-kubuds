@@ -259,8 +259,15 @@ static void m16_qpack128(const float * a, int K, uint8_t * out) {
     "vmadotus.hp " ACC ", v2, " BREG ", v0, " #T ", i4\n\t" \
     "vmadot.hp   " ACC ", v3, " BREG ", v1, " #T ", i4\n\t"
 
-// one 8-row group over one 128-element k group
-#define VG(A0, A1, A2, A3) \
+// The Q4_0 nibble bias (+8) is removed by XOR 0x88 in the B path. Wave 13:
+// pre-XOR the packed nibble bytes once at load time and skip these four
+// instructions in the inner loop (bitwise equal results, see ensure_xor).
+#define BXOR4 \
+    "vxor.vv v4, v4, v14\n\t" "vxor.vv v5, v5, v14\n\t" \
+    "vxor.vv v6, v6, v14\n\t" "vxor.vv v7, v7, v14\n\t"
+
+// one 8-row group over one 128-element k group; X4 = BXOR4 or empty
+#define VG(A0, A1, A2, A3, X4) \
     "addi s3, s2, 512\n\t" \
     "addi s4, s2, 1024\n\t" \
     "vsetvli t0, x0, e16, m1\n\t" \
@@ -276,8 +283,7 @@ static void m16_qpack128(const float * a, int K, uint8_t * out) {
     "vsetvli t0, x0, e8\n\t" \
     "vl4r.v v4, (s1)\n\t" \
     "addi s1, s1, 512\n\t" \
-    "vxor.vv v4, v4, v14\n\t" "vxor.vv v5, v5, v14\n\t" \
-    "vxor.vv v6, v6, v14\n\t" "vxor.vv v7, v7, v14\n\t" \
+    X4 \
     "vle8.v v2, (s2)\n\t" \
     "vle8.v v3, (s3)\n\t" \
     "vsetvli t0, x0, e16, m1\n\t" \
@@ -292,59 +298,77 @@ static void m16_qpack128(const float * a, int K, uint8_t * out) {
     "vfwmacc.vv " A3 ", v11, v12\n\t" \
     "addi s2, s2, 640\n\t"
 
-static void m16_gemm(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n, size_t k_blks, size_t ldc) {
+#define M16_ASM(X4) \
+            "vsetvli t0, x0, e8, m1\n\t" \
+            "vle8.v v14, (%[C88])\n\t" \
+            "flh fa5, (%[S16])\n\t" \
+            "vsetvli t0, x0, e32, m1\n\t" \
+            VZERO("v16") VZERO("v17") VZERO("v18") VZERO("v19") VZERO("v20") VZERO("v21") \
+            VZERO("v22") VZERO("v23") VZERO("v24") VZERO("v25") VZERO("v26") VZERO("v27") \
+            VZERO("v28") VZERO("v29") VZERO("v30") VZERO("v31") \
+            "mv s1, %[BP]\n\t" \
+            "mv s2, %[AP]\n\t" \
+            "mv t4, %[NG]\n\t" \
+            "1:\n\t" \
+            "mv s5, s1\n\t" \
+            VG("v16", "v18", "v20", "v22", X4) \
+            "mv s1, s5\n\t" \
+            VG("v24", "v26", "v28", "v30", X4) \
+            "addi t4, t4, -1\n\t" \
+            "bnez t4, 1b\n\t" \
+            "li t6, 8\n\t" \
+            "mul s3, %[LDC], t6\n\t" \
+            "add s3, %[DST], s3\n\t" \
+            "li t6, 4\n\t" \
+            "mul t4, %[LDC], t6\n\t" \
+            "vsetivli t0, 8, e32, m1\n\t" \
+            "addi t5, %[DST], 0\n\t"   VSTR("v16") \
+            "add t5, %[DST], t4\n\t"   VSTR("v17") \
+            "addi t5, %[DST], 32\n\t"  VSTR("v18") \
+            "addi t5, %[DST], 32\n\t"  "add t5, t5, t4\n\t" VSTR("v19") \
+            "addi t5, %[DST], 64\n\t"  VSTR("v20") \
+            "addi t5, %[DST], 64\n\t"  "add t5, t5, t4\n\t" VSTR("v21") \
+            "addi t5, %[DST], 96\n\t"  VSTR("v22") \
+            "addi t5, %[DST], 96\n\t"  "add t5, t5, t4\n\t" VSTR("v23") \
+            "addi t5, s3, 0\n\t"       VSTR("v24") \
+            "addi t5, s3, 0\n\t"       "add t5, t5, t4\n\t" VSTR("v25") \
+            "addi t5, s3, 32\n\t"      VSTR("v26") \
+            "addi t5, s3, 32\n\t"      "add t5, t5, t4\n\t" VSTR("v27") \
+            "addi t5, s3, 64\n\t"      VSTR("v28") \
+            "addi t5, s3, 64\n\t"      "add t5, t5, t4\n\t" VSTR("v29") \
+            "addi t5, s3, 96\n\t"      VSTR("v30") \
+            "addi t5, s3, 96\n\t"      "add t5, t5, t4\n\t" VSTR("v31")
+
+static void m16_gemm_x(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n,
+                       size_t k_blks, size_t ldc, bool nox) {
     const size_t ldc_b = ldc * 4;
     const int ng = (int)(k_blks / 4);
     for (size_t ni = 0; ni < count_n; ni += 32) {
         const uint8_t * bp = b + (ni / 32) * k_blks * 576;
         float * dst = c + ni;
-        asm volatile(
-            "vsetvli t0, x0, e8, m1\n\t"
-            "vle8.v v14, (%[C88])\n\t"
-            "flh fa5, (%[S16])\n\t"
-            "vsetvli t0, x0, e32, m1\n\t"
-            VZERO("v16") VZERO("v17") VZERO("v18") VZERO("v19") VZERO("v20") VZERO("v21")
-            VZERO("v22") VZERO("v23") VZERO("v24") VZERO("v25") VZERO("v26") VZERO("v27")
-            VZERO("v28") VZERO("v29") VZERO("v30") VZERO("v31")
-            "mv s1, %[BP]\n\t"
-            "mv s2, %[AP]\n\t"
-            "mv t4, %[NG]\n\t"
-            "1:\n\t"
-            "mv s5, s1\n\t"
-            VG("v16", "v18", "v20", "v22")
-            "mv s1, s5\n\t"
-            VG("v24", "v26", "v28", "v30")
-            "addi t4, t4, -1\n\t"
-            "bnez t4, 1b\n\t"
-            "li t6, 8\n\t"
-            "mul s3, %[LDC], t6\n\t"
-            "add s3, %[DST], s3\n\t"
-            "li t6, 4\n\t"
-            "mul t4, %[LDC], t6\n\t"
-            "vsetivli t0, 8, e32, m1\n\t"
-            "addi t5, %[DST], 0\n\t"   VSTR("v16")
-            "add t5, %[DST], t4\n\t"   VSTR("v17")
-            "addi t5, %[DST], 32\n\t"  VSTR("v18")
-            "addi t5, %[DST], 32\n\t"  "add t5, t5, t4\n\t" VSTR("v19")
-            "addi t5, %[DST], 64\n\t"  VSTR("v20")
-            "addi t5, %[DST], 64\n\t"  "add t5, t5, t4\n\t" VSTR("v21")
-            "addi t5, %[DST], 96\n\t"  VSTR("v22")
-            "addi t5, %[DST], 96\n\t"  "add t5, t5, t4\n\t" VSTR("v23")
-            "addi t5, s3, 0\n\t"       VSTR("v24")
-            "addi t5, s3, 0\n\t"       "add t5, t5, t4\n\t" VSTR("v25")
-            "addi t5, s3, 32\n\t"      VSTR("v26")
-            "addi t5, s3, 32\n\t"      "add t5, t5, t4\n\t" VSTR("v27")
-            "addi t5, s3, 64\n\t"      VSTR("v28")
-            "addi t5, s3, 64\n\t"      "add t5, t5, t4\n\t" VSTR("v29")
-            "addi t5, s3, 96\n\t"      VSTR("v30")
-            "addi t5, s3, 96\n\t"      "add t5, t5, t4\n\t" VSTR("v31")
-            : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst)
-            : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&g_c16v), [C88] "r"(g_c88)
-            : "t0", "t1", "t2", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "fa5",
-              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14",
-              "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
-              "v28", "v29", "v30", "v31", "memory");
+        if (!nox) {
+            asm volatile(M16_ASM(BXOR4)
+                : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst)
+                : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&g_c16v), [C88] "r"(g_c88)
+                : "t0", "t1", "t2", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "fa5",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14",
+                  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+                  "v28", "v29", "v30", "v31", "memory");
+        } else {
+            asm volatile(M16_ASM("")
+                : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst)
+                : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&g_c16v), [C88] "r"(g_c88)
+                : "t0", "t1", "t2", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "fa5",
+                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14",
+                  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+                  "v28", "v29", "v30", "v31", "memory");
+        }
     }
+}
+
+static inline void m16_gemm(const uint8_t * a16, const uint8_t * b, float * c,
+                           size_t count_n, size_t k_blks, size_t ldc) {
+    m16_gemm_x(a16, b, c, count_n, k_blks, ldc, false);
 }
 
 static void m16_init_consts() {
@@ -366,6 +390,48 @@ static inline uint8_t * pick_a16(spert::Context * ctx, uint32_t ith, size_t need
 static inline void quantize_pack16(const float * a, int K, uint8_t * qa, uint8_t * a16) {
     (void)qa;   // wave 11: the vendor per-32 q8 blocks are no longer needed for prefill
     m16_qpack128(a, K, a16);
+}
+
+// wave 13: pre-XOR'd copy of the packed prefill weights. Layout per 576-byte
+// k-block: 64 B scale header + 512 B nibbles. The inner loop removes the Q4_0
+// +8 nibble bias with four vxor; XOR the nibble bytes once here instead and run
+// the nox kernel variant (same arithmetic, bitwise equal results). Decode keeps
+// reading the original blob, so both copies live side by side (~248 MB).
+static uint8_t * g_xor_blob = nullptr;
+static int g_xor_want = 0;      // qwen_prefill_set_xor(); wave-13 A/B: pre-XOR ran 4.7% slower
+static int g_xor_built = 0;
+static const uint8_t * g_xw[NL][7];
+static const int g_wn[7] = {NH * HD, NKV * HD, NKV * HD, HID, FF, FF, HID};
+static const int g_wk[7] = {HID, HID, HID, NH * HD, HID, HID, FF};
+
+static inline bool g_xor_on() { return g_xor_want && g_xor_built; }
+static inline const void * Bp(const void * orig, int l, int m) {
+    return g_xor_on() ? (const void *)g_xw[l][m] : orig;
+}
+
+static int ensure_xor(const Args & a) {
+    if (g_xor_built) return 0;
+    size_t need = 0;
+    for (int m = 0; m < 7; ++m) need += (size_t)g_wn[m] * g_wk[m] * 9 / 16;
+    need *= NL;
+    g_xor_blob = (uint8_t *)aligned_alloc(64, need);
+    if (!g_xor_blob) return -1;
+    uint8_t * dst = g_xor_blob;
+    for (int l = 0; l < NL; ++l) {
+        const void * p7[7] = {a.wq[l], a.wk[l], a.wv[l], a.wo[l], a.wg[l], a.wu[l], a.wd[l]};
+        for (int m = 0; m < 7; ++m) {
+            const size_t nblk = (size_t)(g_wn[m] / 32) * (g_wk[m] / 32);
+            memcpy(dst, p7[m], nblk * 576);
+            for (size_t i = 0; i < nblk; ++i) {
+                uint64_t * q = (uint64_t *)(dst + i * 576 + 64);
+                for (int j = 0; j < 64; ++j) q[j] ^= 0x8888888888888888ull;
+            }
+            g_xw[l][m] = dst;
+            dst += nblk * 576;
+        }
+    }
+    g_xor_built = 1;
+    return 0;
 }
 
 static spert::Stream * get_stream() {
@@ -634,6 +700,10 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
 
     spert::Stream * st = get_stream();
     if (!st) return -1;
+    if (g_xor_want && ensure_xor(a) != 0 && !g_xor_built) {
+        fprintf(stderr, "prefill: pre-XOR weights unavailable, in-kernel XOR kept\n");
+        g_xor_want = 0;
+    }
     const int npad = (n + 63) & ~63;
     const size_t need = (size_t)n * NH * HD;
     if (need > g_pq_cap) {
@@ -696,22 +766,22 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     if (n0 >= n1) return;
                     const size_t g = (size_t)(K / 32) * 576;
                     const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
-                    m16_gemm(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N);
+                    m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
                 };
                                 for (int i0 = 0; i0 < n; i0 += 16) {
                     const int m = std::min(16, n - i0);
                     double t0 = now_ms();
                     for (int mi = 0; mi < 16; ++mi) {
-                        if (mi < m) rmsnorm(xb + (size_t)(i0 + mi) * HID, a->an[l], g_xs[ith][mi], HID, 1e-6f);
+                        if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * HID, a->an[l], g_xs[ith][mi], HID, 1e-6f);
                         else memset(g_xs[ith][mi], 0, HID * sizeof(float));
                     }
                     quantize_pack16(g_xs[ith][0], HID, qai, pick_a16(ctx, ith, (size_t)(FF / 128) * 2304));
                     double t1 = now_ms();
                     if (ith == 0) g_qb[0] += t1 - t0;
                     t0 = now_ms();
-                    gemm16_slice(a->wq[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_q4, NH * HD, HID);
-                    gemm16_slice(a->wk[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_k4, NKV * HD, HID);
-                    gemm16_slice(a->wv[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_v4, NKV * HD, HID);
+                    gemm16_slice(Bp(a->wq[l], l, 0), pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_q4, NH * HD, HID);
+                    gemm16_slice(Bp(a->wk[l], l, 1), pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_k4, NKV * HD, HID);
+                    gemm16_slice(Bp(a->wv[l], l, 2), pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_v4, NKV * HD, HID);
                     t1 = now_ms();
                     if (ith == 0) g_qb[1] += t1 - t0;
                     t0 = now_ms();
@@ -819,7 +889,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     if (n0 >= n1) return;
                     const size_t g = (size_t)(K / 32) * 576;
                     const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
-                    m16_gemm(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N);
+                    m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
                 };
                 const int per_o = (HID + 3) / 4, o0 = ith * per_o, o1 = std::min((int)HID, o0 + per_o);
                 const int per_f = (FF + 3) / 4, f0 = ith * per_f, f1 = std::min((int)FF, f0 + per_f);
@@ -836,7 +906,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         quantize_pack16(g_at4[ith], NH * HD, qai, pick_a16(ctx, ith, (size_t)(FF / 128) * 2304));
                     }
                     double t0 = now_ms();
-                    gemm16_slice(a->wo[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_o4, HID, NH * HD);
+                    gemm16_slice(Bp(a->wo[l], l, 3), pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_o4, HID, NH * HD);
                     double t1 = now_ms();
                     if (ith == 0) g_fb[0] += t1 - t0;
                     ctx->sync();
@@ -848,15 +918,15 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     ctx->sync();
                     t0 = now_ms();
                     for (int mi = 0; mi < 16; ++mi) {
-                        if (mi < m) rmsnorm(xb + (size_t)(i0 + mi) * HID, a->fn[l], g_xs[ith][mi], HID, 1e-6f);
+                        if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * HID, a->fn[l], g_xs[ith][mi], HID, 1e-6f);
                         else memset(g_xs[ith][mi], 0, HID * sizeof(float));
                     }
                     quantize_pack16(g_xs[ith][0], HID, qai, pick_a16(ctx, ith, (size_t)(FF / 128) * 2304));
                     t1 = now_ms();
                     if (ith == 0) g_fb[2] += t1 - t0;
                     t0 = now_ms();
-                    gemm16_slice(a->wg[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_g4, FF, HID);
-                    gemm16_slice(a->wu[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_u4, FF, HID);
+                    gemm16_slice(Bp(a->wg[l], l, 4), pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_g4, FF, HID);
+                    gemm16_slice(Bp(a->wu[l], l, 5), pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_u4, FF, HID);
                     t1 = now_ms();
                     if (ith == 0) g_fb[3] += t1 - t0;
                     t0 = now_ms();
@@ -874,7 +944,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     if (ith == 0) g_fb[6] += t1 - t0;
                     t0 = now_ms();
                     quantize_pack16(g_g4, FF, qai, pick_a16(ctx, ith, (size_t)(FF / 128) * 2304));
-                    gemm16_slice(a->wd[l], pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_d4, HID, FF);
+                    gemm16_slice(Bp(a->wd[l], l, 6), pick_a16(ctx, ith, (size_t)(FF / 128) * 2304), g_d4, HID, FF);
                     t1 = now_ms();
                     if (ith == 0) g_fb[5] += t1 - t0;
                     t0 = now_ms();
@@ -925,6 +995,10 @@ extern "C" void qwen_prefill_get_times(double * attn_ms, double * total_ms,
     if (total_ms) *total_ms = qg::g_total_ms;
     if (tcm) *tcm = qg::g_attn_tcm;
 }
+
+// wave 13: 0 = original blob + in-kernel XOR, 1 = pre-XOR'd blob + nox kernel
+extern "C" void qwen_prefill_set_xor(int mode) { qg::g_xor_want = mode ? 1 : 0; }
+extern "C" int qwen_prefill_get_xor() { return qg::g_xor_on() ? 1 : 0; }
 
 extern "C" void qwen_prefill_get_phases(double * qkv_ms, double * ffn_ms) {
     if (qkv_ms) *qkv_ms = qg::g_qkv_ms;

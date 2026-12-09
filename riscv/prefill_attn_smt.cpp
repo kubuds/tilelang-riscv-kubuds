@@ -17,6 +17,17 @@
 enum { BM64E = 64 };
 
 static int32_t g_offE[64];
+
+// wave 13: row max over the 8 lanes of each row (lane = row*8 + col), the same
+// XOR-shuffle tree as rowsum8. Replaces the wave-5 scalar per-row max loop,
+// which cost ~240 scalar ops per 8-row group.
+static inline vfloat32m2_t rowmax8_e(vfloat32m2_t v, vuint32m2_t x1, vuint32m2_t x2,
+                                     vuint32m2_t x4, size_t vl) {
+    v = __riscv_vfmax_vv_f32m2(v, __riscv_vrgather_vv_f32m2(v, x1, vl), vl);
+    v = __riscv_vfmax_vv_f32m2(v, __riscv_vrgather_vv_f32m2(v, x2, vl), vl);
+    v = __riscv_vfmax_vv_f32m2(v, __riscv_vrgather_vv_f32m2(v, x4, vl), vl);
+    return v;
+}
 static void init_idxE() {
     for (int i = 0; i < 64; i++) g_offE[i] = (i % 8) - (i / 8);
 }
@@ -131,7 +142,7 @@ struct WkE {
     f16 *kp; f16 *vt; f16 *qp; float *s; f16 *pt; f16 *vtcm;
     f16 fq[16 * 512]; float fs[8 * 64]; f16 fpt[8 * 64];
     f16 fv[8192];
-    int pid; float *ot; float ms[64]; float lv[8][64];
+    int pid; float *ot; float ms[8 * 64]; float lv[8][64];
     float fb[BM64E * HD] __attribute__((aligned(64)));
 };
 static WkE g_wkE[4];
@@ -153,7 +164,7 @@ const int nqb = N / BM64E;
         for (int t = 0; t < BM64E * HD; t++) w.ot[t] = 0.0f;
         for (int g = 0; g < BM64E / 8; g++)
             for (int t = 0; t < 64; t++) w.lv[g][t] = 0.0f;
-        for (int t = 0; t < 64; t++) w.ms[t] = -1e30f;
+        for (int t = 0; t < 8 * 64; t++) w.ms[t] = -1e30f;
         pack_q64_e(a.Q, N, h, q0, w.qp);
         for (int kb = 0; kb < nkb; kb++) {
             const f16 *kbase = w.kp + (size_t)kb * 8 * 64;
@@ -174,22 +185,19 @@ const int nqb = N / BM64E;
                 }
                 vfloat32m2_t tmax = ld32(w.s, vl);
                 for (int j = 1; j < 8; j++) tmax = __riscv_vfmax_vv_f32m2(tmax, ld32(w.s + j * 64, vl), vl);
-                vfloat32m1_t red = __riscv_vfredmax_vs_f32m2_f32m1(tmax, __riscv_vfmv_v_f_f32m1(-1e30f, 1), vl);
-                float tb[64];
-                st32(tb, __riscv_vfmul_vf_f32m2(tmax, 0.08838834764831845f, vl), vl);
-                float alpha[8], mvec[64], withal[64];
-                int need_scale = 0;
-                for (int q = 0; q < 8; q++) {
-                    float mx = tb[q * 8];
-                    for (int k = 1; k < 8; k++) if (tb[q * 8 + k] > mx) mx = tb[q * 8 + k];
-                    const float mold = w.ms[g * 8 + q];
-                    const float mn = mx > mold ? mx : mold;
-                    need_scale |= (mn != mold);
-                    alpha[q] = (mold == -1e30f) ? 0.0f : __builtin_expf(mold - mn);
-                    w.ms[g * 8 + q] = mn;
-                    for (int k = 0; k < 8; k++) { mvec[q * 8 + k] = mn; withal[q * 8 + k] = alpha[q]; }
-                }
-                vfloat32m2_t mv = __riscv_vle32_v_f32m2(mvec, vl);
+                vfloat32m2_t tm = __riscv_vfmul_vf_f32m2(tmax, 0.08838834764831845f, vl);
+                vfloat32m2_t m8 = rowmax8_e(tm, __riscv_vle32_v_u32m2(g_ix1, vl),
+                                            __riscv_vle32_v_u32m2(g_ix2, vl),
+                                            __riscv_vle32_v_u32m2(g_ix4, vl), vl);
+                float *ms = w.ms + g * 64;
+                vfloat32m2_t mold = ld32(ms, vl);
+                vfloat32m2_t mv = __riscv_vfmax_vv_f32m2(m8, mold, vl);
+                vbool16_t chg = __riscv_vmfne_vv_f32m2_b16(mv, mold, vl);
+                const int need_scale = __riscv_vfirst_m_b16(chg, vl) >= 0;
+                // exp(mold - mv); the first block's mold = -1e30 clamps to -80,
+                // giving ~2e-35, which is 0 for the zero-initialised acc/lv.
+                vfloat32m2_t avec = vexp(__riscv_vfsub_vv_f32m2(mold, mv, vl), vl);
+                st32(ms, mv, vl);
                 vfloat32m2_t psum = __riscv_vfmv_v_f_f32m2(0.0f, vl);
                 for (int j = 0; j < 8; j++) {
                     vfloat32m2_t sc = __riscv_vfmul_vf_f32m2(ld32(w.s + j * 64, vl), 0.08838834764831845f, vl);
@@ -198,12 +206,11 @@ const int nqb = N / BM64E;
                     __riscv_vse16_v_f16m1(w.pt + j * 64, __riscv_vfncvt_f_f_w_f16m1(pj, vl), vl);
                 }
                 __riscv_vse32_v_f32m2(w.lv[g], __riscv_vfadd_vv_f32m2(
-                    __riscv_vfmul_vv_f32m2(__riscv_vle32_v_f32m2(w.lv[g], vl), __riscv_vle32_v_f32m2(withal, vl), vl),
+                    __riscv_vfmul_vv_f32m2(__riscv_vle32_v_f32m2(w.lv[g], vl), avec, vl),
                     psum, vl), vl);
                 if (need_scale) {
-                    vfloat32m2_t av = __riscv_vle32_v_f32m2(withal, vl);
                     for (int d = 0; d < 16; d++)
-                        st32(acc + d * 64, __riscv_vfmul_vv_f32m2(ld32(acc + d * 64, vl), av, vl), vl);
+                        st32(acc + d * 64, __riscv_vfmul_vv_f32m2(ld32(acc + d * 64, vl), avec, vl), vl);
                 }
                 pv_block(w.pt, w.vtcm, acc);
                 pv_block(w.pt, w.vtcm + 8 * 64, acc + 8 * 64);

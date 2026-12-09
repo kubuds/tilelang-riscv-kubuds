@@ -27,6 +27,17 @@ lib.qwen_prefill_get_times.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.P
 lib.qwen_prefill_get_phases.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double)]
 lib.qwen_prefill_get_ffn_split.argtypes = [ctypes.POINTER(ctypes.c_double)]
 lib.qwen_prefill_get_qkv_split.argtypes = [ctypes.POINTER(ctypes.c_double)]
+if hasattr(lib, "qwen_prefill_set_xor"):
+    lib.qwen_prefill_set_xor.argtypes = [ctypes.c_int]
+    lib.qwen_prefill_get_xor.argtypes = []
+    lib.qwen_prefill_get_xor.restype = ctypes.c_int
+
+
+def set_xor(m):
+    if hasattr(lib, "qwen_prefill_set_xor"):
+        lib.qwen_prefill_set_xor(m)
+        return lib.qwen_prefill_get_xor()
+    return -1
 
 LAST = {"attn_ms": 0.0, "tcm": 0, "qkv_ms": 0.0, "ffn_ms": 0.0}
 
@@ -149,6 +160,9 @@ def main():
     ap.add_argument("--diag", action="store_true")
     ap.add_argument("--new-only", action="store_true")
     ap.add_argument("--attn", default="smt", choices=["smt", "blas", "both"])
+    ap.add_argument("--xor", type=int, default=0, help="1 = pre-XOR weights + nox kernel (wave 13; measured 0.95x, default off)")
+    ap.add_argument("--xor-ab", action="store_true", help="A/B the pre-XOR GEMM path at each N")
+    ap.add_argument("--repeat", type=int, default=0, help="run prefill_new k times, print pairwise logit maxdiff")
     args = ap.parse_args()
     print("lib", lib._name, "load", os.getloadavg()[0])
     text = ("The history of computing is a long story of ideas that became machines. "
@@ -160,9 +174,47 @@ def main():
 
     warm = all_ids[:8]
     set_attn(0 if args.attn == "blas" else 1)
+    print("xor state", set_xor(args.xor))
     prefill_old(warm)
     prefill_new(warm)
-    print("attn modes", args.attn)
+    print("attn modes", args.attn, "xor", set_xor(args.xor))
+
+    if args.repeat:
+        for n in [int(x) for x in args.ns.split(",")]:
+            ids = all_ids[:n]
+            prev = None
+            for k in range(args.repeat):
+                f, t = prefill_new(ids)
+                lg = logits[:VOCAB].copy()
+                tag = "" if prev is None else f"  maxdiff_vs_prev {np.abs(lg-prev).max():.3e}"
+                print(f"N={n} run{k} {t*1e3:9.1f} ms  first {f}{tag}")
+                prev = lg
+        return
+
+    if args.xor_ab:
+        for n in [int(x) for x in args.ns.split(",")]:
+            ids = all_ids[:n]
+            print("  xor state ->", set_xor(0))
+            f0, t0 = prefill_new(ids); l0 = logits[:VOCAB].copy(); s0 = dict(LAST)
+            print("  xor state ->", set_xor(1))
+            f1, t1 = prefill_new(ids); l1 = logits[:VOCAB].copy(); s1 = dict(LAST)
+            print("  xor state ->", set_xor(0))
+            f0b, t0b = prefill_new(ids); l0b = logits[:VOCAB].copy()
+            d = np.abs(l0 - l1).max()
+            print(f"N={n:4d} xor0 {t0*1e3:8.1f} ms  xor1 {t1*1e3:8.1f} ms  ratio {t0/t1:5.3f}  "
+                  f"maxdiff {d:.3e}  repeat {np.abs(l0-l0b).max():.3e}  first {f0}/{f1}  "
+                  f"qkv {s0.get('qkv_ms',0):.0f}/{s1.get('qkv_ms',0):.0f} "
+                  f"ffn {s0.get('ffn_ms',0):.0f}/{s1.get('ffn_ms',0):.0f}")
+            for tag, s in (("xor0", s0), ("xor1", s1)):
+                fb = s.get("fb")
+                if fb:
+                    print(f"  {tag} ffn split: o_proj {fb[0]:.0f} res {fb[1]:.0f} norm+quant {fb[2]:.0f} "
+                          f"gate+up {fb[3]:.0f} silu {fb[4]:.0f} down {fb[5]:.0f} barrier {fb[6]:.0f}")
+                qb = s.get("qb")
+                if qb:
+                    print(f"  {tag} qkv split: norm+quant {qb[0]:.0f} gemm {qb[1]:.0f} barrier {qb[2]:.0f} "
+                          f"q-head {qb[3]:.0f} kv-head {qb[4]:.0f}")
+        return
 
     if args.diag:
         n = max(int(x) for x in args.ns.split(","))

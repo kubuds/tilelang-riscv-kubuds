@@ -374,3 +374,39 @@ nibbles matches the vendor m4 reference (rel 3.4e-03/7.2e-03) and (b) a worker-
 side checksum confirmed the worker reads the copied blocks byte-exactly. The
 same engine with the runtime XOR restored and a double-XORed copy is also wrong,
 so the fault is in the copy/use plumbing, not the kernel transform; shelved.
+
+46. Prefill input norm and attention row max vectorized; pre-XOR GEMM retried and left off (2026-12-09, wave 13).
+   (a) The prefill input norm (16 rows x HID per 16-token block, both the qkv-phase
+   and the FFN-phase site) used the scalar rmsnorm; it now calls rmsnorm_v (wave 12).
+   End-to-end the two sites together move within noise (qkv norm+quant 131 -> 129 ms,
+   FFN 123 -> 124 at N=1024): the per-block counter is dominated by m16_qpack128, not
+   by the norm.
+   (b) prefill_attn_smt.cpp: the wave-5 per-row running max was ~240 scalar ops per
+   8-row group (8 row maxima, 8 expf, two 64-float stack fills per kv block). It is
+   now rowmax8_e, the rowsum8 XOR-shuffle tree (i^1, i^2, i^4) with vfmax, plus a
+   vector vexp for the rescale factor exp(mold - mv); the running max lives as one
+   64-lane vector per group (WkE::ms is 8*64 floats). First-block alpha is exp(-1e30)
+   clamped to exp(-80), ~2e-35, against zeroed acc/lv. Attention at N=1024: 539 -> 465
+   ms (14%); kernel check bench/test_prefill_attn_engine.py rel 1.65e-04 at N=256.
+   (c) Pre-XOR weights, retried after wave 12 shelved it: qwen_prefill_fwd can build a
+   248 MB copy of the packed qkv/o/ffn weights with the 512 nibble bytes of every
+   576-byte k-block XORed by 0x88 (ensure_xor) and run a nox variant of the m16 GEMM
+   (same asm without the four vxor). Selector qwen_prefill_set_xor(), default 0.
+   On a quiet board the path is bitwise identical to the runtime-XOR path (logit
+   maxdiff 0.0, repeat 0.0, same first token at 128/256/512/1024) but SLOWER:
+   3032-3045 vs 2893-2906 ms at N=1024 (0.95x), all of it in gate+up (622 -> 766 ms);
+   qkv gemm 368 -> 355 and o_proj 172 -> 168 improve. Not enabled. Wave 12's
+   "wrong logits when wired in" (first token 5307 vs 220) could not be reproduced and
+   matches the corruption observed whenever the board's concurrent spacemit-Triton
+   pytest batch occupies the same A100 cluster (logit maxdiff 1.5e+01, 10 s barriers);
+   treat that report as measurement interference.
+   Numbers (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, same process, tlrun; load 9.4 but
+   no competing pytest: barriers 1-28 ms): TTFT N=128/256/512/1024 = 333/665/1368/2830
+   ms vs 336/671/1377/2918 in wave 12 (1.01/1.01/1.01/1.03x; 8.94x/10.52x/13.30x/
+   18.80x over token-by-token). Phases at N=1024: attention 539 -> 465, qkv 625 -> 618,
+   FFN 1753 -> 1746. Greedy 16 ids identical to the token-by-token path at all four
+   lengths; logit maxdiff 0.54-0.94 (rel 2.0-3.5e-02), the same class as waves 11/12.
+   Harness: bench/qwen_prefill_cli.py gained --xor {0,1}, --xor-ab (per-N A/B with a
+   bitwise logit compare) and --repeat k; /work/mahiru/tl-campaign/bin/tlrun.sh now
+   also waits for triton313 pytest runs and requires a 20 s quiet window, because two
+   concurrent spert streams corrupt each other's TCM.
