@@ -456,3 +456,26 @@ so the fault is in the copy/use plumbing, not the kernel transform; shelved.
    Standalone 4-worker driver, N=1024, 3 runs: 16.3 -> 15.3 ms/layer (1.06x).
    TCM layout shifts: score buffer 4 KB at 49152, P 2 KB at 53248, V staging at
    55296, K pack at 71680 (was 68608); WkE fallback arrays grow to 16-row tiles.
+
+47. Prefill attention 32-row A tile and one K/V pack per KV head (2026-12-10, wave 16).
+qk_block_m32 / pv_block_m32 in riscv/prefill_attn_smt.cpp: four A registers (rows 0-7/
+8-15/16-23/24-31) and two B tiles per pass, four passes for QK and eight for PV, eight m2
+accumulators = 4 halves x 2 tiles. The vmadot count is unchanged (8 per iteration); K/V TCM
+traffic per row halves again (wave 15's 16-row tile already halved it once). S is
+[pass][half][j][64] (8 KB), P is [kg][half4][64] (4 KB); TCM layout: score 8 KB at 49152,
+P 4 KB at 57344, V staging at 61440, K pack at 77824 (was 71680). A fully masked 16-row half
+zeroes its P so one 32-row PV pass can run per group. The worker loop now packs K/V once per
+KV head and runs both q heads of that head (GQA nkvg=2), halving pack_k_e/pack_v_e.
+   Verification: engine-entry unit test rel 1.654e-04 (N=256) / 1.744e-04 (N=1024), identical
+to wave 15; standalone 4-worker driver 15.25 -> 13.90 ms/layer at N=1024 (1.10x), 2.03 -> 1.75
+at N=256 (1.17x), output bitwise identical to wave 15 (O dumped and cmp, both lengths).
+   Engine (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, same process, tlrun, load 3.85; token-by-
+token in the same session 2.94/6.94/18.14/53.19 s): TTFT N=128/256/512/1024 =
+327.5/653.6/1320.5/2762.7 ms (wave 15: 329.3/658.4/1339.7/2791.3), attention phase 22.0/51.5/
+127.9/384.6 ms (wave 15 N=1024: 420.7), 1.09x on attention, 1.01x end to end; speedup over
+token-by-token 8.97x/10.62x/13.73x/19.25x; greedy 16 ids identical to the token-by-token
+path at all four lengths (first token 6551/6777/2613/311), logit maxdiff 0.54-0.94 (same
+class as waves 11-15).
+   Regression: cpu atomic + vec 27 passed, llvm atomic 3 passed (per file, TL_PRELOAD=1).
+   Build: same libime2bridge line as wave 10 with tilelang-0.1.15/riscv/prefill_attn_smt.cpp;
+   product built as libime2bridge.w16.so and smoke-tested before replacing.
