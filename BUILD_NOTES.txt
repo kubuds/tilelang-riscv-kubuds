@@ -337,3 +337,40 @@ are. qwen_prefill_set_attn and the decode graph are untouched; the wave-10 .so i
 board as libime2bridge.w10keep.so.
    Regression: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
 bench/test_prefill_attn_engine.py unchanged.
+
+45. Vectorized q/k head stage in the prefill entry (2026-12-09, wave 12). The
+prefill's q/k head loops (qk-norm, RoPE, head-major copies, fp16 conversion) were
+plain scalar C++ on the A100 workers: 189 ms (q) + 121 ms (kv) of the 3115 ms
+TTFT at N=1024, i.e. 1.64 us per (head, token). Three RVV helpers replace them:
+rmsnorm_v (vfredusum over m4 strips), rope_v (two 64-lane halves with contiguous
+cos/sin loads), f32_to_f16_v (vfncvt). Probe bench/w12_qhead_probe2.cpp (4 A100
+workers, warm, 28 layers of the q stage): scalar 145 ms, vector 61.5 ms with the
+fp32 Q copy, 26.3 ms without; the X100 host does the same work in 78 ms on 8
+threads, so moving it out of the workers buys nothing.
+   The fp32 head-major Q buffer (g_pq) is only read by the OpenBLAS attention
+fallback and by qwen_prefill_capture, so the SMT path skips it (need_pq): that
+removes a 235 MB write per prefill. When SMT returns nonzero the fallback
+rebuilds g_pq from the fp16 Q and prints the usual warning.
+   Engine (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, same process, tlrun, load 3.7;
+the token-by-token path in the same session took 2.97/7.00/18.21/53.09 s): TTFT
+N=128/256/512/1024 = 336/671/1377/2918 ms vs 360/720/1474/3115 for wave 11,
+1.07x at every length; speedup over token-by-token 8.83x/10.43x/13.22x/18.19x.
+Phases at N=1024: q-head 189 -> 47 ms, kv-head 121 -> 63 ms; qkv 625, FFN 1753,
+attention 539, GEMM 1662 unchanged. Greedy 16 ids identical to the token-by-
+token path at the four lengths (130/1000 were checked in the wave-11 harness
+with the same code path); logit maxdiff vs that path 0.78 (rel 2.9e-02) at
+N=1024, the same class as wave 11 (0.69-0.83); the small change comes from the
+rmsnorm reduction order and 1-ulp rounding in rope.
+   Regression: cpu 9 files 88 passed, llvm 5 files 18 passed (per file,
+TL_PRELOAD=1); bench/test_prefill_attn_engine.py rel 1.55e-4.
+   Negative result, kept out of the engine: the m16 GEMM can drop its four per-k-
+block vxor instructions if the weight nibbles are pre-XORed with 0x88. Probe
+mode 5 (bench/m16g_probe.cpp) measures 0.140 vs 0.153 ms at K=1024/N=3072 and
+0.127 vs 0.155 ms at K=3072/N=1024 (1.09x/1.22x) with identical numerics. An
+engine integration that copies the weights into a 231 MB pre-XORed buffer
+produced wrong logits (first token at N=1: 5307 vs 220) even though (a) a
+standalone test of the same m16_gemm on a real repacked weight with pre-XORed
+nibbles matches the vendor m4 reference (rel 3.4e-03/7.2e-03) and (b) a worker-
+side checksum confirmed the worker reads the copied blocks byte-exactly. The
+same engine with the runtime XOR restored and a double-XORed copy is also wrong,
+so the fault is in the copy/use plumbing, not the kernel transform; shelved.

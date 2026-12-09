@@ -228,6 +228,39 @@ static void gemm16(const uint8_t * a16, const uint8_t * b, float * c, size_t cou
     "vfwmacc.vv " A3 ", v11, v12\n\t" \
     "addi s2, s2, 640\n\t"
 
+#define VGX(A0, A1, A2, A3) \
+    "addi s3, s2, 512\n\t" \
+    "addi s4, s2, 1024\n\t" \
+    "vsetvli t0, x0, e16, m1\n\t" \
+    "vle16.v v12, (s4)\n\t" \
+    "vmv.v.i v8, 0\n\t" "vmv.v.i v9, 0\n\t" "vmv.v.i v10, 0\n\t" "vmv.v.i v11, 0\n\t" \
+    "li t2, 4\n\t" \
+    "2:\n\t" \
+    "li t1, 32\n\t" \
+    "vsetvli t0, t1, e16\n\t" \
+    "vle16.v v0, (s1)\n\t" \
+    "addi s1, s1, 64\n\t" \
+    "vfmul.vf v1, v0, fa5\n\t" \
+    "vsetvli t0, x0, e8\n\t" \
+    "vl4r.v v4, (s1)\n\t" \
+    "addi s1, s1, 512\n\t" \
+    "vle8.v v2, (s2)\n\t" \
+    "vle8.v v3, (s3)\n\t" \
+    "vsetvli t0, x0, e16, m1\n\t" \
+    VMAD("v8", "v4", 0) VMAD("v9", "v5", 1) VMAD("v10", "v6", 2) VMAD("v11", "v7", 3) \
+    "addi s2, s2, 128\n\t" \
+    "addi s3, s3, 128\n\t" \
+    "addi t2, t2, -1\n\t" \
+    "bnez t2, 2b\n\t" \
+    "vfwmacc.vv " A0 ", v8, v12\n\t" \
+    "vfwmacc.vv " A1 ", v9, v12\n\t" \
+    "vfwmacc.vv " A2 ", v10, v12\n\t" \
+    "vfwmacc.vv " A3 ", v11, v12\n\t" \
+    "addi s2, s2, 640\n\t"
+
+
+// mode 5: B pre-XORed with 0x88 at repack time, so the inner loop drops
+// four vxor per k block. Weight bytes double? No: same bytes, same layout.
 static void gemm16g(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n, size_t k_blks, size_t ldc) {
     const size_t ldc_b = ldc * 4;
     const int ng = (int)(k_blks / 4);
@@ -278,6 +311,59 @@ static void gemm16g(const uint8_t * a16, const uint8_t * b, float * c, size_t co
             : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&c16v), [C88] "r"(c88)
             : "t0", "t1", "t2", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "fa5",
               "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14",
+              "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+              "v28", "v29", "v30", "v31", "memory");
+    }
+}
+static void gemm16g_nox(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n, size_t k_blks, size_t ldc) {
+    const size_t ldc_b = ldc * 4;
+    const int ng = (int)(k_blks / 4);
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const uint8_t * bp = b + (ni / 32) * k_blks * 576;
+        float * dst = c + ni;
+        asm volatile(
+            "vsetvli t0, x0, e8, m1\n\t"
+            "flh fa5, (%[S16])\n\t"
+            "vsetvli t0, x0, e32, m1\n\t"
+            VZERO("v16") VZERO("v17") VZERO("v18") VZERO("v19") VZERO("v20") VZERO("v21")
+            VZERO("v22") VZERO("v23") VZERO("v24") VZERO("v25") VZERO("v26") VZERO("v27")
+            VZERO("v28") VZERO("v29") VZERO("v30") VZERO("v31")
+            "mv s1, %[BP]\n\t"
+            "mv s2, %[AP]\n\t"
+            "mv t4, %[NG]\n\t"
+            "1:\n\t"
+            "mv s5, s1\n\t"
+            VGX("v16", "v18", "v20", "v22")
+            "mv s1, s5\n\t"
+            VGX("v24", "v26", "v28", "v30")
+            "addi t4, t4, -1\n\t"
+            "bnez t4, 1b\n\t"
+            "li t6, 8\n\t"
+            "mul s3, %[LDC], t6\n\t"
+            "add s3, %[DST], s3\n\t"
+            "li t6, 4\n\t"
+            "mul t4, %[LDC], t6\n\t"
+            "vsetivli t0, 8, e32, m1\n\t"
+            "addi t5, %[DST], 0\n\t"   VSTR("v16")
+            "add t5, %[DST], t4\n\t"   VSTR("v17")
+            "addi t5, %[DST], 32\n\t"  VSTR("v18")
+            "addi t5, %[DST], 32\n\t"  "add t5, t5, t4\n\t" VSTR("v19")
+            "addi t5, %[DST], 64\n\t"  VSTR("v20")
+            "addi t5, %[DST], 64\n\t"  "add t5, t5, t4\n\t" VSTR("v21")
+            "addi t5, %[DST], 96\n\t"  VSTR("v22")
+            "addi t5, %[DST], 96\n\t"  "add t5, t5, t4\n\t" VSTR("v23")
+            "addi t5, s3, 0\n\t"       VSTR("v24")
+            "addi t5, s3, 0\n\t"       "add t5, t5, t4\n\t" VSTR("v25")
+            "addi t5, s3, 32\n\t"      VSTR("v26")
+            "addi t5, s3, 32\n\t"      "add t5, t5, t4\n\t" VSTR("v27")
+            "addi t5, s3, 64\n\t"      VSTR("v28")
+            "addi t5, s3, 64\n\t"      "add t5, t5, t4\n\t" VSTR("v29")
+            "addi t5, s3, 96\n\t"      VSTR("v30")
+            "addi t5, s3, 96\n\t"      "add t5, t5, t4\n\t" VSTR("v31")
+            : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst)
+            : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&c16v)
+            : "t0", "t1", "t2", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "fa5",
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12",
               "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
               "v28", "v29", "v30", "v31", "memory");
     }
@@ -453,6 +539,8 @@ struct P {
     float * C2;
     float * C3;
     float * C4;
+    float * C5;
+    uint8_t * Bx;
     float * tms;        // [0]=ref [1]=m16 [2]=m16 tcm [3]=m16g
     int K, N, kb, nblk;
 };
@@ -474,6 +562,13 @@ int main(int argc, char ** argv) {
             for (int n = 0; n < 32; ++n) scl[n] = (_Float16)(0.002f + 0.0005f * (n % 7));
             for (int i = 64; i < 576; ++i) blk[i] = (uint8_t)((i * 37 + k * 11 + t) & 0xFF);
         }
+    uint8_t * Bx = (uint8_t *)aligned_alloc(64, b_bytes);
+    memcpy(Bx, B, b_bytes);
+    for (int t = 0; t < nblk; ++t)
+        for (int k = 0; k < kb; ++k) {
+            uint8_t * blk = Bx + ((size_t)t * kb + k) * 576;
+            for (int i = 64; i < 576; ++i) blk[i] ^= 0x88;
+        }
     float * A = (float *)aligned_alloc(64, (size_t)16 * K * 4);
     for (int r = 0; r < 16; ++r)
         for (int k = 0; k < K; ++k) A[(size_t)r * K + k] = frand() * (1.0f + 0.1f * r);
@@ -492,6 +587,8 @@ int main(int argc, char ** argv) {
     p.C2 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
     p.C3 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
     p.C4 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
+    p.C5 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
+    p.Bx = Bx;
     p.tms = (float *)aligned_alloc(64, 64);
 
     spert::StreamConfig c; c.n_cores = 4;
@@ -511,7 +608,7 @@ int main(int argc, char ** argv) {
                     rvv::quantize_a_4row_i8(32, p->A + (size_t)g * 4 * p->K, p->K, (uint8_t *)q8[g]);
                 }
                 if (getenv("QUANTONLY")) return;
-                if (mode == 3 || mode == 4) {
+                if (mode >= 3) {
                     qpack128(p->A, p->K, p->a16g[ith]);
                     if (getenv("PREPONLY")) return;
                     if (!getenv("NOSYNC")) ctx->sync();
@@ -519,9 +616,12 @@ int main(int argc, char ** argv) {
                     if (mode == 3)
                         gemm16g(p->a16g[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
                                 p->C3 + n0, (size_t)(n1 - n0), p->kb, p->N);
-                    else
+                    else if (mode == 4)
                         gemm16h(p->a16g[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
                                 p->C4 + n0, (size_t)(n1 - n0), p->kb, p->N);
+                    else
+                        gemm16g_nox(p->a16g[ith], p->Bx + (size_t)(n0 / 32) * p->kb * 576,
+                                    p->C5 + n0, (size_t)(n1 - n0), p->kb, p->N);
                     double t1 = now_ms();
                     if (ith == 0) p->tms[mode] = (float)(t1 - t0);
                     return;
@@ -555,8 +655,8 @@ int main(int argc, char ** argv) {
     };
 
     memset(p.C, 0, (size_t)16 * N * 4); memset(p.Cref, 0, (size_t)16 * N * 4);
-    memset(p.C2, 0, (size_t)16 * N * 4); memset(p.C3, 0, (size_t)16 * N * 4); memset(p.C4, 0, (size_t)16 * N * 4);
-    run(0); if (!getenv("ONLYREF")) { run(1); run(2); run(3); run(4); }
+    memset(p.C2, 0, (size_t)16 * N * 4); memset(p.C3, 0, (size_t)16 * N * 4); memset(p.C4, 0, (size_t)16 * N * 4); memset(p.C5, 0, (size_t)16 * N * 4);
+    run(0); if (!getenv("ONLYREF")) { run(1); run(2); run(3); run(4); run(5); }
     double md = 0, mc = 0;
     for (size_t i = 0; i < (size_t)16 * N; ++i) {
         md = std::max(md, fabs((double)p.Cref[i] - p.C[i]));
@@ -570,22 +670,25 @@ int main(int argc, char ** argv) {
     }
     double m4e = 0;
     for (size_t i = 0; i < (size_t)16 * N; ++i) m4e = std::max(m4e, fabs((double)p.Cref[i] - p.C4[i]));
-    printf("  tcm maxabs %.3e rel %.2e   m16g maxabs %.3e rel %.2e   m16h maxabs %.3e rel %.2e  sb_size %zu\n",
-           m2, m2 / (mc + 1e-9), m3, m3 / (mc + 1e-9), m4e, m4e / (mc + 1e-9), g_sb[0]);
+    double m5 = 0;
+    for (size_t i = 0; i < (size_t)16 * N; ++i) m5 = std::max(m5, fabs((double)p.Cref[i] - p.C5[i]));
+    printf("  tcm maxabs %.3e rel %.2e   m16g maxabs %.3e rel %.2e   m16h maxabs %.3e rel %.2e  m16nox maxabs %.3e rel %.2e  sb_size %zu\n",
+           m2, m2 / (mc + 1e-9), m3, m3 / (mc + 1e-9), m4e, m4e / (mc + 1e-9), m5, m5 / (mc + 1e-9), g_sb[0]);
     for (int i = 0; i < 4; ++i) printf("  C[%d] %.4f  Cref[%d] %.4f  C3[%d] %.4f\n", i, p.C[i], i, p.Cref[i], i, p.C3[i]);
 
-    double best[5] = {1e30, 1e30, 1e30, 1e30, 1e30};
+    double best[6] = {1e30, 1e30, 1e30, 1e30, 1e30, 1e30};
     for (int r = 0; r < reps + 1; ++r) {
-        for (int mode = 0; mode < (getenv("ONLYREF") ? 1 : 5); ++mode) {
+        for (int mode = 0; mode < (getenv("ONLYREF") ? 1 : 6); ++mode) {
             p.tms[mode] = 0;
             run(mode);
             if (r > 0) best[mode] = std::min(best[mode], (double)p.tms[mode]);
         }
     }
-    printf("B %.2f MB  m4x4 %.3f ms  m16 %.3f  m16tcm %.3f  m16g %.3f  m16h %.3f ms\n",
-           b_bytes / 1e6, best[0], best[1], best[2], best[3], best[4]);
+    printf("B %.2f MB  m4x4 %.3f ms  m16 %.3f  m16tcm %.3f  m16g %.3f  m16h %.3f  m16nox %.3f ms\n",
+           b_bytes / 1e6, best[0], best[1], best[2], best[3], best[4], best[5]);
     printf("  speedup vs m4: %.2fx %.2fx %.2fx %.2fx   vs m16: %.2fx %.2fx %.2fx\n",
            best[0] / best[1], best[0] / best[2], best[0] / best[3], best[0] / best[4],
            best[1] / best[2], best[1] / best[3], best[1] / best[4]);
+    printf("  m16g_nox vs m16g: %.2fx  (pre-XOR B)\n", best[3] / best[5]);
     return 0;
 }

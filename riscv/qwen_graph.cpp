@@ -79,6 +79,56 @@ static inline void rope(float * v, int hd, int pos, const float * cosT, const fl
     }
 }
 
+// wave 12: RVV versions of the prefill q/k head stage. The scalar loop measured
+// 1.64 us per (head, token) on an A100 core; the vector versions bring the whole
+// 28-layer stage from 145 ms (4 workers, bench/w12_qhead_probe2 mode 0) to
+// 61 ms with the fp32 Q copy and 26 ms without it (mode 1/2).
+static inline void rmsnorm_v(const float * __restrict x, const float * __restrict w,
+                             float * __restrict y, int n, float eps) {
+    vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t v = __riscv_vle32_v_f32m4(x + i, vl);
+        red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, vl), red, vl);
+        i += (int)vl;
+    }
+    const float r = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)n + eps);
+    i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t v = __riscv_vle32_v_f32m4(x + i, vl);
+        vfloat32m4_t wv = __riscv_vle32_v_f32m4(w + i, vl);
+        __riscv_vse32_v_f32m4(y + i, __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(v, r, vl), wv, vl), vl);
+        i += (int)vl;
+    }
+}
+static inline void rope_v(float * v, int hd, int pos, const float * cosT, const float * sinT) {
+    const int half = hd / 2;
+    int d = 0;
+    while (d < half) {
+        size_t vl = __riscv_vsetvl_e32m2((size_t)(half - d));
+        vfloat32m2_t av = __riscv_vle32_v_f32m2(v + d, vl);
+        vfloat32m2_t bv = __riscv_vle32_v_f32m2(v + half + d, vl);
+        vfloat32m2_t c = __riscv_vle32_v_f32m2(cosT + (size_t)pos * half + d, vl);
+        vfloat32m2_t s = __riscv_vle32_v_f32m2(sinT + (size_t)pos * half + d, vl);
+        __riscv_vse32_v_f32m2(v + d,
+            __riscv_vfsub_vv_f32m2(__riscv_vfmul_vv_f32m2(av, c, vl), __riscv_vfmul_vv_f32m2(bv, s, vl), vl), vl);
+        __riscv_vse32_v_f32m2(v + half + d,
+            __riscv_vfadd_vv_f32m2(__riscv_vfmul_vv_f32m2(av, s, vl), __riscv_vfmul_vv_f32m2(bv, c, vl), vl), vl);
+        d += (int)vl;
+    }
+}
+static inline void f32_to_f16_v(_Float16 * __restrict d, const float * __restrict s, int n) {
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t v = __riscv_vle32_v_f32m4(s + i, vl);
+        __riscv_vse16_v_f16m2(d + i, __riscv_vfncvt_f_f_w_f16m2(v, vl), vl);
+        i += (int)vl;
+    }
+}
+
 // per-worker scratch in global memory (4 workers)
 static float g_xn[4][HID];
 static float g_q[NH * HD], g_k[NKV * HD], g_v[NKV * HD], g_att[NH * HD];
@@ -616,6 +666,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     g_attn_ms = 0.0;
     g_qkv_ms = 0.0;
     g_ffn_ms = 0.0;
+    // The fp32 head-major Q copy is only read by the OpenBLAS attention fallback
+    // and by the debug capture; the SMT path consumes the fp16 copy alone.
+    const int need_pq = (g_attn_mode == 0 || g_cap_layer >= 0) ? 1 : 0;
     for (int i = 0; i < 8; ++i) g_fb[i] = 0.0;
     for (int i = 0; i < 8; ++i) g_qb[i] = 0.0;
     const size_t a_row = (size_t)(FF / 32) * spacemit_kernels::q8_blk_size(32, true);
@@ -634,7 +687,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             spert::Grid{4u},
             [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
                float * xb, float * pq, _Float16 * pqh, _Float16 * pkh, _Float16 * pvh,
-               int n, int npad, int l) {
+               int n, int npad, int l, int need_pq) {
                 const uint32_t ith = ctx->program_id(0);
                 const size_t a_row16 = a_row * 16;
                 uint8_t * qai = qa + (size_t)ith * a_row16;
@@ -670,11 +723,10 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         for (int mi = 0; mi < m; ++mi) {
                             const int i = i0 + mi;
                             float * qv = g_q4 + (size_t)mi * (NH * HD) + h * HD;
-                            rmsnorm(qv, a->qn[l], qv, HD, 1e-6f);
-                            rope(qv, HD, i, a->cosT, a->sinT);
-                            memcpy(pq + ((size_t)h * n + i) * HD, qv, HD * sizeof(float));
-                            _Float16 * qd = pqh + ((size_t)h * npad + i) * HD;
-                            for (int d = 0; d < HD; ++d) qd[d] = (_Float16)qv[d];
+                            rmsnorm_v(qv, a->qn[l], qv, HD, 1e-6f);
+                            rope_v(qv, HD, i, a->cosT, a->sinT);
+                            if (need_pq) memcpy(pq + ((size_t)h * n + i) * HD, qv, HD * sizeof(float));
+                            f32_to_f16_v(pqh + ((size_t)h * npad + i) * HD, qv, HD);
                         }
                     }
                     t1 = now_ms();
@@ -685,13 +737,12 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                             const int i = i0 + mi;
                             float * kv = g_k4 + (size_t)mi * (NKV * HD) + h * HD;
                             float * vv = g_v4 + (size_t)mi * (NKV * HD) + h * HD;
-                            rmsnorm(kv, a->kn[l], kv, HD, 1e-6f);
-                            rope(kv, HD, i, a->cosT, a->sinT);
+                            rmsnorm_v(kv, a->kn[l], kv, HD, 1e-6f);
+                            rope_v(kv, HD, i, a->cosT, a->sinT);
                             memcpy(a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD, kv, HD * sizeof(float));
                             memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD, vv, HD * sizeof(float));
-                            _Float16 * kd = pkh + ((size_t)h * npad + i) * HD;
-                            _Float16 * vd = pvh + ((size_t)h * npad + i) * HD;
-                            for (int d = 0; d < HD; ++d) { kd[d] = (_Float16)kv[d]; vd[d] = (_Float16)vv[d]; }
+                            f32_to_f16_v(pkh + ((size_t)h * npad + i) * HD, kv, HD);
+                            f32_to_f16_v(pvh + ((size_t)h * npad + i) * HD, vv, HD);
                         }
                     }
                     t1 = now_ms();
@@ -702,7 +753,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     if (ith == 0) g_qb[2] += t1 - t0;
                 }
             },
-            &a, g_qa, a_row, xb, g_pq, g_qh, g_kh, g_vh, n, npad, l);
+            &a, g_qa, a_row, xb, g_pq, g_qh, g_kh, g_vh, n, npad, l, need_pq);
         fa.sync();
         clock_gettime(CLOCK_MONOTONIC, &tq1);
         g_qkv_ms += (tq1.tv_sec - tq0.tv_sec) * 1e3 + (tq1.tv_nsec - tq0.tv_nsec) * 1e-6;
@@ -719,6 +770,8 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         if (arc != 0) {
             if (g_attn_mode == 1)
                 fprintf(stderr, "prefill_attn: smt rc=%d, falling back to OpenBLAS\n", arc);
+            if (!need_pq)
+                for (size_t t = 0; t < (size_t)n * NH * HD; ++t) g_pq[t] = (float)g_qh[t];
             prefill_attn(g_pq, a.KC + (size_t)l * NKV * maxT * HD,
                          a.VC + (size_t)l * NKV * maxT * HD, g_pa, n, maxT, 64);
         }
