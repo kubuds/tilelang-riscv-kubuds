@@ -550,3 +550,55 @@ Attention is now 7.6 ms/layer at N=1024; the <2 ms/layer target still needs the
 softmax/epilogue work split 8 ways or a different inner kernel. The larger TTFT
 items are now FFN (1443 ms) and qkv (537 ms), both still 4-worker launches that
 could use the second stream with an 8-way task split.
+
+50. Block round-robin prefill on two streams: qkv and FFN 8 workers (2026-12-10, wave 19).
+The wave-18 note left qkv and FFN as 4-worker launches. A naive column split cannot
+cross the two streams: ctx->sync() is a per-launch grid barrier, and the FFN has
+full-row dependencies (rmsnorm over HID, the A16 pack over FF) that the column split
+satisfies only because all four workers share one buffer. This wave changes the
+decomposition instead: each worker owns whole 16-token blocks (i0 = 16*wid, step
+16*nw), so every staging buffer is private (g_xs/g_q4/g_k4/g_v4/g_o4/g_d4/g_g4/g_u4/
+g_at4 gained an 8-slot outer index; the column path keeps sharing slot 0 exactly as
+before) and the pass needs no barrier at all. Both launches are then issued on the two
+4-core streams (wbase 0 and 4, nw 8) and synced host-side. Short prompts keep the
+wave-18 column split on one stream: blk = nblk >= 4 (n >= 64), overridable with
+qwen_prefill_set_blk(0/1/-1) for A/B. The last token norm + lm_head moved out of the
+FFN kernel into a separate 4-way VOCAB split launch on stream 1 after both streams
+sync (block mode only), because the single-worker GEMV cost about 10 ms at N=128.
+Bug fixed on the way: qai was qa + wid * a_row * 16 but g_qa was allocated a_row * 16
+once, so every worker past 0 wrote 4.9 KB (column split) or 1.6 MB (block mode) past
+the buffer; the wave-18 library segfaults in malloc from that corruption in a process
+that does not run the decode graph first (found while hashing logits). g_qa now has
+eight a_row*16 slots.
+In-lib A/B (same .so, qwen_prefill_set_blk 0 vs 1, warm, load 4.7-4.9): TTFT
+N=128/256/512/1024 = 265.2/522.8/1054.2/2153.7 ms (blk 0) vs 118.5/228.4/461.1/964.4
+ms (blk 1), 2.24/2.29/2.29/2.23x, and the logits md5 is identical at all four lengths
+(38a9b5e5.../e3c8b518.../9f4f2df2.../6b045a38...), i.e. block round-robin is bitwise
+identical to the column algorithm.
+Engine (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, tlrun, load 3.7): TTFT
+N=8/32/64/128/256/512/1024 = 43.9/76.0/104.1/117.3/229.5/464.3/963.2 ms vs the wave-18
+library at N=128/256/512/1024 266.5/526.5/1061.5/2178.5 ms (2.27-2.29x); speedup over
+token-by-token 25.06x/30.22x/38.92x/54.88x (old path 2.94/6.94/18.07/52.86 s in the
+same session). Greedy 16 ids identical to the token-by-token path at 128/256/512/1024
+(first 6551/6777/2613/311) and at 8/64; the N=32 mismatch is pre-existing (the wave-18
+library gives the same ids_match False and the same logit maxdiff 7.533e-01 - a decode
+near-tie, not a kernel difference). Logit maxdiff vs token-by-token 0.54-0.94 (rel
+2.0-3.5e-02), unchanged from waves 11-18. Determinism: three repeated N=256 runs,
+maxdiff 0.000e+00.
+Phases at N=1024 (worker 0, ms summed over 28 layers): qkv 247.5 (norm+quant 27, gemm
+145, q-head 25, kv-head 46), FFN 512.6 (o_proj 62, res 8, norm+quant 18, gate+up 216,
+silu 45, down 120), attention 202.5. The A16 pack dropped 130 -> 27 ms in qkv and
+127 -> 18 ms in FFN because it now runs once per block instead of once per worker.
+Weight traffic: qkv reads 4.2 GB and the FFN 10.6 GB per N=1024 prompt (Q4_0 9/16 B
+per weight, one B pass per token block), i.e. 17.1 and 20.7 GB/s over the phase times -
+at or above the 17 GB/s measured for 4 workers, so the next TTFT wins need fewer weight
+bytes per block (more rows per B read), not more workers.
+Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
+bench/test_prefill_attn_engine.py rel 1.550e-04 (N=128)/1.744e-04 (N=1024);
+bench/test_prefill_attn_smt2.py smt vs smt2 bitwise_equal=True, rel 1.654e-04.
+Build: same libime2bridge line as wave 18; product libime2bridge.w19probe.so,
+smoke-tested, then installed as libime2bridge.so; wave 18 kept as
+libime2bridge.w18keep.so.
+Next: attention is 21 percent of TTFT at N=1024 and still 7.2 ms/layer; qkv gemm 145 ms
+and FFN gate+up 216 / down 120 are at the DDR read rate, so further TTFT work needs
+fewer weight bytes per block or the softmax split.
