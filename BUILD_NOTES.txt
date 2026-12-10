@@ -602,3 +602,39 @@ libime2bridge.w18keep.so.
 Next: attention is 21 percent of TTFT at N=1024 and still 7.2 ms/layer; qkv gemm 145 ms
 and FFN gate+up 216 / down 120 are at the DDR read rate, so further TTFT work needs
 fewer weight bytes per block or the softmax split.
+
+50. m32/"more rows per B read" closed: the prefill GEMM is at a per-core issue wall, not a
+    bandwidth wall (2026-12-10, wave 20). Wave 19 read its phase times as 17.1/20.7 GB/s of weight
+    traffic and pointed the next wave at m32 (one B tile decoded for 32 rows instead of 16, halving
+    weight bytes). Three controls in one binary reject that hypothesis.
+    Probe: bench/m16g_probe.cpp gained gemm32m (mode 11: the n-tile loop runs pack lo and then pack
+    hi over the same 32-column B tile, same micro-kernel as gemm16m, A16 in global memory), mode 12
+    (m16m with the B pointer pinned to the first k-block; all n tiles read the same 576 B, L1-hot,
+    wrong results, timing only), mode 13 (two m16m calls in one launch = the 32-row baseline) and
+    run8 (two 4-core streams, every worker runs the full N, the engine block-mode shape). m32 output
+    is bitwise equal to two m16m passes (K=1024/N=3072, maxabs 0.000e+00).
+    4 workers, N/4 per worker, K=1024/N=3072 (tlrun, same process, best of 5-6, load 3.2-3.6):
+    m16m 0.126-0.132 ms; m32 0.259 vs 2x m16m 0.270 (1.03-1.04x); B-alias 0.126-0.128 (1.04-1.06x).
+    8 workers, full N per worker: m16m 0.865-0.898 ms; m32 1.403-1.419 vs 2x m16m 1.414-1.449
+    (1.01-1.03x); B-alias 0.891 (0.97x, i.e. not faster than the normal stream).
+    Removing the memory hierarchy from B entirely does not speed the kernel up at either worker
+    count: it is limited by per-core vector instruction issue, not DDR. One k-block (32 columns x
+    32 K) is about 44 vector instructions: 16 vmadot, 1 vl4r (512 B), 1 vle16 (64 B scales), 4 vle8
+    (A16 lo/hi for two 8-row groups), 3-5 vsetvli, 4-7 addi/loop. Measured 156-172 ns per k-block =
+    3.9-4.0 ns per instruction, of which vmadot is only 26.6 ns (8 pairs x 3.33 ns; bench/vrate
+    re-measured 5.56/3.33/3.33 ns for 1/2/4 chains). Side control: loading A16 as e16 (same mode as
+    vmadot, 5 vsetvli down to 3) in a separate build gives 0.892 vs 0.894 ms at 8 workers, 1.00x - no
+    headroom in the vsetvli/load-count layer either.
+    Correction to the wave-19 bandwidth account: 17-21 GB/s was a bytes-equivalent rate folded from
+    the per-core issue rate across 8 workers, not a measured DDR rate. The eight workers read the
+    same weight matrix in the same n-tile order, and L2/L3 sharing makes the real DDR traffic much
+    lower than bytes-per-block implies. Before calling a GEMM bandwidth-bound, run the B-alias
+    control, not a folded GB/s number.
+    Remaining GEMM headroom: only fewer vector instructions per k-block. The concrete items are
+    interleaving the A16 lo/hi k-blocks so one vl2r loads 256 B (2 vle8 + 1 vsetvli fewer per
+    k-block, under 5%) and merging the per-group zero/fold sequence (about 2 of 44), i.e. under 10%
+    total. Attention at 7.22 ms/layer is ~3.1 ms/worker/layer of softmax (wave-16 phase 25/8) plus
+    ~0.4 ms of QK+PV vmadot, so <2 ms/layer is unreachable in this kernel family.
+    Regression: bench/test_prefill_attn_engine.py rel 1.550e-04 (N=128);
+    testing/python/cpu/test_tilelang_cpu_gemm.py 2 passed;
+    testing/python/llvm/test_tilelang_llvm_gemm.py 2 passed. Bench-only change, library untouched.

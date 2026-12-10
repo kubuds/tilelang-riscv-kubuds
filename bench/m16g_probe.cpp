@@ -9,6 +9,15 @@
 //      four k-blocks before one widening vfwmacc fold; A16 (K/128 groups,
 //      2304 B each) in global memory
 //
+//   6  m16m (wave 17): one pass over B for both 8-row groups
+//   11 m32 probe (wave 20): gemm32m, two 16-row packs run lo then hi over the
+//      same 32-column B tile; bitwise equal to mode 13. Answer: 1.01-1.04x, i.e.
+//      the kernel is per-core issue bound, B bytes are irrelevant (mode 12).
+//   12 m16m with the B pointer pinned to the first k-block (L1-hot, wrong
+//      results, timing-only control for the bandwidth question)
+//   13 two m16m calls in one launch, the 32-row baseline for mode 11
+// run8 (bottom of main): two 4-core spert streams, each worker runs the full N
+//      (the engine block-mode shape), modes 6/11/12/13.
 // A16 layout per 128-element group (g is the 8-row group, 0 = rows 0-7):
 //   g block (1152 B): [lo 4x128][hi 4x128][va 64 f16 = 128 B]
 //   group total 2304 B, groups are consecutive.
@@ -650,11 +659,11 @@ static void gemm16g_g0(const uint8_t * a16, const uint8_t * b, float * c, size_t
               "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", \
               "v28", "v29", "v30", "v31", "memory"
 
-static void gemm16m(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n, size_t k_blks, size_t ldc, int part) {
+static void gemm16m(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n, size_t k_blks, size_t ldc, int part, int alias = 0) {
     const size_t ldc_b = ldc * 4;
     const int ng = (int)(k_blks / 4);
     for (size_t ni = 0; ni < count_n; ni += 32) {
-        const uint8_t * bp = b + (ni / 32) * k_blks * 576;
+        const uint8_t * bp = b + (alias ? 0 : (ni / 32) * k_blks * 576);
         float * dst = c + ni;
         if (part == 0) {
             asm volatile(PROLOG16
@@ -667,6 +676,35 @@ static void gemm16m(const uint8_t * a16, const uint8_t * b, float * c, size_t co
         } else {
             asm volatile(PROLOG16
                 VGM1("v16", "v18", "v20", "v22", "v24", "v26", "v28", "v30", VPE16, VPE16)
+                EPILOG16 CLOBBER16);
+        }
+    }
+}
+
+// ---- wave 20 probe: m32, two 16-row packs share one pass over B ------------
+// Same micro-kernel as gemm16m; the n-tile loop runs pack lo and then pack hi
+// over the same B tile. Pass hi re-reads the B tile from cache, so DDR bytes
+// per row halve if the tile survives between the two passes.
+static void gemm32m(const uint8_t * a16l, const uint8_t * a16h, const uint8_t * b,
+                    float * c, size_t count_n, size_t k_blks, size_t ldc) {
+    const size_t ldc_b = ldc * 4;
+    const int ng = (int)(k_blks / 4);
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const size_t boff = (ni / 32) * k_blks * 576;
+        {
+            const uint8_t * a16 = a16l;
+            const uint8_t * bp = b + boff;
+            float * dst = c + ni;
+            asm volatile(PROLOG16
+                VGM("v16", "v18", "v20", "v22", "v24", "v26", "v28", "v30", VPE16, VPE16)
+                EPILOG16 CLOBBER16);
+        }
+        {
+            const uint8_t * a16 = a16h;
+            const uint8_t * bp = b + boff;
+            float * dst = c + (size_t)16 * ldc + ni;
+            asm volatile(PROLOG16
+                VGM("v16", "v18", "v20", "v22", "v24", "v26", "v28", "v30", VPE16, VPE16)
                 EPILOG16 CLOBBER16);
         }
     }
@@ -833,9 +871,9 @@ static void prequantize(float * a, int K) {
 struct P {
     const uint8_t * B;
     float * A;          // 16 x K
-    uint8_t * qa[4];    // per-worker q8 blocks (4 x k_blks*152)
-    uint8_t * a16[4];   // per-worker packed u4
-    uint8_t * a16g[4];  // per-worker per-128 group packing
+    uint8_t * qa[8];    // per-worker q8 blocks (4 x k_blks*152)
+    uint8_t * a16[8];   // per-worker packed u4
+    uint8_t * a16g[8];  // per-worker per-128 group packing
     float * C;
     float * Cref;
     float * C2;
@@ -845,6 +883,11 @@ struct P {
     float * C6;
     float * C8;
     float * C9;
+    float * C11;
+    float * C12;
+    float * C13;
+    float * Ahi;
+    uint8_t * a16h[8];
     uint8_t * Bx;
     float * tms;        // [0]=ref [1]=m16 [2]=m16 tcm [3]=m16g
     int K, N, kb, nblk;
@@ -877,16 +920,20 @@ int main(int argc, char ** argv) {
     float * A = (float *)aligned_alloc(64, (size_t)16 * K * 4);
     for (int r = 0; r < 16; ++r)
         for (int k = 0; k < K; ++k) A[(size_t)r * K + k] = frand() * (1.0f + 0.1f * r);
+    float * Ahi = (float *)aligned_alloc(64, (size_t)16 * K * 4);
+    for (int r = 0; r < 16; ++r)
+        for (int k = 0; k < K; ++k) Ahi[(size_t)r * K + k] = frand() * (1.0f + 0.1f * r);
 
     if (getenv("PREQ")) prequantize(A, K);
     P p{};
     size_t a_row = (size_t)kb * q8_blk_size(32, true);
-    for (int w = 0; w < 4; ++w) {
+    for (int w = 0; w < 8; ++w) {
         p.qa[w] = (uint8_t *)aligned_alloc(64, a_row * 16);
         p.a16[w] = (uint8_t *)aligned_alloc(64, (size_t)kb * 1024);
         p.a16g[w] = (uint8_t *)aligned_alloc(64, (size_t)(K / 128) * 2304);
+        p.a16h[w] = (uint8_t *)aligned_alloc(64, (size_t)(K / 128) * 2304);
     }
-    p.B = B; p.A = A; p.K = K; p.N = N; p.kb = kb; p.nblk = nblk;
+    p.B = B; p.A = A; p.Ahi = Ahi; p.K = K; p.N = N; p.kb = kb; p.nblk = nblk;
     p.C = (float *)aligned_alloc(64, (size_t)16 * N * 4);
     p.Cref = (float *)aligned_alloc(64, (size_t)16 * N * 4);
     p.C2 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
@@ -896,6 +943,9 @@ int main(int argc, char ** argv) {
     p.C6 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
     p.C8 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
     p.C9 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
+    p.C11 = (float *)aligned_alloc(64, (size_t)32 * N * 4);
+    p.C12 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
+    p.C13 = (float *)aligned_alloc(64, (size_t)32 * N * 4);
     p.Bx = Bx;
     p.tms = (float *)aligned_alloc(64, 64);
 
@@ -918,6 +968,7 @@ int main(int argc, char ** argv) {
                 if (getenv("QUANTONLY")) return;
                 if (mode >= 3) {
                     qpack128(p->A, p->K, p->a16g[ith]);
+                    qpack128(p->Ahi, p->K, p->a16h[ith]);
                     if (getenv("ZG1"))
                         for (int gi = 0; gi < p->K / 128; ++gi)
                             memset(p->a16g[ith] + (size_t)gi * 2304 + 1152, 0, 1152);
@@ -942,6 +993,18 @@ int main(int argc, char ** argv) {
                     else if (mode == 10)
                         gemm16g_g0(p->a16g[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
                                    p->C8 + n0, (size_t)(n1 - n0), p->kb, p->N);
+                    else if (mode == 11)
+                        gemm32m(p->a16g[ith], p->a16h[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
+                                p->C11 + n0, (size_t)(n1 - n0), p->kb, p->N);
+                    else if (mode == 12)
+                        gemm16m(p->a16g[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
+                                p->C12 + n0, (size_t)(n1 - n0), p->kb, p->N, 0, 1);
+                    else if (mode == 13) {
+                        gemm16m(p->a16g[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
+                                p->C13 + n0, (size_t)(n1 - n0), p->kb, p->N, 0);
+                        gemm16m(p->a16h[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
+                                p->C13 + (size_t)16 * p->N + n0, (size_t)(n1 - n0), p->kb, p->N, 0);
+                    }
                     else
                         gemm16g_nox(p->a16g[ith], p->Bx + (size_t)(n0 / 32) * p->kb * 576,
                                     p->C5 + n0, (size_t)(n1 - n0), p->kb, p->N);
@@ -976,11 +1039,37 @@ int main(int argc, char ** argv) {
             &p, mode);
         return fut.sync();
     };
+    spert::StreamConfig c2; c2.n_cores = 4;
+    spert::Stream st2(c2);
+    const int st2ok = st2.valid();
 
-    memset(p.C, 0, (size_t)16 * N * 4); memset(p.Cref, 0, (size_t)16 * N * 4);
-    memset(p.C2, 0, (size_t)16 * N * 4); memset(p.C3, 0, (size_t)16 * N * 4); memset(p.C4, 0, (size_t)16 * N * 4); memset(p.C5, 0, (size_t)16 * N * 4); memset(p.C6, 0, (size_t)16 * N * 4); memset(p.C8, 0, (size_t)16 * N * 4); memset(p.C9, 0, (size_t)16 * N * 4);
-    run(0); if (!getenv("ONLYREF")) { run(1); run(2); run(3); run(4); run(5); run(6); run(8); run(9); if (getenv("M10")) run(10); }
+    auto run8 = [&](int mode) {
+        auto body = [](spert::Context * ctx, P * p, int mode, int wbase) {
+            const uint32_t ith = (uint32_t)wbase + ctx->program_id(0);
+            qpack128(p->A, p->K, p->a16g[ith]);
+            qpack128(p->Ahi, p->K, p->a16h[ith]);
+            const uint8_t * bp = p->B;
+            if (mode == 6 || mode == 12)
+                gemm16m(p->a16g[ith], bp, p->C6, (size_t)p->N, p->kb, p->N, 0, (mode == 12));
+            else if (mode == 11)
+                gemm32m(p->a16g[ith], p->a16h[ith], bp, p->C11, (size_t)p->N, p->kb, p->N);
+            else {
+                gemm16m(p->a16g[ith], bp, p->C13, (size_t)p->N, p->kb, p->N, 0);
+                gemm16m(p->a16h[ith], bp, p->C13 + (size_t)16 * p->N, (size_t)p->N, p->kb, p->N, 0);
+            }
+        };
+        double t0 = now_ms();
+        auto fa = st.launch(spert::Grid{4u}, body, &p, mode, 0);
+        auto fb = st2.launch(spert::Grid{4u}, body, &p, mode, 4);
+        fa.sync();
+        if (st2ok) fb.sync();
+        return now_ms() - t0;
+    };
+
     double md = 0, mc = 0;
+    memset(p.C, 0, (size_t)16 * N * 4); memset(p.Cref, 0, (size_t)16 * N * 4);
+    memset(p.C2, 0, (size_t)16 * N * 4); memset(p.C3, 0, (size_t)16 * N * 4); memset(p.C4, 0, (size_t)16 * N * 4); memset(p.C5, 0, (size_t)16 * N * 4); memset(p.C6, 0, (size_t)16 * N * 4); memset(p.C8, 0, (size_t)16 * N * 4); memset(p.C9, 0, (size_t)16 * N * 4); memset(p.C11, 0, (size_t)32 * N * 4); memset(p.C13, 0, (size_t)32 * N * 4);
+    run(0); if (!getenv("ONLYREF")) { run(1); run(2); run(3); run(4); run(5); run(6); run(8); run(9); if (getenv("M10")) run(10); run(11); run(12); run(13); }
     for (size_t i = 0; i < (size_t)16 * N; ++i) {
         md = std::max(md, fabs((double)p.Cref[i] - p.C[i]));
         mc = std::max(mc, fabs((double)p.Cref[i]));
@@ -998,6 +1087,9 @@ int main(int argc, char ** argv) {
     printf("  tcm maxabs %.3e rel %.2e   m16g maxabs %.3e rel %.2e   m16h maxabs %.3e rel %.2e  m16nox maxabs %.3e rel %.2e  sb_size %zu\n",
            m2, m2 / (mc + 1e-9), m3, m3 / (mc + 1e-9), m4e, m4e / (mc + 1e-9), m5, m5 / (mc + 1e-9), g_sb[0]);
     for (int i = 0; i < 4; ++i) printf("  C[%d] %.4f  Cref[%d] %.4f  C3[%d] %.4f\n", i, p.C[i], i, p.Cref[i], i, p.C3[i]);
+    double m11 = 0;
+    for (size_t i = 0; i < (size_t)32 * N; ++i) m11 = std::max(m11, fabs((double)p.C13[i] - p.C11[i]));
+    printf("  m32 vs two m16m passes maxabs %.3e (%s)\n", m11, m11 == 0 ? "bitwise equal" : "DIFFERS");
     if (getenv("DIAG")) {
         for (int r = 0; r < 16; ++r) {
             double d6 = 0, d8 = 0, d9 = 0;
@@ -1026,5 +1118,23 @@ int main(int argc, char ** argv) {
            best[0] / best[1], best[0] / best[2], best[0] / best[3], best[0] / best[4],
            best[1] / best[2], best[1] / best[3], best[1] / best[4]);
     printf("  m16g_nox vs m16g: %.2fx  (pre-XOR B)\n", best[3] / best[5]);
+    double b32 = 1e30, balias = 1e30, b2x = 1e30;
+    for (int r = 0; r < reps + 1; ++r) {
+        p.tms[11] = 0; run(11); if (r > 0) b32 = std::min(b32, (double)p.tms[11]);
+        p.tms[12] = 0; run(12); if (r > 0) balias = std::min(balias, (double)p.tms[12]);
+        p.tms[13] = 0; run(13); if (r > 0) b2x = std::min(b2x, (double)p.tms[13]);
+    }
+    printf("  m32 %.3f ms vs 2x m16m %.3f ms (%.2fx)   m16m B-alias %.3f ms (%.2fx vs m16m)\n",
+           b32, b2x, b2x / b32, balias, best[6] / balias);
+    double w6 = 1e30, w11 = 1e30, w13 = 1e30, w12 = 1e30;
+    for (int r = 0; r < reps + 1; ++r) {
+        double t;
+        t = run8(6); if (r > 0) w6 = std::min(w6, t);
+        t = run8(11); if (r > 0) w11 = std::min(w11, t);
+        t = run8(13); if (r > 0) w13 = std::min(w13, t);
+        t = run8(12); if (r > 0) w12 = std::min(w12, t);
+    }
+    printf("  8w full-N per worker: m16m %.3f ms  m32 %.3f ms vs 2x m16m %.3f ms (%.2fx)  m16m B-alias %.3f ms (%.2fx)  st2 %d\n",
+           w6, w11, w13, w13 / w11, w12, w6 / w12, st2ok);
     return 0;
 }
