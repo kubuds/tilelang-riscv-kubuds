@@ -681,3 +681,43 @@ fewer weight bytes per block or the softmax split.
     Next: split the 12 q heads of the two KV heads across the four attention workers
     (attention 535 -> ~280 ms estimated, TTFT ~2.2 s), then port the same file to DS-7B
     (NKV=4, nkvg=7, FF 18944; the 341 KB A16 still fits the 384 KB TCM).
+52. DS-1.5B prefill attention: q heads split across workers (2026-12-11, wave 22).
+Wave 21 ran tl_prefill_attn_smt with nkvg=6 on NKV=2: one KV head per worker left two of
+the four A100 slots idle, 6 q heads per active worker, attention 525-535 ms of the 2447 ms
+N=1024 TTFT. riscv/prefill_attn_smt.cpp now indexes attention work as tasks: task t is KV
+head t/qs with q slice t%qs, WArgs gains a qs field, and the worker loop walks
+t = tbase + pid, step tstep. tl_prefill_attn_smt_qs (one stream) and
+tl_prefill_attn_smt2_qs (two streams, global worker w takes task w, step 8) run nkvg/qs
+q heads per task; every worker packs its own copy of its KV head. The per-head math is
+unchanged, so outputs are bitwise identical to the qs=1 path (N=128/1024 maxabs 0.000e+00
+for qs2 vs qs3 vs smt), and the engine logit maxdiff is identical to the wave-21 values
+(4.134e-01/3.459e-01/2.881e-01/3.964e-01 at N=128/256/512/1024). ds1b_prefill.cpp picks
+qs from the worker count: qs = workers/nkvh reduced until nkvg divides (8 workers -> 3,
+6 tasks; 4 workers -> 2); TL_ATTN_QS or ds1b_prefill_set_attn_qs() overrides and
+ds1b_prefill_get_attn_qs() reports the value used.
+A per-stream stride of 2 in the two-stream walk re-ran every task on two workers of the
+same stream. The output stayed bitwise identical (idempotent writes), so correctness tests
+could not see it; the kernel took exactly 2x (19.7 vs 10.1 ms/layer). The stride must be
+the global worker count (8); a 16-task control (0.6B shape, qs2, 2 tasks per worker) runs
+7.03 ms vs 7.04 for the wave-18 walk.
+Measured kernel (DS-1.5B shape, warm, best of 10, same process): per layer at N=1024 qs1
+19.25 ms (wave 21), qs2 one stream 10.06 ms, qs3 two streams 6.92 ms (2.78x); N=128
+0.87/0.48/0.36 ms. Engine (DS-1.5B all-Q4_0, MAXT 2048, warm, same process, tlrun, load
+3.2-6.8): TTFT N=128/256/512/1024 = 273.0/543.3/1127.6/2446.8 ms at TL_ATTN_QS=1 ->
+259.5/508.1/1030.9/2138.4 ms at qs 3 (1.05/1.07/1.09/1.14x); attention phase 25.3/61.5/
+169.8/525.0 -> 11.2/24.7/67.3/205.1 ms (2.26/2.49/2.52/2.56x); speedup over token-by-token
+25.6/28.0/31.2/37.1x (wave 21: 24.4/26.0/28.2/32.1x). Greedy 16 ids identical to the
+token-by-token path at 8/32/64/128/256/512/1024; short prompts (column split) 94.3/177.0/
+246.5 ms vs wave 21's 98/177/248.
+Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
+bench/test_attn_qsplit.py bitwise_equal at N=128/1024; test_prefill_attn_engine.py rel
+1.550e-04 (N=128); test_prefill_attn_smt2.py bitwise 8-worker control (rel 1.654e-04 at
+N=256); Qwen3-0.6B on the same .so N=128/1024 = 118.7/977.8 ms, first ids 6551/311
+unchanged (wave 21: 118.8/970.4, load noise).
+Build: the wave-21 libime2bridge line (5 TUs including riscv/ds1b_prefill.cpp and
+riscv/prefill_attn_smt.cpp); product libime2bridge.w22.so, smoke-tested then installed as
+libime2bridge.so (wave 21 kept as libime2bridge.w21keep.so). New bench: test_attn_qsplit.py
+(bitwise qs check) and bench_attn_qs.py (per-layer timing); ds1b_prefill_cli.py gains
+--attn-qs and prints the qs used. Next: port the blocked prefill to DS-7B (NKV=4 fills the
+four slots at qs=1, nkvg=7), and DS-1.5B attention is now 205 ms against FFN 1741 ms at
+N=1024 - FFN is again the only large phase.

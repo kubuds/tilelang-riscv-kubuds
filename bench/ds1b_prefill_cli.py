@@ -21,6 +21,8 @@ lib.ime2_repack_q4.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, c
 lib.ds1b_graph_fwd.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_int]
 lib.ds1b_prefill_fwd.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 lib.ds1b_prefill_set_blk.argtypes = [ctypes.c_int]
+lib.ds1b_prefill_set_attn_qs.argtypes = [ctypes.c_int]
+lib.ds1b_prefill_get_attn_qs.restype = ctypes.c_int
 lib.ds1b_prefill_get_times.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double)]
 lib.ds1b_prefill_get_phases.argtypes = [ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double)]
 lib.ds1b_prefill_get_ffn_split.argtypes = [ctypes.POINTER(ctypes.c_double)]
@@ -34,13 +36,16 @@ def main():
     ap.add_argument("--ngen", type=int, default=16)
     ap.add_argument("--max-t", type=int, default=2048)
     ap.add_argument("--blk", type=int, default=-1, help="-1 auto, 0 column, 1 block round-robin")
+    ap.add_argument("--attn-qs", type=int, default=-1, help="q workers per KV head; -1 auto")
     a = ap.parse_args()
     MAXT = a.max_t
 
     lib.ds1b_prefill_set_blk(a.blk)
+    lib.ds1b_prefill_set_attn_qs(a.attn_qs)
     g = GGUF(a.model)
     bpe = QwenBPE(g.tokens, g.meta["tokenizer.ggml.merges"])
-    print(f"model {a.model} theta {g.theta} maxt {MAXT} blk {lib.ds1b_prefill_get_blk()}")
+    print(f"model {a.model} theta {g.theta} maxt {MAXT} blk {lib.ds1b_prefill_get_blk()} "
+          f"attn_qs {lib.ds1b_prefill_get_attn_qs()}")
 
     def repack(name):
         dims, tt, data = g.read(name)
@@ -154,7 +159,7 @@ def main():
         fb = (ctypes.c_double * 8)(); qb = (ctypes.c_double * 8)()
         lib.ds1b_prefill_get_ffn_split(fb); lib.ds1b_prefill_get_qkv_split(qb)
         print(f"{N}, {dt_old*1e3:.1f}, {dt_new*1e3:.1f}, {dt_old/dt_new:.2f}, {md:.3e}, "
-              f"{ids_old == ids_new}")
+              f"{ids_old == ids_new}, qs {lib.ds1b_prefill_get_attn_qs()}")
         print(f"   phases: qkv {qk.value:.1f} attn {am.value:.1f} ffn {ff.value:.1f} ms; "
               f"qkv split norm {qb[0]:.1f} gemm {qb[1]:.1f} qhead {qb[3]:.1f} kvhead {qb[4]:.1f}; "
               f"ffn split o {fb[0]:.1f} res {fb[1]:.1f} norm {fb[2]:.1f} gu {fb[3]:.1f} "

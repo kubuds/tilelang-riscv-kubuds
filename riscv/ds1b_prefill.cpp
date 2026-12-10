@@ -4,8 +4,8 @@
 // differences and the 1.5B dims:
 //   - no qk-norm; the q/k/v F32 biases are added on the m16 GEMM output
 //   - HID 1536, NH 12, NKV 2, FF 8960, VOCAB 151936 (model config)
-//   - attention: tl_prefill_attn_smt on the 4-core main stream; NKV=2 packs
-//     one KV head each (2 of 4 worker slots active, nkvg=6 q heads per slot)
+//   - attention: tl_prefill_attn_smt2_qs (wave 22), the q heads of each KV
+//     head split across workers (NKV=2 left two of the four slots idle)
 //   - the main stream is shared with ds1b_graph_fwd, so prefill + decode in
 //     one process still holds only two spert streams (main + attention second)
 //
@@ -30,6 +30,12 @@
 extern "C" void * ds1b_stream();   // ds1b_graph.cpp: shared 4-core stream
 extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K, const void * V,
                                    float * O, int N, int NH, int nkvg, long orow, long ohead);
+extern "C" int tl_prefill_attn_smt_qs(void * stream, const void * Q, const void * K, const void * V,
+                                      float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                      int qs);
+extern "C" int tl_prefill_attn_smt2_qs(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                       float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                       int qs);
 
 namespace dsp {
 enum { NL = 28, HID = 1536, NH = 12, NKV = 2, HD = 128, FF = 8960, VOCAB = 151936 };
@@ -70,6 +76,16 @@ static _Float16 * g_vh = nullptr;  // fp16 V [NKV][npad][HD]
 static size_t g_qh_cap = 0, g_kvh_cap = 0;
 
 static int g_blk = -1;             // -1 auto, 0 column split, 1 block round-robin
+static int g_attn_qs = -1;         // -1 auto; >0 forces the worker split
+static int g_attn_qs_used = 1;
+// q workers per KV head: fill the slots, then reduce until nkvg divides.
+static int pick_attn_qs(int workers, int nkvh, int nkvg) {
+    int qs = nkvh > 0 ? workers / nkvh : 1;
+    if (qs < 1) qs = 1;
+    if (qs > nkvg) qs = nkvg;
+    while (qs > 1 && nkvg % qs) qs--;
+    return qs;
+}
 static double g_attn_ms = 0.0, g_total_ms = 0.0, g_qkv_ms = 0.0, g_ffn_ms = 0.0;
 static double g_fb[8] = {0};       // FFN block phase split, worker 0
 static double g_qb[8] = {0};       // qkv block phase split, worker 0
@@ -186,6 +202,9 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     g_attn_ms = 0.0; g_total_ms = 0.0; g_qkv_ms = 0.0; g_ffn_ms = 0.0;
     for (int i = 0; i < 8; ++i) { g_fb[i] = 0.0; g_qb[i] = 0.0; }
     spert::Stream * st2 = get_stream2();
+    int attn_qs = pick_attn_qs(st2 ? 8 : 4, NKV, NH / NKV);
+    if (g_attn_qs > 0) attn_qs = g_attn_qs;
+    g_attn_qs_used = attn_qs;
 
     for (int l = 0; l < NL; ++l) {
         // A. qkv, rope, KV append for all tokens
@@ -282,7 +301,15 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         // B. blocked causal attention on the A100 cluster
         struct timespec ta0, ta1;
         clock_gettime(CLOCK_MONOTONIC, &ta0);
-        int arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+        int arc;
+        if (attn_qs > 1 && st2)
+            arc = tl_prefill_attn_smt2_qs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+                                          (long)NH * HD, (long)HD, attn_qs);
+        else if (attn_qs > 1)
+            arc = tl_prefill_attn_smt_qs(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+                                         (long)NH * HD, (long)HD, attn_qs);
+        else
+            arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
                                       (long)NH * HD, (long)HD);
         if (arc != 0) {
             fprintf(stderr, "ds1b_prefill: smt attention rc=%d\n", arc);
@@ -448,6 +475,8 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
 }
 
 extern "C" void ds1b_prefill_set_blk(int mode) { dsp::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
+extern "C" void ds1b_prefill_set_attn_qs(int qs) { dsp::g_attn_qs = qs > 0 ? qs : -1; }
+extern "C" int ds1b_prefill_get_attn_qs() { return dsp::g_attn_qs_used; }
 extern "C" int ds1b_prefill_get_blk() { return dsp::g_blk; }
 extern "C" void ds1b_prefill_get_times(double * attn_ms, double * total_ms) {
     if (attn_ms) *attn_ms = dsp::g_attn_ms;

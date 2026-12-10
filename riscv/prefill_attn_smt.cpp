@@ -356,7 +356,7 @@ static void pack_v_e(const f16 *V, int N, int kh, f16 *vt) {
         }
 }
 
-struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead; };
+struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead; int qs; };
 
 struct WkE {
     f16 *kp; f16 *vt; f16 *qp; float *s; f16 *pt; f16 *vtcm;
@@ -488,11 +488,13 @@ static void ensure_kbufs(int w0, size_t need) {
 }
 
 // One 4-worker launch. wbase picks the global worker slots (0 for the first
-// stream, 4 for the second); KV heads follow kh = khbase + pid, step khstep
-// (4 for one stream, 8 when two streams share the head space).
-static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase, int khbase, int khstep) {
+// stream, 4 for the second). Work is indexed in tasks; task t belongs to KV
+// head t/qs and q slice t%qs. Workers take t = tbase + pid, step tstep (4 for
+// one stream; 8 when two streams walk the KV head space with qs=1; 2 when two
+// streams interleave the task list).
+static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase, int tbase, int tstep) {
     return st->launch(spert::Grid{4u},
-        [](spert::Context * ctx, WArgs a, int wbase, int khbase, int khstep) {
+        [](spert::Context * ctx, WArgs a, int wbase, int tbase, int tstep) {
             const uint32_t pid = ctx->program_id(0);
             const int slot = wbase + (int)pid;
             WkE &w = g_wkE[slot];
@@ -511,13 +513,17 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
             w.vt = g_vbuf[slot];
             w.kp = (sb.size >= kneed) ? (f16 *)(base + 77824) : g_kbuf[slot];
             const int nkvh = a.NH / a.nkvg;
-            for (int kh = khbase + (int)pid; kh < nkvh; kh += khstep) {
+            const int qs = a.qs > 0 ? a.qs : 1;
+            const int qc = a.nkvg / qs;
+            const int ntask = nkvh * qs;
+            for (int t = tbase + (int)pid; t < ntask; t += tstep) {
+                const int kh = t / qs, sub = t - kh * qs;
                 pack_k_e(a.K, a.N, kh, w.kp);
                 pack_v_e(a.V, a.N, kh, w.vt);
-                for (int hh = 0; hh < a.nkvg; hh++)
+                for (int hh = sub * qc; hh < (sub + 1) * qc; hh++)
                     attn_head_e(w, a, kh * a.nkvg + hh);
             }
-        }, a, wbase, khbase, khstep);
+        }, a, wbase, tbase, tstep);
 }
 
 static int attn_args_ok(const void * Q, const void * K, const void * V, const float * O,
@@ -537,9 +543,54 @@ extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K
     static bool inited = false;
     if (!inited) { init_idx(); init_idxE(); inited = true; }
     ensure_kbufs(0, (size_t)(N / 8) * 16 * 64 * 2);
-    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead};
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, 1};
     auto fut = launch_attn((spert::Stream *)stream, a, 0, 0, 4);
     fut.sync();
+    return 0;
+}
+
+// wave 22: q-head split. A model whose KV heads do not fill the worker slots
+// (DS-1.5B: NKV=2) splits each KV head's q heads across qs workers. Every
+// worker packs its own copy of one KV head and runs nkvg/qs q heads; the
+// per-head math is unchanged, so the output is bitwise identical to qs=1.
+extern "C" int tl_prefill_attn_smt_qs(void * stream, const void * Q, const void * K, const void * V,
+                                      float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                      int qs) {
+    if (!stream) return -1;
+    if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
+    if (qs < 1) qs = 1;
+    while (qs > 1 && (nkvg % qs || (NH / nkvg) * qs > 8)) qs--;
+    static bool inited = false;
+    if (!inited) { init_idx(); init_idxE(); inited = true; }
+    ensure_kbufs(0, (size_t)(N / 8) * 16 * 64 * 2);
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, qs};
+    auto fut = launch_attn((spert::Stream *)stream, a, 0, 0, 4);
+    fut.sync();
+    return 0;
+}
+
+// Same split over two 4-core streams: global worker w takes task w, step 8.
+// With ntask < 8 the first ntask global workers are busy (stream A first).
+extern "C" int tl_prefill_attn_smt2_qs(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                       float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                       int qs) {
+    if (!sA || !sB) return -1;
+    if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
+    if (qs < 1) qs = 1;
+    while (qs > 1 && (nkvg % qs || (NH / nkvg) * qs > 8)) qs--;
+    static bool inited = false;
+    if (!inited) { init_idx(); init_idxE(); inited = true; }
+    const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
+    ensure_kbufs(0, need);
+    ensure_kbufs(4, need);
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, qs};
+    // Task t goes to global worker t (stream A 0-3, stream B 4-7), step 8.
+    // A per-stream stride of 2 would re-run every task on two workers of the
+    // same stream (bitwise identical output, ~2x the work; wave 22 measured it).
+    auto fa = launch_attn((spert::Stream *)sA, a, 0, 0, 8);
+    auto fb = launch_attn((spert::Stream *)sB, a, 4, 4, 8);
+    fa.sync();
+    fb.sync();
     return 0;
 }
 
@@ -555,7 +606,7 @@ extern "C" int tl_prefill_attn_smt2(void * sA, void * sB, const void * Q, const 
     const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
     ensure_kbufs(0, need);
     ensure_kbufs(4, need);
-    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead};
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, 1};
     auto fa = launch_attn((spert::Stream *)sA, a, 0, 0, 8);
     auto fb = launch_attn((spert::Stream *)sB, a, 4, 4, 8);
     fa.sync();
