@@ -393,6 +393,7 @@ static void gemm16g_g0(const uint8_t * a16, const uint8_t * b, float * c, size_t
             "1:\n\t"
             "mv s5, s1\n\t"
             VG("v16", "v18", "v20", "v22")
+            "addi s2, s2, 1152\n\t"
             "addi t4, t4, -1\n\t"
             "bnez t4, 1b\n\t"
             "li t6, 8\n\t"
@@ -493,7 +494,7 @@ static void gemm16g_g0(const uint8_t * a16, const uint8_t * b, float * c, size_t
     "vfwmacc.vv " B1 ", v13, v1\n\t" \
     "vfwmacc.vv " B2 ", v14, v1\n\t" \
     "vfwmacc.vv " B3 ", v15, v1\n\t" \
-    "addi s2, s2, 640\n\t"
+    "addi s2, s2, 1792\n\t"
 
 #define VGM0(A0, A1, A2, A3, B0, B1, B2, B3, PRE1, PRE2) \
     "li t1, 32\n\t" \
@@ -544,7 +545,7 @@ static void gemm16g_g0(const uint8_t * a16, const uint8_t * b, float * c, size_t
     "vfwmacc.vv " B1 ", v13, v1\n\t" \
     "vfwmacc.vv " B2 ", v14, v1\n\t" \
     "vfwmacc.vv " B3 ", v15, v1\n\t" \
-    "addi s2, s2, 640\n\t"
+    "addi s2, s2, 1792\n\t"
 
 #define VGM1(A0, A1, A2, A3, B0, B1, B2, B3, PRE1, PRE2) \
     "li t1, 32\n\t" \
@@ -597,7 +598,7 @@ static void gemm16g_g0(const uint8_t * a16, const uint8_t * b, float * c, size_t
     "vfwmacc.vv " B1 ", v13, v1\n\t" \
     "vfwmacc.vv " B2 ", v14, v1\n\t" \
     "vfwmacc.vv " B3 ", v15, v1\n\t" \
-    "addi s2, s2, 640\n\t"
+    "addi s2, s2, 1792\n\t"
 
 
 

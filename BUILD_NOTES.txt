@@ -479,31 +479,35 @@ class as waves 11-15).
    Regression: full per-file suite cpu 9 files 88 passed, llvm 5 files 18 passed (TL_PRELOAD=1); the subset during development was 27+3.
    Build: same libime2bridge line as wave 10 with tilelang-0.1.15/riscv/prefill_attn_smt.cpp;
    product built as libime2bridge.w16.so and smoke-tested before replacing.
-48. B-sharing prefill GEMM prototype: measured 1.2x but not equivalent, held (2026-12-10, wave 17).
-The wave-11 m16 GEMM rewinds s1 (mv s5/s1) and re-reads the same B tile and
-64-byte scale header for the second 8-row group. A merged kernel (one k-block
-iteration: load B once, g0 vmadot into v8-v11, reload the A pair for g1 from
-A16 +1152/+1664, vmadot into v12-v15, same B; 0x88 bias XOR via vxor.vx against
-a scalar because vxor.vi cannot encode 0x88; va loaded after the loop into
-v0/v1) measures 0.129-0.132 ms vs 0.154-0.158 ms for m16g at K=1024/N=3072
-(1.17-1.22x) and 0.147 vs 0.150 ms at K=3072/N=1024, but its output is wrong:
-maxabs 3.5-4.4 vs the m4 reference (rel 1.2-1.5), so it is not wired in.
-Root cause is not the B handling. A g0-only control built two ways (the merged
-macro with the g1 block removed, and the wave-11 kernel with the second VG and
-its fold deleted) agrees with the merged kernel bit-for-bit on rows 0-7 and
-both differ from the full wave-11 kernel's rows 0-7 by 2.0-2.6. Six consecutive
-runs with a clean reference line (m16g maxabs 1.359e-02) reproduce the same
-diff, so in the wave-11 kernel the second A16 group contributes to rows 0-7:
-the group-to-row mapping is not the naive [0:8) / [8:16) split and a restructure
-must reproduce it first. Micro-probes rule out the obvious candidates:
-vmadotus.hp/vmadot.hp accept v12 as the accumulator (result lands in v12, v8
-untouched); a 4-pair block followed by an A reload into v2/v3 leaves the first
-block intact (v8=64, v12=128 as expected); the scale operand is read at issue
-time (overwriting v0/v1 right after 8 vmadots does not change the result).
-One prototype bug worth recording: the merged macros must re-issue
-addi s3, s2, 512 at the start of every group; without it the hi-nibble A loads
-read wild addresses (garbage rows and an occasional worker segfault).
-Next experiment: one-hot A rows at K=128 with a dump of C's 16x32 tile, which
-maps group/sub-block to output rows directly. If that mapping is understood,
-the 1.2x can be collected: gate+up+down are 1129 ms of the 2763 ms N=1024 TTFT,
-so 1.2x there is about 190 ms (7%).
+48. B-sharing prefill GEMM: one pass over B for both 8-row groups (2026-12-10, wave 17).
+The wave-11 m16 GEMM rewinds s1 (mv s5/s1) and re-reads the same B tile and its
+64-byte scale header for the second 8-row group. The merged kernel loads B once
+per k-block, runs the g0 vmadot block into v8-v11, reloads the A pair for g1
+(A16 group lo/hi at +1152/+1664) under e8, runs v12-v15 against the same B, and
+folds va after the loop into v0/v1 (the B scales are dead by then). The 0x88
+bias XOR uses vxor.vx against a scalar because vxor.vi cannot encode 0x88
+(immediate range -16..15). Instruction count per k-block per 32-column tile
+drops from 54 to about 40.
+A first prototype stepped s2 by 1152 per 128-element group instead of 2304, so
+every group after the first read the middle of the A16 buffer; that looked like
+a semantic mismatch with wave-11 (a g0-only control reproduced the same wrong
+rows). With addi s2, s2, 1792 after the 512 B of the four k blocks the output
+is bitwise identical to wave-11 (probe mode 6 maxabs 0.000e+00 under DIAG at
+K=1024/N=3072 and K=3072/N=1024).
+Probe (bench/m16g_probe.cpp modes 6/8/9/10, 4 workers, best of 5, tlrun, same
+process, warm): K=1024/N=3072 0.155 -> 0.130 ms (1.19x), K=3072/N=1024 0.138 ->
+0.120 (1.15x), K=2048/N=1024 0.093 -> 0.076 (1.22x), K=1024/N=4096 0.203 ->
+0.178 (1.14x).
+Engine (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, same process, tlrun, load
+3.4-5.4): TTFT N=128/256/512/1024 = 273.9/551.8/1113.4/2377.8 ms (wave 16:
+325.8/653.6/1320.5/2762.7), 1.16-1.19x; speedup over token-by-token
+10.74x/12.57x/16.36x/22.33x; greedy 16 ids identical to the token-by-token path
+at every length (first token 6551/6777/2613/311) plus tails 130 and 1000
+(311/3840); logit maxdiff 0.54-0.94, same class as waves 11-16. N=1024 phase
+split: qkv 618->548, FFN 1746->1437 (gate+up 621->445, down 508->422, o_proj
+167->125), attention 384.6->392.4 (unchanged code, within noise).
+Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (TL_PRELOAD=1);
+bench/test_prefill_attn_engine.py rel 1.550e-04.
+Build: same libime2bridge line as wave 16 plus -I ggml/src (ggml-common.h); the
+product was built as libime2bridge.w17.so, smoke-tested, then installed as
+libime2bridge.so; the wave-16 library is kept as libime2bridge.w16keep.so.

@@ -267,15 +267,31 @@ static void m16_qpack128(const float * a, int K, uint8_t * out) {
     "vxor.vv v6, v6, v14\n\t" "vxor.vv v7, v7, v14\n\t"
 
 // one 8-row group over one 128-element k group; X4 = BXOR4 or empty
-#define VG(A0, A1, A2, A3, X4) \
+#define VMADM(ACC, BREG, T) \
+    "vmadotus.hp " ACC ", v2, " BREG ", v0, " #T ", i4\n\t" \
+    "vmadot.hp   " ACC ", v3, " BREG ", v1, " #T ", i4\n\t"
+
+// wave 17: one pass over B for both 8-row groups.  Each k-block iteration
+// loads the B tile (64 B scales + 512 B nibbles), runs the g0 vmadot block
+// into v8-v11, reloads the A pair for g1 (A16 group lo/hi at +1152/+1664)
+// under e8 and runs v12-v15 against the same B.  Bias XOR uses vxor.vx with a
+// scalar 0x88 (vxor.vi cannot encode it); va is loaded after the loop into
+// v0/v1, when the B scales are dead.  The A16 group stride is 2304 B, so the
+// group step is addi s2, s2, 1792 after the 512 B of the four k blocks.
+// Output is bitwise identical to the wave-11 kernel (probe mode 6); measured
+// 1.14-1.22x on the GEMM shapes.
+#define VGM(X4) \
+    "li t1, 32\n\t" \
     "addi s3, s2, 512\n\t" \
     "addi s4, s2, 1024\n\t" \
-    "vsetvli t0, x0, e16, m1\n\t" \
-    "vle16.v v12, (s4)\n\t" \
-    "vmv.v.i v8, 0\n\t" "vmv.v.i v9, 0\n\t" "vmv.v.i v10, 0\n\t" "vmv.v.i v11, 0\n\t" \
+    "addi s5, s2, 1024\n\t" \
+    "addi s5, s5, 1152\n\t" \
+    "addi s6, s2, 1152\n\t" \
+    "addi s7, s6, 512\n\t" \
+    "vmv.v.i v8, 0\n\t"  "vmv.v.i v9, 0\n\t"  "vmv.v.i v10, 0\n\t" "vmv.v.i v11, 0\n\t" \
+    "vmv.v.i v12, 0\n\t" "vmv.v.i v13, 0\n\t" "vmv.v.i v14, 0\n\t" "vmv.v.i v15, 0\n\t" \
     "li t2, 4\n\t" \
     "2:\n\t" \
-    "li t1, 32\n\t" \
     "vsetvli t0, t1, e16\n\t" \
     "vle16.v v0, (s1)\n\t" \
     "addi s1, s1, 64\n\t" \
@@ -287,21 +303,39 @@ static void m16_qpack128(const float * a, int K, uint8_t * out) {
     "vle8.v v2, (s2)\n\t" \
     "vle8.v v3, (s3)\n\t" \
     "vsetvli t0, x0, e16, m1\n\t" \
-    VMAD("v8", "v4", 0) VMAD("v9", "v5", 1) VMAD("v10", "v6", 2) VMAD("v11", "v7", 3) \
+    VMADM("v8", "v4", 0) VMADM("v9", "v5", 1) VMADM("v10", "v6", 2) VMADM("v11", "v7", 3) \
+    "vsetvli t0, x0, e8\n\t" \
+    "vle8.v v2, (s6)\n\t" \
+    "vle8.v v3, (s7)\n\t" \
+    "vsetvli t0, x0, e16, m1\n\t" \
+    VMADM("v12", "v4", 0) VMADM("v13", "v5", 1) VMADM("v14", "v6", 2) VMADM("v15", "v7", 3) \
     "addi s2, s2, 128\n\t" \
     "addi s3, s3, 128\n\t" \
+    "addi s6, s6, 128\n\t" \
+    "addi s7, s7, 128\n\t" \
     "addi t2, t2, -1\n\t" \
     "bnez t2, 2b\n\t" \
-    "vfwmacc.vv " A0 ", v8, v12\n\t" \
-    "vfwmacc.vv " A1 ", v9, v12\n\t" \
-    "vfwmacc.vv " A2 ", v10, v12\n\t" \
-    "vfwmacc.vv " A3 ", v11, v12\n\t" \
-    "addi s2, s2, 640\n\t"
+    "vsetvli t0, x0, e16, m1\n\t" \
+    "vle16.v v0, (s4)\n\t" \
+    "vle16.v v1, (s5)\n\t" \
+    "vfwmacc.vv v16, v8, v0\n\t" \
+    "vfwmacc.vv v18, v9, v0\n\t" \
+    "vfwmacc.vv v20, v10, v0\n\t" \
+    "vfwmacc.vv v22, v11, v0\n\t" \
+    "vfwmacc.vv v24, v12, v1\n\t" \
+    "vfwmacc.vv v26, v13, v1\n\t" \
+    "vfwmacc.vv v28, v14, v1\n\t" \
+    "vfwmacc.vv v30, v15, v1\n\t" \
+    "addi s2, s2, 1792\n\t"
 
-#define M16_ASM(X4) \
+#define VX4 \
+    "vxor.vx v4, v4, t3\n\t" "vxor.vx v5, v5, t3\n\t" \
+    "vxor.vx v6, v6, t3\n\t" "vxor.vx v7, v7, t3\n\t"
+
+#define M16M_ASM(X4, PRET3) \
             "vsetvli t0, x0, e8, m1\n\t" \
-            "vle8.v v14, (%[C88])\n\t" \
             "flh fa5, (%[S16])\n\t" \
+            PRET3 \
             "vsetvli t0, x0, e32, m1\n\t" \
             VZERO("v16") VZERO("v17") VZERO("v18") VZERO("v19") VZERO("v20") VZERO("v21") \
             VZERO("v22") VZERO("v23") VZERO("v24") VZERO("v25") VZERO("v26") VZERO("v27") \
@@ -310,10 +344,7 @@ static void m16_qpack128(const float * a, int K, uint8_t * out) {
             "mv s2, %[AP]\n\t" \
             "mv t4, %[NG]\n\t" \
             "1:\n\t" \
-            "mv s5, s1\n\t" \
-            VG("v16", "v18", "v20", "v22", X4) \
-            "mv s1, s5\n\t" \
-            VG("v24", "v26", "v28", "v30", X4) \
+            VGM(X4) \
             "addi t4, t4, -1\n\t" \
             "bnez t4, 1b\n\t" \
             "li t6, 8\n\t" \
@@ -339,6 +370,15 @@ static void m16_qpack128(const float * a, int K, uint8_t * out) {
             "addi t5, s3, 96\n\t"      VSTR("v30") \
             "addi t5, s3, 96\n\t"      "add t5, t5, t4\n\t" VSTR("v31")
 
+#define M16M_CLOB \
+            : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst) \
+            : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&g_c16v), [C88] "r"(g_c88) \
+            : "t0", "t1", "t2", "t3", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "fa5", \
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", \
+              "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", \
+              "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", \
+              "v28", "v29", "v30", "v31", "memory"
+
 static void m16_gemm_x(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n,
                        size_t k_blks, size_t ldc, bool nox) {
     const size_t ldc_b = ldc * 4;
@@ -347,21 +387,9 @@ static void m16_gemm_x(const uint8_t * a16, const uint8_t * b, float * c, size_t
         const uint8_t * bp = b + (ni / 32) * k_blks * 576;
         float * dst = c + ni;
         if (!nox) {
-            asm volatile(M16_ASM(BXOR4)
-                : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst)
-                : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&g_c16v), [C88] "r"(g_c88)
-                : "t0", "t1", "t2", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "fa5",
-                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14",
-                  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
-                  "v28", "v29", "v30", "v31", "memory");
+            asm volatile(M16M_ASM(VX4, "li t3, 0x88\n\t") M16M_CLOB);
         } else {
-            asm volatile(M16_ASM("")
-                : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst)
-                : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&g_c16v), [C88] "r"(g_c88)
-                : "t0", "t1", "t2", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "fa5",
-                  "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14",
-                  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
-                  "v28", "v29", "v30", "v31", "memory");
+            asm volatile(M16M_ASM("", "") M16M_CLOB);
         }
     }
 }
