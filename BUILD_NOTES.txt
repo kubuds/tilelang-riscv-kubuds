@@ -479,3 +479,31 @@ class as waves 11-15).
    Regression: full per-file suite cpu 9 files 88 passed, llvm 5 files 18 passed (TL_PRELOAD=1); the subset during development was 27+3.
    Build: same libime2bridge line as wave 10 with tilelang-0.1.15/riscv/prefill_attn_smt.cpp;
    product built as libime2bridge.w16.so and smoke-tested before replacing.
+48. B-sharing prefill GEMM prototype: measured 1.2x but not equivalent, held (2026-12-10, wave 17).
+The wave-11 m16 GEMM rewinds s1 (mv s5/s1) and re-reads the same B tile and
+64-byte scale header for the second 8-row group. A merged kernel (one k-block
+iteration: load B once, g0 vmadot into v8-v11, reload the A pair for g1 from
+A16 +1152/+1664, vmadot into v12-v15, same B; 0x88 bias XOR via vxor.vx against
+a scalar because vxor.vi cannot encode 0x88; va loaded after the loop into
+v0/v1) measures 0.129-0.132 ms vs 0.154-0.158 ms for m16g at K=1024/N=3072
+(1.17-1.22x) and 0.147 vs 0.150 ms at K=3072/N=1024, but its output is wrong:
+maxabs 3.5-4.4 vs the m4 reference (rel 1.2-1.5), so it is not wired in.
+Root cause is not the B handling. A g0-only control built two ways (the merged
+macro with the g1 block removed, and the wave-11 kernel with the second VG and
+its fold deleted) agrees with the merged kernel bit-for-bit on rows 0-7 and
+both differ from the full wave-11 kernel's rows 0-7 by 2.0-2.6. Six consecutive
+runs with a clean reference line (m16g maxabs 1.359e-02) reproduce the same
+diff, so in the wave-11 kernel the second A16 group contributes to rows 0-7:
+the group-to-row mapping is not the naive [0:8) / [8:16) split and a restructure
+must reproduce it first. Micro-probes rule out the obvious candidates:
+vmadotus.hp/vmadot.hp accept v12 as the accumulator (result lands in v12, v8
+untouched); a 4-pair block followed by an A reload into v2/v3 leaves the first
+block intact (v8=64, v12=128 as expected); the scale operand is read at issue
+time (overwriting v0/v1 right after 8 vmadots does not change the result).
+One prototype bug worth recording: the merged macros must re-issue
+addi s3, s2, 512 at the start of every group; without it the hi-nibble A loads
+read wild addresses (garbage rows and an occasional worker segfault).
+Next experiment: one-hot A rows at K=128 with a dump of C's 16x32 tile, which
+maps group/sub-block to output rows directly. If that mapping is understood,
+the 1.2x can be collected: gate+up+down are 1129 ms of the 2763 ms N=1024 TTFT,
+so 1.2x there is about 190 ms (7%).

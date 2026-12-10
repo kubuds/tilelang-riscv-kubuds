@@ -370,6 +370,307 @@ static void gemm16g_nox(const uint8_t * a16, const uint8_t * b, float * c, size_
 }
 
 
+
+
+// reference: the wave-11 kernel with only the first 8-row group (diagnostic)
+static void gemm16g_g0(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n, size_t k_blks, size_t ldc) {
+    const size_t ldc_b = ldc * 4;
+    const int ng = (int)(k_blks / 4);
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const uint8_t * bp = b + (ni / 32) * k_blks * 576;
+        float * dst = c + ni;
+        asm volatile(
+            "vsetvli t0, x0, e8, m1\n\t"
+            "vle8.v v14, (%[C88])\n\t"
+            "flh fa5, (%[S16])\n\t"
+            "vsetvli t0, x0, e32, m1\n\t"
+            VZERO("v16") VZERO("v17") VZERO("v18") VZERO("v19") VZERO("v20") VZERO("v21")
+            VZERO("v22") VZERO("v23") VZERO("v24") VZERO("v25") VZERO("v26") VZERO("v27")
+            VZERO("v28") VZERO("v29") VZERO("v30") VZERO("v31")
+            "mv s1, %[BP]\n\t"
+            "mv s2, %[AP]\n\t"
+            "mv t4, %[NG]\n\t"
+            "1:\n\t"
+            "mv s5, s1\n\t"
+            VG("v16", "v18", "v20", "v22")
+            "addi t4, t4, -1\n\t"
+            "bnez t4, 1b\n\t"
+            "li t6, 8\n\t"
+            "mul s3, %[LDC], t6\n\t"
+            "add s3, %[DST], s3\n\t"
+            "li t6, 4\n\t"
+            "mul t4, %[LDC], t6\n\t"
+            "vsetivli t0, 8, e32, m1\n\t"
+            "addi t5, %[DST], 0\n\t"   VSTR("v16")
+            "add t5, %[DST], t4\n\t"   VSTR("v17")
+            "addi t5, %[DST], 32\n\t"  VSTR("v18")
+            "addi t5, %[DST], 32\n\t"  "add t5, t5, t4\n\t" VSTR("v19")
+            "addi t5, %[DST], 64\n\t"  VSTR("v20")
+            "addi t5, %[DST], 64\n\t"  "add t5, t5, t4\n\t" VSTR("v21")
+            "addi t5, %[DST], 96\n\t"  VSTR("v22")
+            "addi t5, %[DST], 96\n\t"  "add t5, t5, t4\n\t" VSTR("v23")
+            : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst)
+            : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&c16v), [C88] "r"(c88)
+            : "t0", "t1", "t2", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "fa5",
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v14",
+              "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27",
+              "v28", "v29", "v30", "v31", "memory");
+    }
+}
+
+// ---- modes 6/8/9: m16m, both 8-row groups in one pass over B -----------------
+// wave 17: the wave-11 kernel rewinds s1 (mv s5/s1) and re-reads the same B
+// tile plus its 64 B scale header for the second 8-row group.  One k-block
+// iteration can load B once, run the g0 vmadot block into v8-v11, reload the A
+// pair for g1 (A16 group lo/hi live at +1152/+1664) and run v12-v15 with the
+// same B.  Bias XOR uses vxor.vx (vxor.vi cannot encode 0x88), so no vector
+// register is spent on the constant; va is loaded after the loop into v0/v1.
+// Measured 1.17-1.22x over m16g at K=1024/N=3072, but NOT equivalent: the
+// merged kernel and a g0-only control both differ from m16g on rows 0-7 by
+// 2.0-2.6, i.e. in the wave-11 kernel the second A16 group contributes to
+// rows 0-7.  Do not use this kernel until that group-to-row mapping is
+// reproduced; see BUILD_NOTES 48.  Mode 8 = g0 only, 9 = g1 only, 10 = the
+// wave-11 kernel with its second group deleted (controls).  Every group must
+// re-issue addi s3, s2, 512 or the hi-nibble A loads read wild addresses.
+#define VMADM(ACC, BREG, T) \
+    "vmadotus.hp " ACC ", v2, " BREG ", v0, " #T ", i4\n\t" \
+    "vmadot.hp   " ACC ", v3, " BREG ", v1, " #T ", i4\n\t"
+
+#define VPE16 "vsetvli t0, x0, e16, m1\n\t"
+
+#define VGM(A0, A1, A2, A3, B0, B1, B2, B3, PRE1, PRE2) \
+    "li t1, 32\n\t" \
+    "addi s3, s2, 512\n\t" \
+    "addi s4, s2, 1024\n\t" \
+    "addi s5, s2, 1024\n\t" \
+    "addi s5, s5, 1152\n\t" \
+    "addi s6, s2, 1152\n\t" \
+    "addi s7, s6, 512\n\t" \
+    "vmv.v.i v8, 0\n\t" \
+    "vmv.v.i v9, 0\n\t" \
+    "vmv.v.i v10, 0\n\t" \
+    "vmv.v.i v11, 0\n\t" \
+    "vmv.v.i v12, 0\n\t" \
+    "vmv.v.i v13, 0\n\t" \
+    "vmv.v.i v14, 0\n\t" \
+    "vmv.v.i v15, 0\n\t" \
+    "li t2, 4\n\t" \
+    "2:\n\t" \
+    "vsetvli t0, t1, e16\n\t" \
+    "vle16.v v0, (s1)\n\t" \
+    "addi s1, s1, 64\n\t" \
+    "vfmul.vf v1, v0, fa5\n\t" \
+    "vsetvli t0, x0, e8\n\t" \
+    "vl4r.v v4, (s1)\n\t" \
+    "addi s1, s1, 512\n\t" \
+    "vxor.vx v4, v4, t3\n\t" \
+    "vxor.vx v5, v5, t3\n\t" \
+    "vxor.vx v6, v6, t3\n\t" \
+    "vxor.vx v7, v7, t3\n\t" \
+    "vle8.v v2, (s2)\n\t" \
+    "vle8.v v3, (s3)\n\t" \
+    PRE1 \
+    VMADM("v8", "v4", 0) VMADM("v9", "v5", 1) VMADM("v10", "v6", 2) VMADM("v11", "v7", 3) \
+    "vsetvli t0, x0, e8\n\t" \
+    "vle8.v v2, (s6)\n\t" \
+    "vle8.v v3, (s7)\n\t" \
+    PRE2 \
+    VMADM("v12", "v4", 0) VMADM("v13", "v5", 1) VMADM("v14", "v6", 2) VMADM("v15", "v7", 3) \
+    "addi s2, s2, 128\n\t" \
+    "addi s3, s3, 128\n\t" \
+    "addi s6, s6, 128\n\t" \
+    "addi s7, s7, 128\n\t" \
+    "addi t2, t2, -1\n\t" \
+    "bnez t2, 2b\n\t" \
+    "vsetvli t0, x0, e16, m1\n\t" \
+    "vle16.v v0, (s4)\n\t" \
+    "vle16.v v1, (s5)\n\t" \
+    "vfwmacc.vv " A0 ", v8, v0\n\t" \
+    "vfwmacc.vv " A1 ", v9, v0\n\t" \
+    "vfwmacc.vv " A2 ", v10, v0\n\t" \
+    "vfwmacc.vv " A3 ", v11, v0\n\t" \
+    "vfwmacc.vv " B0 ", v12, v1\n\t" \
+    "vfwmacc.vv " B1 ", v13, v1\n\t" \
+    "vfwmacc.vv " B2 ", v14, v1\n\t" \
+    "vfwmacc.vv " B3 ", v15, v1\n\t" \
+    "addi s2, s2, 640\n\t"
+
+#define VGM0(A0, A1, A2, A3, B0, B1, B2, B3, PRE1, PRE2) \
+    "li t1, 32\n\t" \
+    "addi s3, s2, 512\n\t" \
+    "addi s4, s2, 1024\n\t" \
+    "addi s5, s2, 1024\n\t" \
+    "addi s5, s5, 1152\n\t" \
+    "addi s6, s2, 1152\n\t" \
+    "addi s7, s6, 512\n\t" \
+    "vmv.v.i v8, 0\n\t" \
+    "vmv.v.i v9, 0\n\t" \
+    "vmv.v.i v10, 0\n\t" \
+    "vmv.v.i v11, 0\n\t" \
+    "vmv.v.i v12, 0\n\t" \
+    "vmv.v.i v13, 0\n\t" \
+    "vmv.v.i v14, 0\n\t" \
+    "vmv.v.i v15, 0\n\t" \
+    "vsetvli t0, x0, e16, m1\n\t" \
+    "vle16.v v12, (s4)\n\t" \
+    "li t2, 4\n\t" \
+    "2:\n\t" \
+    "vsetvli t0, t1, e16\n\t" \
+    "vle16.v v0, (s1)\n\t" \
+    "addi s1, s1, 64\n\t" \
+    "vfmul.vf v1, v0, fa5\n\t" \
+    "vsetvli t0, x0, e8\n\t" \
+    "vl4r.v v4, (s1)\n\t" \
+    "addi s1, s1, 512\n\t" \
+    "vxor.vx v4, v4, t3\n\t" \
+    "vxor.vx v5, v5, t3\n\t" \
+    "vxor.vx v6, v6, t3\n\t" \
+    "vxor.vx v7, v7, t3\n\t" \
+    "vle8.v v2, (s2)\n\t" \
+    "vle8.v v3, (s3)\n\t" \
+    PRE1 \
+    VMADM("v8", "v4", 0) VMADM("v9", "v5", 1) VMADM("v10", "v6", 2) VMADM("v11", "v7", 3) \
+    "addi s2, s2, 128\n\t" \
+    "addi s3, s3, 128\n\t" \
+    "addi s6, s6, 128\n\t" \
+    "addi s7, s7, 128\n\t" \
+    "addi t2, t2, -1\n\t" \
+    "bnez t2, 2b\n\t" \
+    "vfwmacc.vv " A0 ", v8, v12\n\t" \
+    "vfwmacc.vv " A1 ", v9, v12\n\t" \
+    "vfwmacc.vv " A2 ", v10, v12\n\t" \
+    "vfwmacc.vv " A3 ", v11, v12\n\t" \
+    "vfwmacc.vv " B0 ", v12, v1\n\t" \
+    "vfwmacc.vv " B1 ", v13, v1\n\t" \
+    "vfwmacc.vv " B2 ", v14, v1\n\t" \
+    "vfwmacc.vv " B3 ", v15, v1\n\t" \
+    "addi s2, s2, 640\n\t"
+
+#define VGM1(A0, A1, A2, A3, B0, B1, B2, B3, PRE1, PRE2) \
+    "li t1, 32\n\t" \
+    "addi s3, s2, 512\n\t" \
+    "addi s4, s2, 1024\n\t" \
+    "addi s5, s2, 1024\n\t" \
+    "addi s5, s5, 1152\n\t" \
+    "addi s6, s2, 1152\n\t" \
+    "addi s7, s6, 512\n\t" \
+    "vmv.v.i v8, 0\n\t" \
+    "vmv.v.i v9, 0\n\t" \
+    "vmv.v.i v10, 0\n\t" \
+    "vmv.v.i v11, 0\n\t" \
+    "vmv.v.i v12, 0\n\t" \
+    "vmv.v.i v13, 0\n\t" \
+    "vmv.v.i v14, 0\n\t" \
+    "vmv.v.i v15, 0\n\t" \
+    "li t2, 4\n\t" \
+    "2:\n\t" \
+    "vsetvli t0, t1, e16\n\t" \
+    "vle16.v v0, (s1)\n\t" \
+    "addi s1, s1, 64\n\t" \
+    "vfmul.vf v1, v0, fa5\n\t" \
+    "vsetvli t0, x0, e8\n\t" \
+    "vl4r.v v4, (s1)\n\t" \
+    "addi s1, s1, 512\n\t" \
+    "vxor.vx v4, v4, t3\n\t" \
+    "vxor.vx v5, v5, t3\n\t" \
+    "vxor.vx v6, v6, t3\n\t" \
+    "vxor.vx v7, v7, t3\n\t" \
+    "vsetvli t0, x0, e8\n\t" \
+    "vle8.v v2, (s6)\n\t" \
+    "vle8.v v3, (s7)\n\t" \
+    PRE2 \
+    VMADM("v12", "v4", 0) VMADM("v13", "v5", 1) VMADM("v14", "v6", 2) VMADM("v15", "v7", 3) \
+    "addi s2, s2, 128\n\t" \
+    "addi s3, s3, 128\n\t" \
+    "addi s6, s6, 128\n\t" \
+    "addi s7, s7, 128\n\t" \
+    "addi t2, t2, -1\n\t" \
+    "bnez t2, 2b\n\t" \
+    "vsetvli t0, x0, e16, m1\n\t" \
+    "vle16.v v0, (s4)\n\t" \
+    "vle16.v v1, (s5)\n\t" \
+    "vfwmacc.vv " A0 ", v8, v0\n\t" \
+    "vfwmacc.vv " A1 ", v9, v0\n\t" \
+    "vfwmacc.vv " A2 ", v10, v0\n\t" \
+    "vfwmacc.vv " A3 ", v11, v0\n\t" \
+    "vfwmacc.vv " B0 ", v12, v1\n\t" \
+    "vfwmacc.vv " B1 ", v13, v1\n\t" \
+    "vfwmacc.vv " B2 ", v14, v1\n\t" \
+    "vfwmacc.vv " B3 ", v15, v1\n\t" \
+    "addi s2, s2, 640\n\t"
+
+
+
+#define PROLOG16 \
+            "vsetvli t0, x0, e8, m1\n\t" \
+            "flh fa5, (%[S16])\n\t" \
+            "li t3, 0x88\n\t" \
+            "vsetvli t0, x0, e32, m1\n\t" \
+            VZERO("v16") VZERO("v17") VZERO("v18") VZERO("v19") VZERO("v20") VZERO("v21") \
+            VZERO("v22") VZERO("v23") VZERO("v24") VZERO("v25") VZERO("v26") VZERO("v27") \
+            VZERO("v28") VZERO("v29") VZERO("v30") VZERO("v31") \
+            "mv s1, %[BP]\n\t" \
+            "mv s2, %[AP]\n\t" \
+            "mv t4, %[NG]\n\t" \
+            "1:\n\t"
+
+#define EPILOG16 \
+            "addi t4, t4, -1\n\t" \
+            "bnez t4, 1b\n\t" \
+            "li t6, 8\n\t" \
+            "mul s3, %[LDC], t6\n\t" \
+            "add s3, %[DST], s3\n\t" \
+            "li t6, 4\n\t" \
+            "mul t4, %[LDC], t6\n\t" \
+            "vsetivli t0, 8, e32, m1\n\t" \
+            "addi t5, %[DST], 0\n\t"   VSTR("v16") \
+            "add t5, %[DST], t4\n\t"   VSTR("v17") \
+            "addi t5, %[DST], 32\n\t"  VSTR("v18") \
+            "addi t5, %[DST], 32\n\t"  "add t5, t5, t4\n\t" VSTR("v19") \
+            "addi t5, %[DST], 64\n\t"  VSTR("v20") \
+            "addi t5, %[DST], 64\n\t"  "add t5, t5, t4\n\t" VSTR("v21") \
+            "addi t5, %[DST], 96\n\t"  VSTR("v22") \
+            "addi t5, %[DST], 96\n\t"  "add t5, t5, t4\n\t" VSTR("v23") \
+            "addi t5, s3, 0\n\t"       VSTR("v24") \
+            "addi t5, s3, 0\n\t"       "add t5, t5, t4\n\t" VSTR("v25") \
+            "addi t5, s3, 32\n\t"      VSTR("v26") \
+            "addi t5, s3, 32\n\t"      "add t5, t5, t4\n\t" VSTR("v27") \
+            "addi t5, s3, 64\n\t"      VSTR("v28") \
+            "addi t5, s3, 64\n\t"      "add t5, t5, t4\n\t" VSTR("v29") \
+            "addi t5, s3, 96\n\t"      VSTR("v30") \
+            "addi t5, s3, 96\n\t"      "add t5, t5, t4\n\t" VSTR("v31")
+
+#define CLOBBER16 \
+            : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst) \
+            : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&c16v) \
+            : "t0", "t1", "t2", "t3", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "fa5", \
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", \
+              "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", \
+              "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", \
+              "v28", "v29", "v30", "v31", "memory"
+
+static void gemm16m(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n, size_t k_blks, size_t ldc, int part) {
+    const size_t ldc_b = ldc * 4;
+    const int ng = (int)(k_blks / 4);
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const uint8_t * bp = b + (ni / 32) * k_blks * 576;
+        float * dst = c + ni;
+        if (part == 0) {
+            asm volatile(PROLOG16
+                VGM("v16", "v18", "v20", "v22", "v24", "v26", "v28", "v30", VPE16, VPE16)
+                EPILOG16 CLOBBER16);
+        } else if (part == 1) {
+            asm volatile(PROLOG16
+                VGM0("v16", "v18", "v20", "v22", "v24", "v26", "v28", "v30", VPE16, VPE16)
+                EPILOG16 CLOBBER16);
+        } else {
+            asm volatile(PROLOG16
+                VGM1("v16", "v18", "v20", "v22", "v24", "v26", "v28", "v30", VPE16, VPE16)
+                EPILOG16 CLOBBER16);
+        }
+    }
+}
+
 // ---- m16h kernel (mode 4): same A layout, fold the tiles every two k-blocks --
 #define VMADH(ACC, BREG, T) \
     "vmadotus.hp " ACC ", v2, " BREG ", v0, " #T ", i4\n\t" \
@@ -540,6 +841,9 @@ struct P {
     float * C3;
     float * C4;
     float * C5;
+    float * C6;
+    float * C8;
+    float * C9;
     uint8_t * Bx;
     float * tms;        // [0]=ref [1]=m16 [2]=m16 tcm [3]=m16g
     int K, N, kb, nblk;
@@ -588,6 +892,9 @@ int main(int argc, char ** argv) {
     p.C3 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
     p.C4 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
     p.C5 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
+    p.C6 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
+    p.C8 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
+    p.C9 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
     p.Bx = Bx;
     p.tms = (float *)aligned_alloc(64, 64);
 
@@ -610,6 +917,9 @@ int main(int argc, char ** argv) {
                 if (getenv("QUANTONLY")) return;
                 if (mode >= 3) {
                     qpack128(p->A, p->K, p->a16g[ith]);
+                    if (getenv("ZG1"))
+                        for (int gi = 0; gi < p->K / 128; ++gi)
+                            memset(p->a16g[ith] + (size_t)gi * 2304 + 1152, 0, 1152);
                     if (getenv("PREPONLY")) return;
                     if (!getenv("NOSYNC")) ctx->sync();
                     double t0 = now_ms();
@@ -619,6 +929,18 @@ int main(int argc, char ** argv) {
                     else if (mode == 4)
                         gemm16h(p->a16g[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
                                 p->C4 + n0, (size_t)(n1 - n0), p->kb, p->N);
+                    else if (mode == 6)
+                        gemm16m(p->a16g[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
+                                p->C6 + n0, (size_t)(n1 - n0), p->kb, p->N, 0);
+                    else if (mode == 8)
+                        gemm16m(p->a16g[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
+                                p->C8 + n0, (size_t)(n1 - n0), p->kb, p->N, 1);
+                    else if (mode == 9)
+                        gemm16m(p->a16g[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
+                                p->C9 + n0, (size_t)(n1 - n0), p->kb, p->N, 2);
+                    else if (mode == 10)
+                        gemm16g_g0(p->a16g[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
+                                   p->C8 + n0, (size_t)(n1 - n0), p->kb, p->N);
                     else
                         gemm16g_nox(p->a16g[ith], p->Bx + (size_t)(n0 / 32) * p->kb * 576,
                                     p->C5 + n0, (size_t)(n1 - n0), p->kb, p->N);
@@ -655,8 +977,8 @@ int main(int argc, char ** argv) {
     };
 
     memset(p.C, 0, (size_t)16 * N * 4); memset(p.Cref, 0, (size_t)16 * N * 4);
-    memset(p.C2, 0, (size_t)16 * N * 4); memset(p.C3, 0, (size_t)16 * N * 4); memset(p.C4, 0, (size_t)16 * N * 4); memset(p.C5, 0, (size_t)16 * N * 4);
-    run(0); if (!getenv("ONLYREF")) { run(1); run(2); run(3); run(4); run(5); }
+    memset(p.C2, 0, (size_t)16 * N * 4); memset(p.C3, 0, (size_t)16 * N * 4); memset(p.C4, 0, (size_t)16 * N * 4); memset(p.C5, 0, (size_t)16 * N * 4); memset(p.C6, 0, (size_t)16 * N * 4); memset(p.C8, 0, (size_t)16 * N * 4); memset(p.C9, 0, (size_t)16 * N * 4);
+    run(0); if (!getenv("ONLYREF")) { run(1); run(2); run(3); run(4); run(5); run(6); run(8); run(9); if (getenv("M10")) run(10); }
     double md = 0, mc = 0;
     for (size_t i = 0; i < (size_t)16 * N; ++i) {
         md = std::max(md, fabs((double)p.Cref[i] - p.C[i]));
@@ -675,17 +997,30 @@ int main(int argc, char ** argv) {
     printf("  tcm maxabs %.3e rel %.2e   m16g maxabs %.3e rel %.2e   m16h maxabs %.3e rel %.2e  m16nox maxabs %.3e rel %.2e  sb_size %zu\n",
            m2, m2 / (mc + 1e-9), m3, m3 / (mc + 1e-9), m4e, m4e / (mc + 1e-9), m5, m5 / (mc + 1e-9), g_sb[0]);
     for (int i = 0; i < 4; ++i) printf("  C[%d] %.4f  Cref[%d] %.4f  C3[%d] %.4f\n", i, p.C[i], i, p.Cref[i], i, p.C3[i]);
+    if (getenv("DIAG")) {
+        for (int r = 0; r < 16; ++r) {
+            double d6 = 0, d8 = 0, d9 = 0;
+            for (int n = 0; n < N; ++n) {
+                d6 = std::max(d6, fabs((double)p.C6[r * N + n] - p.C3[r * N + n]));
+                d8 = std::max(d8, fabs((double)p.C8[r * N + n] - p.C3[r * N + n]));
+                d9 = std::max(d9, fabs((double)p.C9[r * N + n] - p.C3[r * N + n]));
+            }
+            double dr = 0;
+            for (int n = 0; n < N; ++n) dr = std::max(dr, fabs((double)p.C8[r * N + n] - p.C3[r * N + n]));
+            printf("  row %2d  both %.3e  g0only %.3e  g1only %.3e\n", r, d6, d8, d9);
+        }
+    }
 
-    double best[6] = {1e30, 1e30, 1e30, 1e30, 1e30, 1e30};
+    double best[10] = {1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30};
     for (int r = 0; r < reps + 1; ++r) {
-        for (int mode = 0; mode < (getenv("ONLYREF") ? 1 : 6); ++mode) {
+        for (int mode = 0; mode < (getenv("ONLYREF") ? 1 : 7); ++mode) {
             p.tms[mode] = 0;
             run(mode);
             if (r > 0) best[mode] = std::min(best[mode], (double)p.tms[mode]);
         }
     }
-    printf("B %.2f MB  m4x4 %.3f ms  m16 %.3f  m16tcm %.3f  m16g %.3f  m16h %.3f  m16nox %.3f ms\n",
-           b_bytes / 1e6, best[0], best[1], best[2], best[3], best[4], best[5]);
+    printf("B %.2f MB  m4x4 %.3f ms  m16 %.3f  m16tcm %.3f  m16g %.3f  m16h %.3f  m16nox %.3f  m16m %.3f ms\n",
+           b_bytes / 1e6, best[0], best[1], best[2], best[3], best[4], best[5], best[6]);
     printf("  speedup vs m4: %.2fx %.2fx %.2fx %.2fx   vs m16: %.2fx %.2fx %.2fx\n",
            best[0] / best[1], best[0] / best[2], best[0] / best[3], best[0] / best[4],
            best[1] / best[2], best[1] / best[3], best[1] / best[4]);
