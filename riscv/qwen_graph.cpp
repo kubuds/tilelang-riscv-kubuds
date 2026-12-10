@@ -463,8 +463,9 @@ static int ensure_xor(const Args & a) {
 }
 
 static spert::Stream * get_stream() {
-    // One stream per process: the backend grants at most 4 A100 cores total,
-    // so decode and prefill must share the same stream (a second checkout fails).
+    // Main stream: qkv, FFN and decode all run here. The backend grants at most
+    // 4 A100 cores per stream; get_stream2() adds a second 4-core stream that
+    // only the prefill attention phase uses (wave 18).
     static spert::Stream * st = nullptr;
     if (!st) {
         spert::StreamConfig c;
@@ -472,6 +473,19 @@ static spert::Stream * get_stream() {
         st = new spert::Stream(c);
     }
     return st->valid() ? st : nullptr;
+}
+
+// wave 18: second 4-core stream for prefill attention. Disjoint spert streams
+// run in true parallel (board probe: 2.00x on a CPU-bound tile), so the 8 KV
+// heads of Qwen3-0.6B map one per worker across the two streams.
+static spert::Stream * get_stream2() {
+    static spert::Stream * st2 = nullptr;
+    if (!st2) {
+        spert::StreamConfig c;
+        c.n_cores = 4;
+        st2 = new spert::Stream(c);
+    }
+    return st2->valid() ? st2 : nullptr;
 }
 
 }  // namespace qg
@@ -630,6 +644,8 @@ extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
 // ---------------------------------------------------------------------------
 extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K, const void * V,
                                    float * O, int N, int NH, int nkvg, long orow, long ohead);
+extern "C" int tl_prefill_attn_smt2(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                    float * O, int N, int NH, int nkvg, long orow, long ohead);
 extern "C" unsigned long long tl_prefill_attn_tcm();
 
 namespace qg {
@@ -862,9 +878,15 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         struct timespec ta0, ta1;
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc = -1;
-        if (g_attn_mode == 1)
-            arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
-                                      (long)NH * HD, (long)HD);
+        if (g_attn_mode == 1) {
+            spert::Stream * st2 = qg::get_stream2();
+            if (st2)
+                arc = tl_prefill_attn_smt2(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+                                           (long)NH * HD, (long)HD);
+            if (arc != 0)
+                arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+                                          (long)NH * HD, (long)HD);
+        }
         if (arc != 0) {
             if (g_attn_mode == 1)
                 fprintf(stderr, "prefill_attn: smt rc=%d, falling back to OpenBLAS\n", arc);
@@ -1047,6 +1069,7 @@ extern "C" void qwen_prefill_get_qkv_split(double * out) {
 }
 
 extern "C" void * qwen_prefill_stream() { return (void *)qg::get_stream(); }
+extern "C" void * qwen_prefill_stream2() { return (void *)qg::get_stream2(); }
 
 extern "C" void qwen_prefill_capture(int layer) { qg::g_cap_layer = layer; }
 

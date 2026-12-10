@@ -365,11 +365,11 @@ struct WkE {
     int pid; float *ot; float ms[8 * 64]; float lv[8][64];
     float fb[BM64E * HD] __attribute__((aligned(64)));
 };
-static WkE g_wkE[4];
-static f16 *g_kbuf[4], *g_vbuf[4];
-static size_t g_kcap[4];
-static size_t g_tcm_seen[4];
-static unsigned long g_base_seen[4];
+static WkE g_wkE[8];
+static f16 *g_kbuf[8], *g_vbuf[8];
+static size_t g_kcap[8];
+static size_t g_tcm_seen[8];
+static unsigned long g_base_seen[8];
 
 // One query head over all key blocks; the 64-row Q pack and the 8x8 subgroup
 // accumulators follow wave 4 exactly. Output is token-major fp32.
@@ -476,33 +476,30 @@ const int nqb = N / BM64E;
     }
 }
 
-// Engine entry. Q/K/V fp16 (layouts above), O fp32 with row stride orow and head
-// stride ohead. N must be a multiple of 64 (qwen_prefill pads to that).
-extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K, const void * V,
-                                   float * O, int N, int NH, int nkvg, long orow, long ohead) {
-    if (!stream || !Q || !K || !V || !O) return -1;
-    if (NH <= 0 || nkvg <= 0 || NH % nkvg != 0) return -1;
-    if (N <= 0 || N % BM64E != 0) return -1;
-    static bool inited = false;
-    if (!inited) { init_idx(); init_idxE(); inited = true; }
-    const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
-    for (int w = 0; w < 4; w++)
+// Grow-only K/V fallback buffers for worker slots [w0, w0+4).
+static void ensure_kbufs(int w0, size_t need) {
+    for (int w = w0; w < w0 + 4; w++)
         if (g_kcap[w] < need) {
             free(g_kbuf[w]); free(g_vbuf[w]);
             g_kbuf[w] = (f16 *)aligned_alloc(64, need);
             g_vbuf[w] = (f16 *)aligned_alloc(64, need);
             g_kcap[w] = need;
         }
-    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead};
-    spert::Stream *st = (spert::Stream *)stream;
-    auto fut = st->launch(spert::Grid{4u},
-        [](spert::Context * ctx, WArgs a) {
+}
+
+// One 4-worker launch. wbase picks the global worker slots (0 for the first
+// stream, 4 for the second); KV heads follow kh = khbase + pid, step khstep
+// (4 for one stream, 8 when two streams share the head space).
+static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase, int khbase, int khstep) {
+    return st->launch(spert::Grid{4u},
+        [](spert::Context * ctx, WArgs a, int wbase, int khbase, int khstep) {
             const uint32_t pid = ctx->program_id(0);
-            WkE &w = g_wkE[pid];
-            w.pid = (int)pid;
+            const int slot = wbase + (int)pid;
+            WkE &w = g_wkE[slot];
+            w.pid = slot;
             auto sb = ctx->shared_buffer();
-            g_tcm_seen[pid] = sb.size;
-            g_base_seen[pid] = (unsigned long)sb.data;
+            g_tcm_seen[slot] = sb.size;
+            g_base_seen[slot] = (unsigned long)sb.data;
             char *base = (char *)sb.data;
             const int ok = sb.size >= 96 * 1024;
             w.ot = (sb.size >= (size_t)BM64E * HD * 4 + 256) ? (float *)sb.data : w.fb;
@@ -511,17 +508,58 @@ extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K
             w.pt = ok ? (f16 *)(base + 57344) : w.fpt;
             w.vtcm = ok ? (f16 *)(base + 61440) : w.fv;
             const size_t kneed = (size_t)77824 + (size_t)(a.N / 8) * 16 * 64 * 2;
-            w.vt = g_vbuf[pid];
-            w.kp = (sb.size >= kneed) ? (f16 *)(base + 77824) : g_kbuf[pid];
+            w.vt = g_vbuf[slot];
+            w.kp = (sb.size >= kneed) ? (f16 *)(base + 77824) : g_kbuf[slot];
             const int nkvh = a.NH / a.nkvg;
-            for (int kh = (int)pid; kh < nkvh; kh += 4) {
+            for (int kh = khbase + (int)pid; kh < nkvh; kh += khstep) {
                 pack_k_e(a.K, a.N, kh, w.kp);
                 pack_v_e(a.V, a.N, kh, w.vt);
                 for (int hh = 0; hh < a.nkvg; hh++)
                     attn_head_e(w, a, kh * a.nkvg + hh);
             }
-        }, a);
+        }, a, wbase, khbase, khstep);
+}
+
+static int attn_args_ok(const void * Q, const void * K, const void * V, const float * O,
+                        int N, int NH, int nkvg) {
+    if (!Q || !K || !V || !O) return 0;
+    if (NH <= 0 || nkvg <= 0 || NH % nkvg != 0) return 0;
+    if (N <= 0 || N % BM64E != 0) return 0;
+    return 1;
+}
+
+// Engine entry. Q/K/V fp16 (layouts above), O fp32 with row stride orow and head
+// stride ohead. N must be a multiple of 64 (qwen_prefill pads to that).
+extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K, const void * V,
+                                   float * O, int N, int NH, int nkvg, long orow, long ohead) {
+    if (!stream) return -1;
+    if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
+    static bool inited = false;
+    if (!inited) { init_idx(); init_idxE(); inited = true; }
+    ensure_kbufs(0, (size_t)(N / 8) * 16 * 64 * 2);
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead};
+    auto fut = launch_attn((spert::Stream *)stream, a, 0, 0, 4);
     fut.sync();
+    return 0;
+}
+
+// wave 18: eight A100 workers on two 4-core streams, one KV head per worker.
+// Stream A takes KV heads 0..3 (pid), stream B 4..7 (pid+4); the head space is
+// walked with step 8 so a model with more than eight KV heads still covers all.
+extern "C" int tl_prefill_attn_smt2(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                    float * O, int N, int NH, int nkvg, long orow, long ohead) {
+    if (!sA || !sB) return -1;
+    if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
+    static bool inited = false;
+    if (!inited) { init_idx(); init_idxE(); inited = true; }
+    const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
+    ensure_kbufs(0, need);
+    ensure_kbufs(4, need);
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead};
+    auto fa = launch_attn((spert::Stream *)sA, a, 0, 0, 8);
+    auto fb = launch_attn((spert::Stream *)sB, a, 4, 4, 8);
+    fa.sync();
+    fb.sync();
     return 0;
 }
 
