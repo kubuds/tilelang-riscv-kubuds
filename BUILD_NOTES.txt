@@ -648,3 +648,36 @@ fewer weight bytes per block or the softmax split.
     Regression: bench/test_prefill_attn_engine.py rel 1.550e-04 (N=128);
     testing/python/cpu/test_tilelang_cpu_gemm.py 2 passed;
     testing/python/llvm/test_tilelang_llvm_gemm.py 2 passed. Bench-only change, library untouched.
+
+51. Blocked prefill for DeepSeek-R1-Distill-Qwen-1.5B (Qwen2 arch), 2026-12-11 wave 21.
+    riscv/ds1b_prefill.cpp clones qwen_prefill_fwd (waves 2-19) with the Qwen2 differences:
+    no qk-norm, q/k/v F32 biases, HID 1536, NH 12, NKV 2, FF 8960, VOCAB 151936. The bias is
+    added per head inside the q/k/v head loop (not over the whole staging buffer) because in
+    the 4-way column split (n < 64) all workers share slot 0 and a flat add applies it 2-4
+    times (first version: N=8/32 logit maxdiff 12.8/15.1, ids diverged). The m16 GEMM/pack
+    helpers moved verbatim into riscv/prefill_m16.h (static, per TU) so both models compile
+    the same kernel code. ds1b_graph.cpp gains ds1b_stream() and shares its 4-core stream
+    with the prefill, so a prefill+decode process holds two spert streams (main plus the
+    attention second), not three. Attention runs tl_prefill_attn_smt with nkvg=6; NKV=2
+    leaves two of the four worker slots idle (one KV head per active slot, 6 q heads each),
+    which is the next lever. Harness: bench/ds1b_prefill_cli.py (token-by-token vs blocked in
+    one process, greedy ids, phase split).
+    Measured (DS-1.5B all-Q4_0, MAXT=2048, warm, same process, tlrun, load 4.4-6.1):
+    TTFT N=128/256/512/1024 = 6.65/14.23/32.22/79.43 s -> 273/548/1143/2475 ms
+    (24.4/26.0/28.2/32.1x); N=8/32/64 = 395/1576/3210 -> 98/177/248 ms (column split,
+    4.0/8.9/12.9x). Greedy 16 ids identical to the token-by-token path at 8/32/64/128/256/
+    512/1024; logit maxdiff 0.29-0.67 (the same fp32-order + int8-quant scale as the 0.6B
+    path's 0.54-0.94); a repeated N=256 run gives the identical maxdiff (deterministic).
+    N=1024 phases: qkv 186 ms (norm 43, gemm 108, q-head 22, kv-head 11), attention 535,
+    FFN 1754 (o_proj 86, res 31, norm 36, gate+up 941, silu 166, down 464). The GEMM phases
+    run at 3.7 GB/s per core, the wave-20 per-core load-path wall.
+    Regressions: bench/test_prefill_attn_engine.py rel 1.550e-04 (N=128) / 1.744e-04
+    (N=1024); Qwen3-0.6B on the same .so N=128/1024 = 118.8/970.4 ms (wave 19: 117.3/
+    963.2), first ids 6551/311 unchanged; cpu 9 files 88 passed, llvm 5 files 18 passed
+    (per file, TL_PRELOAD=1).
+    Build: the wave-19 libime2bridge line plus riscv/ds1b_prefill.cpp; product
+    libime2bridge.w21.so, smoke-tested, then installed as libime2bridge.so (wave 19 kept as
+    libime2bridge.w19keep.so).
+    Next: split the 12 q heads of the two KV heads across the four attention workers
+    (attention 535 -> ~280 ms estimated, TTFT ~2.2 s), then port the same file to DS-7B
+    (NKV=4, nkvg=7, FF 18944; the 341 KB A16 still fits the 384 KB TCM).

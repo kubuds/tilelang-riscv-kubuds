@@ -1,0 +1,358 @@
+// prefill_m16.h - 16-row (m16) IME2 prefill GEMM and RVV helpers.
+//
+// Verbatim extraction of the helper block in qwen_graph.cpp (waves 10-19) so a
+// Qwen2-arch prefill clone can reuse the same kernels. Include INSIDE a
+// namespace, after the model's enum { HID, NH, NKV, HD, FF, ... } is in scope
+// and after these headers: <riscv_vector.h> <cstdint> <cstring> <ctime>
+// <cmath>, ggml.h, ime_kernels.h, spert.hpp. The header defines static
+// functions only, so every including translation unit gets a private copy.
+//
+// The A16 packed-activation buffer is declared here with the model's FF in the
+// fallback size (FF/32 k-blocks worth of 32-column tiles plus slack).
+static void silu_mul_v(float * __restrict g, const float * __restrict u, int n) {
+    const float L2E = 1.4426950408889634f, LN2 = 0.6931471805599453f;
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t x = __riscv_vle32_v_f32m4(g + i, vl);
+        vfloat32m4_t uu = __riscv_vle32_v_f32m4(u + i, vl);
+        vfloat32m4_t t = __riscv_vfneg_v_f32m4(x, vl);
+        vfloat32m4_t kl = __riscv_vfmul_vf_f32m4(t, L2E, vl);
+        kl = __riscv_vfmax_vf_f32m4(kl, -126.0f, vl);
+        kl = __riscv_vfmin_vf_f32m4(kl, 126.0f, vl);
+        vint32m4_t ki = __riscv_vfcvt_x_f_v_i32m4(kl, vl);
+        vfloat32m4_t kf = __riscv_vfcvt_f_x_v_f32m4(ki, vl);
+        vfloat32m4_t r = __riscv_vfsub_vv_f32m4(t, __riscv_vfmul_vf_f32m4(kf, LN2, vl), vl);
+        vfloat32m4_t p = __riscv_vfmv_v_f_f32m4(1.0f / 720.0f, vl);
+        p = __riscv_vfmadd_vv_f32m4(p, r, __riscv_vfmv_v_f_f32m4(1.0f / 120.0f, vl), vl);
+        p = __riscv_vfmadd_vv_f32m4(p, r, __riscv_vfmv_v_f_f32m4(1.0f / 24.0f, vl), vl);
+        p = __riscv_vfmadd_vv_f32m4(p, r, __riscv_vfmv_v_f_f32m4(1.0f / 6.0f, vl), vl);
+        p = __riscv_vfmadd_vv_f32m4(p, r, __riscv_vfmv_v_f_f32m4(0.5f, vl), vl);
+        p = __riscv_vfmadd_vv_f32m4(p, r, __riscv_vfmv_v_f_f32m4(1.0f, vl), vl);
+        p = __riscv_vfmadd_vv_f32m4(p, r, __riscv_vfmv_v_f_f32m4(1.0f, vl), vl);
+        ki = __riscv_vadd_vx_i32m4(ki, 127, vl);
+        ki = __riscv_vsll_vx_i32m4(ki, 23, vl);
+        vfloat32m4_t e = __riscv_vfmul_vv_f32m4(p, __riscv_vreinterpret_v_i32m4_f32m4(ki), vl);
+        vfloat32m4_t den = __riscv_vfadd_vf_f32m4(e, 1.0f, vl);
+        vfloat32m4_t sig = __riscv_vfrdiv_vf_f32m4(den, 1.0f, vl);
+        __riscv_vse32_v_f32m4(g + i, __riscv_vfmul_vv_f32m4(__riscv_vfmul_vv_f32m4(x, sig, vl), uu, vl), vl);
+        i += (int)vl;
+    }
+}
+
+static inline void rmsnorm_v(const float * __restrict x, const float * __restrict w,
+                             float * __restrict y, int n, float eps) {
+    vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t v = __riscv_vle32_v_f32m4(x + i, vl);
+        red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, vl), red, vl);
+        i += (int)vl;
+    }
+    const float r = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)n + eps);
+    i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t v = __riscv_vle32_v_f32m4(x + i, vl);
+        vfloat32m4_t wv = __riscv_vle32_v_f32m4(w + i, vl);
+        __riscv_vse32_v_f32m4(y + i, __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(v, r, vl), wv, vl), vl);
+        i += (int)vl;
+    }
+}
+static inline void rope_v(float * v, int hd, int pos, const float * cosT, const float * sinT) {
+    const int half = hd / 2;
+    int d = 0;
+    while (d < half) {
+        size_t vl = __riscv_vsetvl_e32m2((size_t)(half - d));
+        vfloat32m2_t av = __riscv_vle32_v_f32m2(v + d, vl);
+        vfloat32m2_t bv = __riscv_vle32_v_f32m2(v + half + d, vl);
+        vfloat32m2_t c = __riscv_vle32_v_f32m2(cosT + (size_t)pos * half + d, vl);
+        vfloat32m2_t s = __riscv_vle32_v_f32m2(sinT + (size_t)pos * half + d, vl);
+        __riscv_vse32_v_f32m2(v + d,
+            __riscv_vfsub_vv_f32m2(__riscv_vfmul_vv_f32m2(av, c, vl), __riscv_vfmul_vv_f32m2(bv, s, vl), vl), vl);
+        __riscv_vse32_v_f32m2(v + half + d,
+            __riscv_vfadd_vv_f32m2(__riscv_vfmul_vv_f32m2(av, s, vl), __riscv_vfmul_vv_f32m2(bv, c, vl), vl), vl);
+        d += (int)vl;
+    }
+}
+static inline void f32_to_f16_v(_Float16 * __restrict d, const float * __restrict s, int n) {
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t v = __riscv_vle32_v_f32m4(s + i, vl);
+        __riscv_vse16_v_f16m2(d + i, __riscv_vfncvt_f_f_w_f16m2(v, vl), vl);
+        i += (int)vl;
+    }
+}
+
+static inline double now_ms() {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec * 1e-6;
+}
+
+// ---- m16 16-row IME2 GEMM (wave 9) ----------------------------------------
+alignas(64) static uint8_t g_a16[8][(FF / 32) * 1024 + 4096];
+static _Float16 g_c16v = (_Float16)16.0f;
+static _Float16 g_c1v[64];
+static uint8_t g_c88[128];
+
+static inline void m16_pack128(const uint8_t * src, uint8_t * dlo, uint8_t * dhi) {
+    size_t vl = __riscv_vsetvl_e8m1(128);
+    vuint8m1_t v  = __riscv_vle8_v_u8m1(src, vl);
+    vuint8m1_t vh = __riscv_vsrl_vx_u8m1(v, 4, vl);
+    vuint8m1_t vid = __riscv_vid_v_u8m1(vl);
+    vuint8m1_t ie = __riscv_vsll_vx_u8m1(vid, 1, vl);
+    vuint8m1_t io = __riscv_vadd_vx_u8m1(ie, 1, vl);
+    vl = __riscv_vsetvl_e8m1(64);
+    vuint8m1_t e = __riscv_vrgather_vv_u8m1(v, ie, vl);
+    vuint8m1_t o = __riscv_vrgather_vv_u8m1(v, io, vl);
+    vuint8m1_t lo = __riscv_vor_vv_u8m1(__riscv_vand_vx_u8m1(e, 15, vl), __riscv_vsll_vx_u8m1(o, 4, vl), vl);
+    __riscv_vse8_v_u8m1(dlo, lo, vl);
+    e = __riscv_vrgather_vv_u8m1(vh, ie, vl);
+    o = __riscv_vrgather_vv_u8m1(vh, io, vl);
+    vuint8m1_t hi = __riscv_vor_vv_u8m1(__riscv_vand_vx_u8m1(e, 15, vl), __riscv_vsll_vx_u8m1(o, 4, vl), vl);
+    __riscv_vse8_v_u8m1(dhi, hi, vl);
+}
+
+// q8[4]: four 4-row blocks, each k_blks*152 B.
+// out per k-block (1024 B): lo g0 | lo g1 | hi g0 | hi g1 | va g0 lo | va g0 hi | va g1 lo | va g1 hi
+// wave 11: one activation scale per 128 elements.  A16 layout per 128-element
+// group (2304 B), g = the 8-row group (0 = rows 0-7):
+//   [g0 lo 4x128][g0 hi 4x128][g0 va 64xf16][g1 lo 4x128][g1 hi 4x128][g1 va 64xf16]
+// The scale is shared by the four k-blocks of the group, so each 8x8 f16 tile
+// accumulates four k-blocks and one widening vfwmacc folds it into the f32 ACCs.
+static inline float m16_absmax128(const float * src) {
+    size_t vl = __riscv_vsetvl_e32m4(128);
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(src, vl);
+    vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
+    vfloat32m1_t m = __riscv_vfredmax_vs_f32m4_f32m1(__riscv_vfabs_v_f32m4(v, vl), seed, vl);
+    return __riscv_vfmv_f_s_f32m1_f32(m);
+}
+
+static inline void m16_quant128(const float * src, float scale, int8_t * dst) {
+    size_t vl = __riscv_vsetvl_e32m4(128);
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(src, vl);
+    vfloat32m4_t q = __riscv_vfmul_vf_f32m4(v, 1.0f / scale, vl);
+    vint32m4_t qi = __riscv_vfcvt_x_f_v_i32m4(q, vl);
+    qi = __riscv_vmax_vx_i32m4(qi, -127, vl);
+    qi = __riscv_vmin_vx_i32m4(qi, 127, vl);
+    vint16m2_t q16 = __riscv_vncvt_x_x_w_i16m2(qi, vl);
+    vint8m1_t q8 = __riscv_vncvt_x_x_w_i8m1(q16, vl);
+    __riscv_vse8_v_i8m1(dst, q8, vl);
+}
+
+static void m16_qpack128(const float * a, int K, uint8_t * out) {
+    const int ng = K / 128;
+    int8_t tmp[16 * 128] __attribute__((aligned(64)));
+    uint8_t blk[128] __attribute__((aligned(64)));
+    for (int gi = 0; gi < ng; ++gi) {
+        uint8_t * gb = out + (size_t)gi * 2304;
+        float sc[16];
+        for (int r = 0; r < 16; ++r) {
+            const float * row = a + (size_t)r * K + (size_t)gi * 128;
+            float mx = m16_absmax128(row);
+            _Float16 h = (_Float16)(mx > 1e-12f ? mx / 127.0f : 1.0f);
+            if ((float)h <= 0.f) h = (_Float16)1.0f;
+            float s = (float)h;
+            sc[r] = s;
+            m16_quant128(row, s, tmp + r * 128);
+        }
+        for (int g = 0; g < 2; ++g) {
+            for (int kb = 0; kb < 4; ++kb) {
+                for (int sub = 0; sub < 2; ++sub) {
+                    for (int r = 0; r < 4; ++r) {
+                        const int8_t * src = tmp + (g * 8 + sub * 4 + r) * 128 + kb * 32;
+                        for (int j = 0; j < 32; ++j) blk[r * 32 + j] = (uint8_t)src[j];
+                    }
+                    m16_pack128(blk, gb + g * 1152 + kb * 128 + sub * 64,
+                                gb + g * 1152 + 512 + kb * 128 + sub * 64);
+                }
+            }
+            _Float16 * va = (_Float16 *)(gb + g * 1152 + 1024);
+            for (int r = 0; r < 8; ++r) {
+                _Float16 h = (_Float16)sc[g * 8 + r];
+                for (int j = 0; j < 8; ++j) va[r * 8 + j] = h;
+            }
+        }
+    }
+}
+
+#define VZERO(R) "vxor.vv " R ", " R ", " R "\n\t"
+
+#define VSTR(ACC) \
+    "vse32.v " ACC ", (t5)\n\t" \
+    "add t5, t5, %[LDC]\n\t" \
+    "vslidedown.vi v9, " ACC ", 8\n\t" \
+    "vse32.v v9, (t5)\n\t" \
+    "add t5, t5, %[LDC]\n\t" \
+    "vslidedown.vi v9, " ACC ", 16\n\t" \
+    "vse32.v v9, (t5)\n\t" \
+    "add t5, t5, %[LDC]\n\t" \
+    "vslidedown.vi v9, " ACC ", 24\n\t" \
+    "vse32.v v9, (t5)\n\t"
+
+#define VMAD(ACC, BREG, T) \
+    "vmadotus.hp " ACC ", v2, " BREG ", v0, " #T ", i4\n\t" \
+    "vmadot.hp   " ACC ", v3, " BREG ", v1, " #T ", i4\n\t"
+
+// The Q4_0 nibble bias (+8) is removed by XOR 0x88 in the B path. Wave 13:
+// pre-XOR the packed nibble bytes once at load time and skip these four
+// instructions in the inner loop (bitwise equal results, see ensure_xor).
+#define BXOR4 \
+    "vxor.vv v4, v4, v14\n\t" "vxor.vv v5, v5, v14\n\t" \
+    "vxor.vv v6, v6, v14\n\t" "vxor.vv v7, v7, v14\n\t"
+
+// one 8-row group over one 128-element k group; X4 = BXOR4 or empty
+#define VMADM(ACC, BREG, T) \
+    "vmadotus.hp " ACC ", v2, " BREG ", v0, " #T ", i4\n\t" \
+    "vmadot.hp   " ACC ", v3, " BREG ", v1, " #T ", i4\n\t"
+
+// wave 17: one pass over B for both 8-row groups.  Each k-block iteration
+// loads the B tile (64 B scales + 512 B nibbles), runs the g0 vmadot block
+// into v8-v11, reloads the A pair for g1 (A16 group lo/hi at +1152/+1664)
+// under e8 and runs v12-v15 against the same B.  Bias XOR uses vxor.vx with a
+// scalar 0x88 (vxor.vi cannot encode it); va is loaded after the loop into
+// v0/v1, when the B scales are dead.  The A16 group stride is 2304 B, so the
+// group step is addi s2, s2, 1792 after the 512 B of the four k blocks.
+// Output is bitwise identical to the wave-11 kernel (probe mode 6); measured
+// 1.14-1.22x on the GEMM shapes.
+#define VGM(X4) \
+    "li t1, 32\n\t" \
+    "addi s3, s2, 512\n\t" \
+    "addi s4, s2, 1024\n\t" \
+    "addi s5, s2, 1024\n\t" \
+    "addi s5, s5, 1152\n\t" \
+    "addi s6, s2, 1152\n\t" \
+    "addi s7, s6, 512\n\t" \
+    "vmv.v.i v8, 0\n\t"  "vmv.v.i v9, 0\n\t"  "vmv.v.i v10, 0\n\t" "vmv.v.i v11, 0\n\t" \
+    "vmv.v.i v12, 0\n\t" "vmv.v.i v13, 0\n\t" "vmv.v.i v14, 0\n\t" "vmv.v.i v15, 0\n\t" \
+    "li t2, 4\n\t" \
+    "2:\n\t" \
+    "vsetvli t0, t1, e16\n\t" \
+    "vle16.v v0, (s1)\n\t" \
+    "addi s1, s1, 64\n\t" \
+    "vfmul.vf v1, v0, fa5\n\t" \
+    "vsetvli t0, x0, e8\n\t" \
+    "vl4r.v v4, (s1)\n\t" \
+    "addi s1, s1, 512\n\t" \
+    X4 \
+    "vle8.v v2, (s2)\n\t" \
+    "vle8.v v3, (s3)\n\t" \
+    "vsetvli t0, x0, e16, m1\n\t" \
+    VMADM("v8", "v4", 0) VMADM("v9", "v5", 1) VMADM("v10", "v6", 2) VMADM("v11", "v7", 3) \
+    "vsetvli t0, x0, e8\n\t" \
+    "vle8.v v2, (s6)\n\t" \
+    "vle8.v v3, (s7)\n\t" \
+    "vsetvli t0, x0, e16, m1\n\t" \
+    VMADM("v12", "v4", 0) VMADM("v13", "v5", 1) VMADM("v14", "v6", 2) VMADM("v15", "v7", 3) \
+    "addi s2, s2, 128\n\t" \
+    "addi s3, s3, 128\n\t" \
+    "addi s6, s6, 128\n\t" \
+    "addi s7, s7, 128\n\t" \
+    "addi t2, t2, -1\n\t" \
+    "bnez t2, 2b\n\t" \
+    "vsetvli t0, x0, e16, m1\n\t" \
+    "vle16.v v0, (s4)\n\t" \
+    "vle16.v v1, (s5)\n\t" \
+    "vfwmacc.vv v16, v8, v0\n\t" \
+    "vfwmacc.vv v18, v9, v0\n\t" \
+    "vfwmacc.vv v20, v10, v0\n\t" \
+    "vfwmacc.vv v22, v11, v0\n\t" \
+    "vfwmacc.vv v24, v12, v1\n\t" \
+    "vfwmacc.vv v26, v13, v1\n\t" \
+    "vfwmacc.vv v28, v14, v1\n\t" \
+    "vfwmacc.vv v30, v15, v1\n\t" \
+    "addi s2, s2, 1792\n\t"
+
+#define VX4 \
+    "vxor.vx v4, v4, t3\n\t" "vxor.vx v5, v5, t3\n\t" \
+    "vxor.vx v6, v6, t3\n\t" "vxor.vx v7, v7, t3\n\t"
+
+#define M16M_ASM(X4, PRET3) \
+            "vsetvli t0, x0, e8, m1\n\t" \
+            "flh fa5, (%[S16])\n\t" \
+            PRET3 \
+            "vsetvli t0, x0, e32, m1\n\t" \
+            VZERO("v16") VZERO("v17") VZERO("v18") VZERO("v19") VZERO("v20") VZERO("v21") \
+            VZERO("v22") VZERO("v23") VZERO("v24") VZERO("v25") VZERO("v26") VZERO("v27") \
+            VZERO("v28") VZERO("v29") VZERO("v30") VZERO("v31") \
+            "mv s1, %[BP]\n\t" \
+            "mv s2, %[AP]\n\t" \
+            "mv t4, %[NG]\n\t" \
+            "1:\n\t" \
+            VGM(X4) \
+            "addi t4, t4, -1\n\t" \
+            "bnez t4, 1b\n\t" \
+            "li t6, 8\n\t" \
+            "mul s3, %[LDC], t6\n\t" \
+            "add s3, %[DST], s3\n\t" \
+            "li t6, 4\n\t" \
+            "mul t4, %[LDC], t6\n\t" \
+            "vsetivli t0, 8, e32, m1\n\t" \
+            "addi t5, %[DST], 0\n\t"   VSTR("v16") \
+            "add t5, %[DST], t4\n\t"   VSTR("v17") \
+            "addi t5, %[DST], 32\n\t"  VSTR("v18") \
+            "addi t5, %[DST], 32\n\t"  "add t5, t5, t4\n\t" VSTR("v19") \
+            "addi t5, %[DST], 64\n\t"  VSTR("v20") \
+            "addi t5, %[DST], 64\n\t"  "add t5, t5, t4\n\t" VSTR("v21") \
+            "addi t5, %[DST], 96\n\t"  VSTR("v22") \
+            "addi t5, %[DST], 96\n\t"  "add t5, t5, t4\n\t" VSTR("v23") \
+            "addi t5, s3, 0\n\t"       VSTR("v24") \
+            "addi t5, s3, 0\n\t"       "add t5, t5, t4\n\t" VSTR("v25") \
+            "addi t5, s3, 32\n\t"      VSTR("v26") \
+            "addi t5, s3, 32\n\t"      "add t5, t5, t4\n\t" VSTR("v27") \
+            "addi t5, s3, 64\n\t"      VSTR("v28") \
+            "addi t5, s3, 64\n\t"      "add t5, t5, t4\n\t" VSTR("v29") \
+            "addi t5, s3, 96\n\t"      VSTR("v30") \
+            "addi t5, s3, 96\n\t"      "add t5, t5, t4\n\t" VSTR("v31")
+
+#define M16M_CLOB \
+            : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst) \
+            : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&g_c16v), [C88] "r"(g_c88) \
+            : "t0", "t1", "t2", "t3", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "fa5", \
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", \
+              "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", \
+              "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", \
+              "v28", "v29", "v30", "v31", "memory"
+
+static void m16_gemm_x(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n,
+                       size_t k_blks, size_t ldc, bool nox) {
+    const size_t ldc_b = ldc * 4;
+    const int ng = (int)(k_blks / 4);
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const uint8_t * bp = b + (ni / 32) * k_blks * 576;
+        float * dst = c + ni;
+        if (!nox) {
+            asm volatile(M16M_ASM(VX4, "li t3, 0x88\n\t") M16M_CLOB);
+        } else {
+            asm volatile(M16M_ASM("", "") M16M_CLOB);
+        }
+    }
+}
+
+static inline void m16_gemm(const uint8_t * a16, const uint8_t * b, float * c,
+                           size_t count_n, size_t k_blks, size_t ldc) {
+    m16_gemm_x(a16, b, c, count_n, k_blks, ldc, false);
+}
+
+static void m16_init_consts() {
+    static bool done = false;
+    if (done) return;
+    for (int i = 0; i < 64; ++i) g_c1v[i] = (_Float16)1.0f;
+    memset(g_c88, 0x88, sizeof(g_c88));
+    done = true;
+}
+
+// wave 10: A16 can live in the per-program TCM (shared_buffer) when it fits;
+// the m16 GEMM re-reads it once per 32-column tile, so this keeps that traffic
+// off the global path. Falls back to the static buffer when TCM is too small.
+static inline uint8_t * pick_a16(spert::Context * ctx, uint32_t ith, size_t need) {
+    auto sb = ctx->shared_buffer();
+    if (sb.data && sb.size >= need) return (uint8_t *)sb.data;
+    return g_a16[ith];
+}
+static inline void quantize_pack16(const float * a, int K, uint8_t * qa, uint8_t * a16) {
+    (void)qa;   // wave 11: the vendor per-32 q8 blocks are no longer needed for prefill
+    m16_qpack128(a, K, a16);
+}

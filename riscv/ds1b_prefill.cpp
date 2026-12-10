@@ -1,0 +1,465 @@
+// ds1b_prefill.cpp - blocked prefill for DeepSeek-R1-Distill-Qwen-1.5B (Qwen2 arch).
+//
+// A clone of qwen_graph.cpp's prefill entry (waves 2-19) with the Qwen2
+// differences and the 1.5B dims:
+//   - no qk-norm; the q/k/v F32 biases are added on the m16 GEMM output
+//   - HID 1536, NH 12, NKV 2, FF 8960, VOCAB 151936 (model config)
+//   - attention: tl_prefill_attn_smt on the 4-core main stream; NKV=2 packs
+//     one KV head each (2 of 4 worker slots active, nkvg=6 q heads per slot)
+//   - the main stream is shared with ds1b_graph_fwd, so prefill + decode in
+//     one process still holds only two spert streams (main + attention second)
+//
+// Weight layout and the m16 GEMM are unchanged (ime2_repack_q4 576 B k-blocks).
+// Row blocks are 16 tokens, block round-robin over 8 workers on two streams
+// (wave 19); short prompts keep the 4-way column split on one stream.
+#define GGML_COMMON_DECL_CPP
+#include "ggml.h"
+#include "ggml-common.h"
+#include "ime_kernels.h"
+#include "rvv_kernels.h"
+#include "ggml-spacemit/repack.h"
+#include "spert.hpp"
+#include <cstdlib>
+#include <cstdio>
+#include <ctime>
+#include <cmath>
+#include <cstring>
+#include <algorithm>
+#include <riscv_vector.h>
+
+extern "C" void * ds1b_stream();   // ds1b_graph.cpp: shared 4-core stream
+extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K, const void * V,
+                                   float * O, int N, int NH, int nkvg, long orow, long ohead);
+
+namespace dsp {
+enum { NL = 28, HID = 1536, NH = 12, NKV = 2, HD = 128, FF = 8960, VOCAB = 151936 };
+struct Args {
+    const void * wq[NL], * wk[NL], * wv[NL], * wo[NL], * wg[NL], * wu[NL], * wd[NL];
+    const float * bq[NL], * bk[NL], * bv[NL];
+    const float * an[NL], * fn[NL];
+    const float * nf, * cosT, * sinT;
+    const void * lm;
+    float * x, * KC, * VC, * logits;
+    int pos, maxT;
+};
+
+static inline void rmsnorm(const float * x, const float * w, float * y, int n, float eps) {
+    float s = 0.0f;
+    for (int i = 0; i < n; ++i) s += x[i] * x[i];
+    float r = 1.0f / sqrtf(s / (float)n + eps);
+    for (int i = 0; i < n; ++i) y[i] = x[i] * r * w[i];
+}
+
+#include "prefill_m16.h"
+
+// 16-token staging, one private slot per worker (block round-robin)
+static float g_xn[8][HID];
+static float g_xs[8][16][HID];
+static float g_q4[8][16 * NH * HD], g_k4[8][16 * NKV * HD], g_v4[8][16 * NKV * HD];
+static float g_o4[8][16 * HID], g_d4[8][16 * HID];
+static float g_g4[8][16 * FF], g_u4[8][16 * FF];
+static float g_at4[8][16 * NH * HD];
+static uint8_t * g_qa = nullptr;
+static size_t g_qa_bytes = 0;
+
+static float * g_pa = nullptr;     // token-major attention output [npad][NH*HD]
+static size_t g_pa_cap = 0;
+static _Float16 * g_qh = nullptr;  // fp16 Q [NH][npad][HD]
+static _Float16 * g_kh = nullptr;  // fp16 K [NKV][npad][HD]
+static _Float16 * g_vh = nullptr;  // fp16 V [NKV][npad][HD]
+static size_t g_qh_cap = 0, g_kvh_cap = 0;
+
+static int g_blk = -1;             // -1 auto, 0 column split, 1 block round-robin
+static double g_attn_ms = 0.0, g_total_ms = 0.0, g_qkv_ms = 0.0, g_ffn_ms = 0.0;
+static double g_fb[8] = {0};       // FFN block phase split, worker 0
+static double g_qb[8] = {0};       // qkv block phase split, worker 0
+
+static spert::Stream * g_st2 = nullptr;
+static spert::Stream * get_stream2() {
+    if (!g_st2) {
+        spert::StreamConfig c;
+        c.n_cores = 4;
+        g_st2 = new spert::Stream(c);
+        if (!g_st2->valid()) { delete g_st2; g_st2 = nullptr; }
+    }
+    return g_st2;
+}
+
+// Qwen2 q/k/v bias: GEMM output is [16][N] floats, rows >= m are not consumed.
+static inline void add_bias1(float * v, const float * b, int n) {
+    int j = 0;
+    while (j < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - j));
+        vfloat32m4_t x = __riscv_vle32_v_f32m4(v + j, vl);
+        vfloat32m4_t bv = __riscv_vle32_v_f32m4(b + j, vl);
+        __riscv_vse32_v_f32m4(v + j, __riscv_vfadd_vv_f32m4(x, bv, vl), vl);
+        j += (int)vl;
+    }
+}
+
+// Qwen2 q/k/v bias: GEMM output is [16][N] floats, rows >= m are not consumed.
+static inline void add_bias16(float * y, const float * b, int N, int m) {
+    for (int r = 0; r < m; ++r) {
+        float * yr = y + (size_t)r * N;
+        int j = 0;
+        while (j < N) {
+            size_t vl = __riscv_vsetvl_e32m4((size_t)(N - j));
+            vfloat32m4_t v = __riscv_vle32_v_f32m4(yr + j, vl);
+            vfloat32m4_t bv = __riscv_vle32_v_f32m4(b + j, vl);
+            __riscv_vse32_v_f32m4(yr + j, __riscv_vfadd_vv_f32m4(v, bv, vl), vl);
+            j += (int)vl;
+        }
+    }
+}
+
+}  // namespace dsp
+
+extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT) {
+    using namespace dsp;
+    if (n <= 0 || n > maxT) return -2;
+    const int npad = (n + 63) & ~63;
+    if (npad > maxT) return -2;
+    m16_init_consts();
+    struct timespec tt0;
+    clock_gettime(CLOCK_MONOTONIC, &tt0);
+    Args a{};
+    int pi = 0;
+    for (int l = 0; l < NL; ++l) {
+        a.wq[l] = ptrs[pi++]; a.wk[l] = ptrs[pi++]; a.wv[l] = ptrs[pi++];
+        a.wo[l] = ptrs[pi++]; a.wg[l] = ptrs[pi++]; a.wu[l] = ptrs[pi++];
+        a.wd[l] = ptrs[pi++];
+        a.bq[l] = (const float *)ptrs[pi++];
+        a.bk[l] = (const float *)ptrs[pi++];
+        a.bv[l] = (const float *)ptrs[pi++];
+        a.an[l] = (const float *)ptrs[pi++];
+        a.fn[l] = (const float *)ptrs[pi++];
+    }
+    a.nf = (const float *)ptrs[pi++];
+    a.cosT = (const float *)ptrs[pi++];
+    a.sinT = (const float *)ptrs[pi++];
+    a.lm = ptrs[pi++];
+    a.x = (float *)ptrs[pi++];
+    a.KC = (float *)ptrs[pi++];
+    a.VC = (float *)ptrs[pi++];
+    a.logits = (float *)ptrs[pi++];
+    a.pos = n - 1;
+    a.maxT = maxT;
+
+    spert::Stream * st = (spert::Stream *)ds1b_stream();
+    if (!st) return -1;
+
+    const size_t paneed = (size_t)npad * NH * HD;
+    if (paneed > g_pa_cap) {
+        free(g_pa);
+        g_pa_cap = paneed;
+        g_pa = (float *)aligned_alloc(64, paneed * sizeof(float));
+    }
+    const size_t qneed = (size_t)NH * npad * HD, kvneed = (size_t)NKV * npad * HD;
+    if (qneed > g_qh_cap) {
+        free(g_qh);
+        g_qh = (_Float16 *)calloc(qneed, sizeof(_Float16));
+        g_qh_cap = qneed;
+    }
+    if (kvneed > g_kvh_cap) {
+        free(g_kh); free(g_vh);
+        g_kh = (_Float16 *)calloc(kvneed, sizeof(_Float16));
+        g_vh = (_Float16 *)calloc(kvneed, sizeof(_Float16));
+        g_kvh_cap = kvneed;
+    }
+    if (npad > n) {
+        for (int h = 0; h < NH; ++h)
+            memset(g_qh + ((size_t)h * npad + n) * HD, 0,
+                   (size_t)(npad - n) * HD * sizeof(_Float16));
+        for (int h = 0; h < NKV; ++h) {
+            memset(g_kh + ((size_t)h * npad + n) * HD, 0,
+                   (size_t)(npad - n) * HD * sizeof(_Float16));
+            memset(g_vh + ((size_t)h * npad + n) * HD, 0,
+                   (size_t)(npad - n) * HD * sizeof(_Float16));
+        }
+    }
+    const size_t a_row = (size_t)(FF / 32) * spacemit_kernels::q8_blk_size(32, true);
+    if (a_row * 128 > g_qa_bytes) {
+        free(g_qa);
+        g_qa_bytes = a_row * 128;
+        g_qa = (uint8_t *)aligned_alloc(64, g_qa_bytes);
+    }
+    g_attn_ms = 0.0; g_total_ms = 0.0; g_qkv_ms = 0.0; g_ffn_ms = 0.0;
+    for (int i = 0; i < 8; ++i) { g_fb[i] = 0.0; g_qb[i] = 0.0; }
+    spert::Stream * st2 = get_stream2();
+
+    for (int l = 0; l < NL; ++l) {
+        // A. qkv, rope, KV append for all tokens
+        struct timespec tq0, tq1;
+        clock_gettime(CLOCK_MONOTONIC, &tq0);
+        auto qkv_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
+                             float * xb, _Float16 * pqh, _Float16 * pkh, _Float16 * pvh,
+                             int n, int npad, int l, int wbase, int nw, int blk) {
+            const uint32_t wid = (uint32_t)wbase + ctx->program_id(0);
+            const int si = blk ? (int)wid : 0;
+            (void)qa; (void)a_row;
+            auto gemm16_slice = [&](const void * w, const uint8_t * a16, float * y, int N, int K) {
+                int per = blk ? N : (N + 3) / 4;
+                int n0 = blk ? 0 : (int)wid * per;
+                int n1 = std::min(N, n0 + per);
+                if (n0 >= n1) return;
+                const size_t g = (size_t)(K / 32) * 576;
+                const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
+                m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, false);
+            };
+            for (int i0 = blk ? 16 * (int)wid : 0; i0 < n; i0 += (blk ? 16 * nw : 16)) {
+                const int m = std::min(16, n - i0);
+                double t0 = now_ms();
+                for (int mi = 0; mi < 16; ++mi) {
+                    if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * HID, a->an[l], g_xs[si][mi], HID, 1e-6f);
+                    else memset(g_xs[si][mi], 0, HID * sizeof(float));
+                }
+                quantize_pack16(g_xs[si][0], HID, nullptr, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
+                double t1 = now_ms();
+                if (wid == 0) g_qb[0] += t1 - t0;
+                t0 = now_ms();
+                uint8_t * a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
+                gemm16_slice(a->wq[l], a16, g_q4[si], NH * HD, HID);
+                gemm16_slice(a->wk[l], a16, g_k4[si], NKV * HD, HID);
+                gemm16_slice(a->wv[l], a16, g_v4[si], NKV * HD, HID);
+                t1 = now_ms();
+                if (wid == 0) g_qb[1] += t1 - t0;
+                t0 = now_ms();
+                if (!blk) ctx->sync();
+                t1 = now_ms();
+                if (wid == 0) g_qb[2] += t1 - t0;
+                t0 = now_ms();
+                for (int h = blk ? 0 : (int)wid; h < NH; h += blk ? 1 : 4) {
+                    for (int mi = 0; mi < m; ++mi) {
+                        const int i = i0 + mi;
+                        float * qv = g_q4[si] + (size_t)mi * (NH * HD) + h * HD;
+                        add_bias1(qv, a->bq[l] + (size_t)h * HD, HD);
+                        rope_v(qv, HD, i, a->cosT, a->sinT);
+                        f32_to_f16_v(pqh + ((size_t)h * npad + i) * HD, qv, HD);
+                    }
+                }
+                t1 = now_ms();
+                if (wid == 0) g_qb[3] += t1 - t0;
+                t0 = now_ms();
+                for (int h = blk ? 0 : (int)wid; h < NKV; h += blk ? 1 : 4) {
+                    for (int mi = 0; mi < m; ++mi) {
+                        const int i = i0 + mi;
+                        float * kv = g_k4[si] + (size_t)mi * (NKV * HD) + h * HD;
+                        float * vv = g_v4[si] + (size_t)mi * (NKV * HD) + h * HD;
+                        add_bias1(kv, a->bk[l] + (size_t)h * HD, HD);
+                        add_bias1(vv, a->bv[l] + (size_t)h * HD, HD);
+                        rope_v(kv, HD, i, a->cosT, a->sinT);
+                        memcpy(a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD, kv, HD * sizeof(float));
+                        memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD, vv, HD * sizeof(float));
+                        f32_to_f16_v(pkh + ((size_t)h * npad + i) * HD, kv, HD);
+                        f32_to_f16_v(pvh + ((size_t)h * npad + i) * HD, vv, HD);
+                    }
+                }
+                t1 = now_ms();
+                if (wid == 0) g_qb[4] += t1 - t0;
+                t0 = now_ms();
+                if (!blk) ctx->sync();
+                t1 = now_ms();
+                if (wid == 0) g_qb[2] += t1 - t0;
+            }
+        };
+        const int nblk = (n + 15) / 16;
+        const int blk = (g_blk >= 0) ? g_blk : (nblk >= 4 ? 1 : 0);
+        const int nw = (blk && st2) ? 8 : 4;
+        auto fa = st->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh, g_kh, g_vh,
+                             n, npad, l, 0, nw, blk);
+        if (blk && st2) {
+            auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh, g_kh,
+                                   g_vh, n, npad, l, 4, 8, 1);
+            if (!fa2.valid()) fprintf(stderr, "ds1b_prefill: qkv stream2 launch not admitted\n");
+            fa.sync();
+            fa2.sync();
+        } else {
+            fa.sync();
+        }
+        clock_gettime(CLOCK_MONOTONIC, &tq1);
+        g_qkv_ms += (tq1.tv_sec - tq0.tv_sec) * 1e3 + (tq1.tv_nsec - tq0.tv_nsec) * 1e-6;
+
+        // B. blocked causal attention on the A100 cluster
+        struct timespec ta0, ta1;
+        clock_gettime(CLOCK_MONOTONIC, &ta0);
+        int arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+                                      (long)NH * HD, (long)HD);
+        if (arc != 0) {
+            fprintf(stderr, "ds1b_prefill: smt attention rc=%d\n", arc);
+            return -3;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &ta1);
+        g_attn_ms += (ta1.tv_sec - ta0.tv_sec) * 1e3 + (ta1.tv_nsec - ta0.tv_nsec) * 1e-6;
+
+        // C. o_proj + residual + FFN for all tokens; lm_head on the last layer
+        struct timespec tf0, tf1;
+        clock_gettime(CLOCK_MONOTONIC, &tf0);
+        auto ffn_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
+                             float * xb, float * pa, int n, int l, int wbase, int nw, int blk) {
+            const uint32_t wid = (uint32_t)wbase + ctx->program_id(0);
+            const int si = blk ? (int)wid : 0;
+            const size_t a_row16 = a_row * 16;
+            uint8_t * qai = qa + (size_t)wid * a_row16;
+            auto gemv_slice1 = [&](const void * w, const float * xs, float * y, int N, int K) {
+                int per = (N + 3) / 4, n0 = (int)wid * per, n1 = std::min(N, n0 + per);
+                if (n0 >= n1) return;
+                const size_t g = (size_t)(K / 32) * 576;
+                const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
+                spacemit_kernels::ime2::gemm_kernel_i8i4(32, qai, b, nullptr, y + n0, 1,
+                                                         (size_t)(n1 - n0), K / 32, N);
+            };
+            auto gemm16_slice = [&](const void * w, const uint8_t * a16, float * y, int N, int K) {
+                int per = blk ? N : (N + 3) / 4;
+                int n0 = blk ? 0 : (int)wid * per;
+                int n1 = std::min(N, n0 + per);
+                if (n0 >= n1) return;
+                const size_t g = (size_t)(K / 32) * 576;
+                const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
+                m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, false);
+            };
+            const int per_o = blk ? HID : (HID + 3) / 4, o0 = blk ? 0 : (int)wid * per_o;
+            const int o1 = blk ? HID : std::min((int)HID, o0 + per_o);
+            const int per_f = blk ? FF : (FF + 3) / 4, f0 = blk ? 0 : (int)wid * per_f;
+            const int f1 = blk ? FF : std::min((int)FF, f0 + per_f);
+            for (int i0 = blk ? 16 * (int)wid : 0; i0 < n; i0 += (blk ? 16 * nw : 16)) {
+                const int m = std::min(16, n - i0);
+                if (m == 16) {
+                    quantize_pack16(pa + (size_t)i0 * (NH * HD), NH * HD, nullptr,
+                                    pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
+                } else {
+                    for (int mi = 0; mi < 16; ++mi) {
+                        if (mi < m) memcpy(g_at4[si] + (size_t)mi * (NH * HD),
+                                           pa + (size_t)(i0 + mi) * (NH * HD), NH * HD * sizeof(float));
+                        else memset(g_at4[si] + (size_t)mi * (NH * HD), 0, NH * HD * sizeof(float));
+                    }
+                    quantize_pack16(g_at4[si], NH * HD, nullptr,
+                                    pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
+                }
+                double t0 = now_ms();
+                uint8_t * a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
+                gemm16_slice(a->wo[l], a16, g_o4[si], HID, NH * HD);
+                double t1 = now_ms();
+                if (wid == 0) g_fb[0] += t1 - t0;
+                if (!blk) ctx->sync();
+                t0 = now_ms();
+                for (int mi = 0; mi < m; ++mi)
+                    for (int j = o0; j < o1; ++j)
+                        xb[(size_t)(i0 + mi) * HID + j] += g_o4[si][(size_t)mi * HID + j];
+                t1 = now_ms();
+                if (wid == 0) g_fb[1] += t1 - t0;
+                if (!blk) ctx->sync();
+                t0 = now_ms();
+                for (int mi = 0; mi < 16; ++mi) {
+                    if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * HID, a->fn[l], g_xs[si][mi], HID, 1e-6f);
+                    else memset(g_xs[si][mi], 0, HID * sizeof(float));
+                }
+                quantize_pack16(g_xs[si][0], HID, nullptr, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
+                t1 = now_ms();
+                if (wid == 0) g_fb[2] += t1 - t0;
+                t0 = now_ms();
+                gemm16_slice(a->wg[l], pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_g4[si], FF, HID);
+                gemm16_slice(a->wu[l], pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_u4[si], FF, HID);
+                t1 = now_ms();
+                if (wid == 0) g_fb[3] += t1 - t0;
+                t0 = now_ms();
+                if (!blk) ctx->sync();
+                t1 = now_ms();
+                if (wid == 0) g_fb[6] += t1 - t0;
+                t0 = now_ms();
+                for (int mi = 0; mi < m; ++mi)
+                    silu_mul_v(g_g4[si] + (size_t)mi * FF + f0, g_u4[si] + (size_t)mi * FF + f0, f1 - f0);
+                t1 = now_ms();
+                if (wid == 0) g_fb[4] += t1 - t0;
+                t0 = now_ms();
+                if (!blk) ctx->sync();
+                t1 = now_ms();
+                if (wid == 0) g_fb[6] += t1 - t0;
+                t0 = now_ms();
+                quantize_pack16(g_g4[si], FF, nullptr, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
+                gemm16_slice(a->wd[l], pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_d4[si], HID, FF);
+                t1 = now_ms();
+                if (wid == 0) g_fb[5] += t1 - t0;
+                if (!blk) ctx->sync();
+                t0 = now_ms();
+                for (int mi = 0; mi < m; ++mi)
+                    for (int j = o0; j < o1; ++j)
+                        xb[(size_t)(i0 + mi) * HID + j] += g_d4[si][(size_t)mi * HID + j];
+                t1 = now_ms();
+                if (wid == 0) g_fb[1] += t1 - t0;
+                if (!blk) ctx->sync();
+            }
+            if (l == NL - 1 && !blk) {
+                const float * xl = xb + (size_t)(n - 1) * HID;
+                rmsnorm(xl, a->nf, g_xn[wid], HID, 1e-6f);
+                spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[wid], HID, qai);
+                gemv_slice1(a->lm, g_xn[wid], a->logits, VOCAB, HID);
+                ctx->sync();
+                if (wid == 0) {
+                    int best = 0;
+                    float bv = a->logits[0];
+                    for (int i = 1; i < VOCAB; ++i) if (a->logits[i] > bv) { bv = a->logits[i]; best = i; }
+                    a->logits[VOCAB] = (float)best;
+                }
+            }
+        };
+        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk);
+        if (blk && st2) {
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1);
+            if (!fc2.valid()) fprintf(stderr, "ds1b_prefill: ffn stream2 launch not admitted\n");
+            fc.sync();
+            fc2.sync();
+        } else {
+            fc.sync();
+        }
+        if (blk && l == NL - 1) {
+            auto fh = st->launch(
+                spert::Grid{4u},
+                [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row, float * xb, int n) {
+                    const uint32_t wid = ctx->program_id(0);
+                    uint8_t * qai = qa + (size_t)wid * a_row * 16;
+                    const float * xl = xb + (size_t)(n - 1) * HID;
+                    rmsnorm(xl, a->nf, g_xn[wid], HID, 1e-6f);
+                    spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[wid], HID, qai);
+                    const int per = (VOCAB + 3) / 4, n0 = (int)wid * per;
+                    const int n1 = std::min((int)VOCAB, n0 + per);
+                    const size_t g = (size_t)(HID / 32) * 576;
+                    const uint8_t * b = (const uint8_t *)a->lm + (size_t)(n0 / 32) * g;
+                    spacemit_kernels::ime2::gemm_kernel_i8i4(32, qai, b, nullptr, a->logits + n0, 1,
+                                                             (size_t)(n1 - n0), HID / 32, VOCAB);
+                    ctx->sync();
+                    if (wid == 0) {
+                        int best = 0;
+                        float bv = a->logits[0];
+                        for (int i = 1; i < VOCAB; ++i) if (a->logits[i] > bv) { bv = a->logits[i]; best = i; }
+                        a->logits[VOCAB] = (float)best;
+                    }
+                },
+                &a, g_qa, a_row, xb, n);
+            if (!fh.valid()) fprintf(stderr, "ds1b_prefill: lm_head launch not admitted\n");
+            fh.sync();
+        }
+        clock_gettime(CLOCK_MONOTONIC, &tf1);
+        g_ffn_ms += (tf1.tv_sec - tf0.tv_sec) * 1e3 + (tf1.tv_nsec - tf0.tv_nsec) * 1e-6;
+    }
+    struct timespec tt1;
+    clock_gettime(CLOCK_MONOTONIC, &tt1);
+    g_total_ms = (tt1.tv_sec - tt0.tv_sec) * 1e3 + (tt1.tv_nsec - tt0.tv_nsec) * 1e-6;
+    return 0;
+}
+
+extern "C" void ds1b_prefill_set_blk(int mode) { dsp::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
+extern "C" int ds1b_prefill_get_blk() { return dsp::g_blk; }
+extern "C" void ds1b_prefill_get_times(double * attn_ms, double * total_ms) {
+    if (attn_ms) *attn_ms = dsp::g_attn_ms;
+    if (total_ms) *total_ms = dsp::g_total_ms;
+}
+extern "C" void ds1b_prefill_get_phases(double * qkv_ms, double * ffn_ms) {
+    if (qkv_ms) *qkv_ms = dsp::g_qkv_ms;
+    if (ffn_ms) *ffn_ms = dsp::g_ffn_ms;
+}
+extern "C" void ds1b_prefill_get_ffn_split(double * out) {
+    for (int i = 0; i < 8; ++i) out[i] = dsp::g_fb[i];
+}
+extern "C" void ds1b_prefill_get_qkv_split(double * out) {
+    for (int i = 0; i < 8; ++i) out[i] = dsp::g_qb[i];
+}
