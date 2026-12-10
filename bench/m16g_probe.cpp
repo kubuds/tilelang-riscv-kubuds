@@ -710,6 +710,42 @@ static void gemm32m(const uint8_t * a16l, const uint8_t * a16h, const uint8_t * 
     }
 }
 
+// ---- wave 20 probe: m32 with the B stream staged in the per-program TCM ----
+// Same two-pack structure as gemm32m; each n tile's B stream (k_blks*576 B) is
+// copied to TCM once and both packs read it from there (TCM streams at ~30
+// GB/s per core, the normal load path measures ~6-7 GB/s).
+static void gemm32t(const uint8_t * a16l, const uint8_t * a16h, const uint8_t * b,
+                    float * c, size_t count_n, size_t k_blks, size_t ldc, uint8_t * tcm) {
+    const size_t ldc_b = ldc * 4;
+    const int ng = (int)(k_blks / 4);
+    const size_t nb = k_blks * 576;
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const uint8_t * bp0 = b + (ni / 32) * nb;
+        for (size_t o = 0; o < nb; o += 128) {
+            size_t rem = nb - o; if (rem > 128) rem = 128;
+            size_t vl = __riscv_vsetvl_e8m1(rem);
+            __riscv_vse8_v_u8m1(tcm + o, __riscv_vle8_v_u8m1(bp0 + o, vl), vl);
+        }
+        asm volatile("fence rw, rw" ::: "memory");
+        {
+            const uint8_t * a16 = a16l;
+            const uint8_t * bp = tcm;
+            float * dst = c + ni;
+            asm volatile(PROLOG16
+                VGM("v16", "v18", "v20", "v22", "v24", "v26", "v28", "v30", VPE16, VPE16)
+                EPILOG16 CLOBBER16);
+        }
+        {
+            const uint8_t * a16 = a16h;
+            const uint8_t * bp = tcm;
+            float * dst = c + (size_t)16 * ldc + ni;
+            asm volatile(PROLOG16
+                VGM("v16", "v18", "v20", "v22", "v24", "v26", "v28", "v30", VPE16, VPE16)
+                EPILOG16 CLOBBER16);
+        }
+    }
+}
+
 // ---- m16h kernel (mode 4): same A layout, fold the tiles every two k-blocks --
 #define VMADH(ACC, BREG, T) \
     "vmadotus.hp " ACC ", v2, " BREG ", v0, " #T ", i4\n\t" \
@@ -886,6 +922,7 @@ struct P {
     float * C11;
     float * C12;
     float * C13;
+    float * C14;
     float * Ahi;
     uint8_t * a16h[8];
     uint8_t * Bx;
@@ -946,6 +983,7 @@ int main(int argc, char ** argv) {
     p.C11 = (float *)aligned_alloc(64, (size_t)32 * N * 4);
     p.C12 = (float *)aligned_alloc(64, (size_t)16 * N * 4);
     p.C13 = (float *)aligned_alloc(64, (size_t)32 * N * 4);
+    p.C14 = (float *)aligned_alloc(64, (size_t)32 * N * 4);
     p.Bx = Bx;
     p.tms = (float *)aligned_alloc(64, 64);
 
@@ -1005,6 +1043,12 @@ int main(int argc, char ** argv) {
                         gemm16m(p->a16h[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
                                 p->C13 + (size_t)16 * p->N + n0, (size_t)(n1 - n0), p->kb, p->N, 0);
                     }
+                    else if (mode == 14) {
+                        auto sb = ctx->shared_buffer();
+                        if (!sb.data || sb.size < (size_t)p->kb * 576) return;
+                        gemm32t(p->a16g[ith], p->a16h[ith], p->B + (size_t)(n0 / 32) * p->kb * 576,
+                                p->C14 + (size_t)n0, (size_t)(n1 - n0), p->kb, p->N, (uint8_t *)sb.data);
+                    }
                     else
                         gemm16g_nox(p->a16g[ith], p->Bx + (size_t)(n0 / 32) * p->kb * 576,
                                     p->C5 + n0, (size_t)(n1 - n0), p->kb, p->N);
@@ -1053,6 +1097,11 @@ int main(int argc, char ** argv) {
                 gemm16m(p->a16g[ith], bp, p->C6, (size_t)p->N, p->kb, p->N, 0, (mode == 12));
             else if (mode == 11)
                 gemm32m(p->a16g[ith], p->a16h[ith], bp, p->C11, (size_t)p->N, p->kb, p->N);
+            else if (mode == 14) {
+                auto sb = ctx->shared_buffer();
+                if (!sb.data || sb.size < (size_t)p->kb * 576) return;
+                gemm32t(p->a16g[ith], p->a16h[ith], bp, p->C14, (size_t)p->N, p->kb, p->N, (uint8_t *)sb.data);
+            }
             else {
                 gemm16m(p->a16g[ith], bp, p->C13, (size_t)p->N, p->kb, p->N, 0);
                 gemm16m(p->a16h[ith], bp, p->C13 + (size_t)16 * p->N, (size_t)p->N, p->kb, p->N, 0);
@@ -1068,8 +1117,8 @@ int main(int argc, char ** argv) {
 
     double md = 0, mc = 0;
     memset(p.C, 0, (size_t)16 * N * 4); memset(p.Cref, 0, (size_t)16 * N * 4);
-    memset(p.C2, 0, (size_t)16 * N * 4); memset(p.C3, 0, (size_t)16 * N * 4); memset(p.C4, 0, (size_t)16 * N * 4); memset(p.C5, 0, (size_t)16 * N * 4); memset(p.C6, 0, (size_t)16 * N * 4); memset(p.C8, 0, (size_t)16 * N * 4); memset(p.C9, 0, (size_t)16 * N * 4); memset(p.C11, 0, (size_t)32 * N * 4); memset(p.C13, 0, (size_t)32 * N * 4);
-    run(0); if (!getenv("ONLYREF")) { run(1); run(2); run(3); run(4); run(5); run(6); run(8); run(9); if (getenv("M10")) run(10); run(11); run(12); run(13); }
+    memset(p.C2, 0, (size_t)16 * N * 4); memset(p.C3, 0, (size_t)16 * N * 4); memset(p.C4, 0, (size_t)16 * N * 4); memset(p.C5, 0, (size_t)16 * N * 4); memset(p.C6, 0, (size_t)16 * N * 4); memset(p.C8, 0, (size_t)16 * N * 4); memset(p.C9, 0, (size_t)16 * N * 4); memset(p.C11, 0, (size_t)32 * N * 4); memset(p.C13, 0, (size_t)32 * N * 4); memset(p.C14, 0, (size_t)32 * N * 4);
+    run(0); if (!getenv("ONLYREF")) { run(1); run(2); run(3); run(4); run(5); run(6); run(8); run(9); if (getenv("M10")) run(10); run(11); run(12); run(13); run(14); }
     for (size_t i = 0; i < (size_t)16 * N; ++i) {
         md = std::max(md, fabs((double)p.Cref[i] - p.C[i]));
         mc = std::max(mc, fabs((double)p.Cref[i]));
@@ -1089,7 +1138,9 @@ int main(int argc, char ** argv) {
     for (int i = 0; i < 4; ++i) printf("  C[%d] %.4f  Cref[%d] %.4f  C3[%d] %.4f\n", i, p.C[i], i, p.Cref[i], i, p.C3[i]);
     double m11 = 0;
     for (size_t i = 0; i < (size_t)32 * N; ++i) m11 = std::max(m11, fabs((double)p.C13[i] - p.C11[i]));
-    printf("  m32 vs two m16m passes maxabs %.3e (%s)\n", m11, m11 == 0 ? "bitwise equal" : "DIFFERS");
+    double m14e = 0;
+    for (size_t i = 0; i < (size_t)32 * N; ++i) m14e = std::max(m14e, fabs((double)p.C13[i] - p.C14[i]));
+    printf("  m32 vs two m16m passes maxabs %.3e (%s)   m32tcm vs 2x m16m maxabs %.3e\n", m11, m11 == 0 ? "bitwise equal" : "DIFFERS", m14e);
     if (getenv("DIAG")) {
         for (int r = 0; r < 16; ++r) {
             double d6 = 0, d8 = 0, d9 = 0;
@@ -1118,23 +1169,27 @@ int main(int argc, char ** argv) {
            best[0] / best[1], best[0] / best[2], best[0] / best[3], best[0] / best[4],
            best[1] / best[2], best[1] / best[3], best[1] / best[4]);
     printf("  m16g_nox vs m16g: %.2fx  (pre-XOR B)\n", best[3] / best[5]);
-    double b32 = 1e30, balias = 1e30, b2x = 1e30;
+    double b32 = 1e30, balias = 1e30, b2x = 1e30, b14 = 1e30;
     for (int r = 0; r < reps + 1; ++r) {
         p.tms[11] = 0; run(11); if (r > 0) b32 = std::min(b32, (double)p.tms[11]);
         p.tms[12] = 0; run(12); if (r > 0) balias = std::min(balias, (double)p.tms[12]);
         p.tms[13] = 0; run(13); if (r > 0) b2x = std::min(b2x, (double)p.tms[13]);
+        p.tms[14] = 0; run(14); if (r > 0) b14 = std::min(b14, (double)p.tms[14]);
     }
     printf("  m32 %.3f ms vs 2x m16m %.3f ms (%.2fx)   m16m B-alias %.3f ms (%.2fx vs m16m)\n",
            b32, b2x, b2x / b32, balias, best[6] / balias);
-    double w6 = 1e30, w11 = 1e30, w13 = 1e30, w12 = 1e30;
+    printf("  m32tcm %.3f ms vs 2x m16m %.3f ms (%.2fx)\n", b14, b2x, b2x / b14);
+    double w6 = 1e30, w11 = 1e30, w13 = 1e30, w12 = 1e30, w14 = 1e30;
     for (int r = 0; r < reps + 1; ++r) {
         double t;
         t = run8(6); if (r > 0) w6 = std::min(w6, t);
         t = run8(11); if (r > 0) w11 = std::min(w11, t);
         t = run8(13); if (r > 0) w13 = std::min(w13, t);
         t = run8(12); if (r > 0) w12 = std::min(w12, t);
+        t = run8(14); if (r > 0) w14 = std::min(w14, t);
     }
     printf("  8w full-N per worker: m16m %.3f ms  m32 %.3f ms vs 2x m16m %.3f ms (%.2fx)  m16m B-alias %.3f ms (%.2fx)  st2 %d\n",
            w6, w11, w13, w13 / w11, w12, w6 / w12, st2ok);
+    printf("  8w m32tcm %.3f ms vs 2x m16m %.3f ms (%.2fx)\n", w14, w13, w13 / w14);
     return 0;
 }

@@ -616,25 +616,35 @@ fewer weight bytes per block or the softmax split.
     4 workers, N/4 per worker, K=1024/N=3072 (tlrun, same process, best of 5-6, load 3.2-3.6):
     m16m 0.126-0.132 ms; m32 0.259 vs 2x m16m 0.270 (1.03-1.04x); B-alias 0.126-0.128 (1.04-1.06x).
     8 workers, full N per worker: m16m 0.865-0.898 ms; m32 1.403-1.419 vs 2x m16m 1.414-1.449
-    (1.01-1.03x); B-alias 0.891 (0.97x, i.e. not faster than the normal stream).
+    (1.01-1.03x); B-alias 0.891 (0.97x, i.e. not faster than the normal stream). TCM staging
+    (gemm32t, mode 14: copy each n tile's B stream, k_blks*576 B, into the per-program shared
+    buffer once, then run both packs from TCM) measures 0.88x at 4 workers (0.297 vs 0.261 ms) and
+    0.90x at 8 workers (1.576 vs 1.414 ms): the copy itself traverses the same load path in 128-B
+    chunks and costs more than the second direct read, so the ~30 GB/s TCM read path cannot be fed
+    without a DMA.
     Removing the memory hierarchy from B entirely does not speed the kernel up at either worker
-    count: it is limited by per-core vector instruction issue, not DDR. One k-block (32 columns x
-    32 K) is about 44 vector instructions: 16 vmadot, 1 vl4r (512 B), 1 vle16 (64 B scales), 4 vle8
-    (A16 lo/hi for two 8-row groups), 3-5 vsetvli, 4-7 addi/loop. Measured 156-172 ns per k-block =
-    3.9-4.0 ns per instruction, of which vmadot is only 26.6 ns (8 pairs x 3.33 ns; bench/vrate
-    re-measured 5.56/3.33/3.33 ns for 1/2/4 chains). Side control: loading A16 as e16 (same mode as
-    vmadot, 5 vsetvli down to 3) in a separate build gives 0.892 vs 0.894 ms at 8 workers, 1.00x - no
-    headroom in the vsetvli/load-count layer either.
+    count: it is a per-core load-path limit, not DDR or the storage level. One k-block moves 1088 B
+    through the vector load path (B 576 B: 64 B scales + 512 B nibbles; A16 512 B: lo/hi nibbles for
+    two 8-row groups) and spends 156-172 ns on it: 6.3-7.0 GB/s per core, ~3 B/cycle at 2.0 GHz
+    (scaling_cur_freq), independent of whether B is L1-hot. Per k-block there
+    are ~44 instructions (16 vmadot, 1 vl4r, 1 vle16, 4 vle8, 3-5 vsetvli, 4-7 addi/loop), but the
+    vmadot part is only 26.6 ns (8 pairs x 3.33 ns; bench/vrate re-measured 5.56/3.33/3.33 ns for
+    1/2/4 chains): the bytes, not the instruction count, set the time. Side control: loading A16 as
+    e16 (same mode as vmadot, 5 vsetvli down to 3) in a separate build gives 0.892 vs 0.894 ms at 8
+    workers, 1.00x - no headroom in the vsetvli/load-count layer either.
     Correction to the wave-19 bandwidth account: 17-21 GB/s was a bytes-equivalent rate folded from
     the per-core issue rate across 8 workers, not a measured DDR rate. The eight workers read the
     same weight matrix in the same n-tile order, and L2/L3 sharing makes the real DDR traffic much
     lower than bytes-per-block implies. Before calling a GEMM bandwidth-bound, run the B-alias
     control, not a folded GB/s number.
-    Remaining GEMM headroom: only fewer vector instructions per k-block. The concrete items are
-    interleaving the A16 lo/hi k-blocks so one vl2r loads 256 B (2 vle8 + 1 vsetvli fewer per
-    k-block, under 5%) and merging the per-group zero/fold sequence (about 2 of 44), i.e. under 10%
-    total. Attention at 7.22 ms/layer is ~3.1 ms/worker/layer of softmax (wave-16 phase 25/8) plus
-    ~0.4 ms of QK+PV vmadot, so <2 ms/layer is unreachable in this kernel family.
+    Remaining GEMM headroom: only fewer bytes per k-block or a faster per-core load path. The byte
+    counts are pinned by the formats (B 0.5625 B/weight, A16 0.5 B/weight because the vmadot operand
+    wants separate lo/hi nibble streams), so m32 cannot help while the second pass still traverses the
+    same load unit; the zero/fold and vl2r cleanups cut instructions, not bytes, and are worth <10%
+    even if the load unit were issue-limited; TCM staging is negative without a DMA (above).
+    Attention at 7.22 ms/layer is ~3.1 ms/worker/layer of
+    softmax (wave-16 phase 25/8) plus ~0.4 ms of QK+PV vmadot, so <2 ms/layer is unreachable in this
+    kernel family.
     Regression: bench/test_prefill_attn_engine.py rel 1.550e-04 (N=128);
     testing/python/cpu/test_tilelang_cpu_gemm.py 2 passed;
     testing/python/llvm/test_tilelang_llvm_gemm.py 2 passed. Bench-only change, library untouched.
