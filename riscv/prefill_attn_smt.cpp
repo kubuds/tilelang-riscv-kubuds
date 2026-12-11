@@ -514,13 +514,18 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
             w.kp = (sb.size >= kneed) ? (f16 *)(base + 77824) : g_kbuf[slot];
             const int nkvh = a.NH / a.nkvg;
             const int qs = a.qs > 0 ? a.qs : 1;
-            const int qc = a.nkvg / qs;
+            // wave 24: uneven q split allowed (nkvg=7, qs=2 -> 4+3 heads);
+            // the low slices take the remainder. With nkvg % qs == 0 this is
+            // the wave-22 even split, so those paths stay bitwise identical.
+            const int qc0 = a.nkvg / qs, qrem = a.nkvg % qs;
             const int ntask = nkvh * qs;
             for (int t = tbase + (int)pid; t < ntask; t += tstep) {
                 const int kh = t / qs, sub = t - kh * qs;
+                const int qb = sub * qc0 + (sub < qrem ? sub : qrem);
+                const int qc = qc0 + (sub < qrem ? 1 : 0);
                 pack_k_e(a.K, a.N, kh, w.kp);
                 pack_v_e(a.V, a.N, kh, w.vt);
-                for (int hh = sub * qc; hh < (sub + 1) * qc; hh++)
+                for (int hh = qb; hh < qb + qc; hh++)
                     attn_head_e(w, a, kh * a.nkvg + hh);
             }
         }, a, wbase, tbase, tstep);
@@ -559,7 +564,8 @@ extern "C" int tl_prefill_attn_smt_qs(void * stream, const void * Q, const void 
     if (!stream) return -1;
     if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
     if (qs < 1) qs = 1;
-    while (qs > 1 && (nkvg % qs || (NH / nkvg) * qs > 8)) qs--;
+    if (qs > nkvg) qs = nkvg;   // more slices than heads has no work to give
+    while (qs > 1 && (NH / nkvg) * qs > 8) qs--;   // wave 24: uneven split is fine
     static bool inited = false;
     if (!inited) { init_idx(); init_idxE(); inited = true; }
     ensure_kbufs(0, (size_t)(N / 8) * 16 * 64 * 2);
@@ -577,7 +583,8 @@ extern "C" int tl_prefill_attn_smt2_qs(void * sA, void * sB, const void * Q, con
     if (!sA || !sB) return -1;
     if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
     if (qs < 1) qs = 1;
-    while (qs > 1 && (nkvg % qs || (NH / nkvg) * qs > 8)) qs--;
+    if (qs > nkvg) qs = nkvg;   // more slices than heads has no work to give
+    while (qs > 1 && (NH / nkvg) * qs > 8) qs--;   // wave 24: uneven split is fine
     static bool inited = false;
     if (!inited) { init_idx(); init_idxE(); inited = true; }
     const size_t need = (size_t)(N / 8) * 16 * 64 * 2;

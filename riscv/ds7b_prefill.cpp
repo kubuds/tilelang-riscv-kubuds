@@ -3,8 +3,8 @@
 // A clone of riscv/ds1b_prefill.cpp (waves 21-22) with the 7B dims:
 //   - no qk-norm; the q/k/v F32 biases are added on the m16 GEMM output
 //   - HID 3584, NH 28, NKV 4, FF 18944, VOCAB 152064 (model config)
-//   - attention: tl_prefill_attn_smt, one KV head per worker (NKV=4 fills all
-//     four A100 slots, nkvg=7 q heads each; qs stays 1 because 7 is odd)
+//   - attention: tl_prefill_attn_smt2_qs, q heads of each KV head split over 2
+//     workers (wave 24; nkvg=7 -> uneven 4+3) so all 8 A100 slots are busy
 //   - the main stream is shared with ds7b_graph_fwd via ds7b_stream(), so a
 //     prefill+decode process holds two spert streams (main + FFN second)
 //
@@ -76,13 +76,13 @@ static size_t g_qh_cap = 0, g_kvh_cap = 0;
 
 static int g_blk = -1;             // -1 auto, 0 column split, 1 block round-robin
 static int g_attn_qs = -1;         // -1 auto; >0 forces the worker split
-static int g_attn_qs_used = 1;
-// q workers per KV head: fill the slots, then reduce until nkvg divides.
+static int g_attn_qs_used = 1;     // value actually used by the last prefill
+// q workers per KV head: fill the worker slots. nkvg need not divide qs
+// (wave 24: nkvg=7, qs=2 -> 4+3 q heads per KV head, all 8 slots busy).
 static int pick_attn_qs(int workers, int nkvh, int nkvg) {
     int qs = nkvh > 0 ? workers / nkvh : 1;
     if (qs < 1) qs = 1;
     if (qs > nkvg) qs = nkvg;
-    while (qs > 1 && nkvg % qs) qs--;
     return qs;
 }
 static double g_attn_ms = 0.0, g_total_ms = 0.0, g_qkv_ms = 0.0, g_ffn_ms = 0.0;
@@ -491,3 +491,5 @@ extern "C" void ds7b_prefill_get_ffn_split(double * out) {
 extern "C" void ds7b_prefill_get_qkv_split(double * out) {
     for (int i = 0; i < 8; ++i) out[i] = ds7::g_qb[i];
 }
+// wave 24: expose the FFN second stream for the q-split attention test harness.
+extern "C" void * ds7b_prefill_stream2() { return (void *)ds7::get_stream2(); }

@@ -762,3 +762,41 @@ Q/K/V, matches its numpy reference at rel 1.934e-04 (N=128), TCM reported 393,21
 Next: DS-7B attention would need an uneven q split (nkvg=7) to use the second stream;
 the large item remains the GEMM load path, every worker re-reading the weights per
 16-token block.
+
+54. DS-7B prefill attention: uneven q split fills the second stream (2026-12-11, wave 24).
+Wave 23 ran the 7B attention with one KV head per worker (4 tasks on one stream, 7 q heads
+each) because nkvg=7 is odd and the wave-22 entry only accepted qs values that divide nkvg.
+The kernel now gives the remainder of an uneven split to the low slices: task t is KV
+head t/qs with q slice t%qs, qb = sub*(nkvg/qs) + min(sub, nkvg%qs), qc = nkvg/qs +
+(sub < nkvg%qs). When nkvg % qs == 0 this is exactly the wave-22 even split, so the 0.6B
+and DS-1.5B paths are unchanged (their bitwise tests still pass). The task cap is still 8;
+the divisor test is gone and qs is capped at nkvg. ds7b_prefill.cpp picks qs = workers/nkvh
+(8 workers, NKV=4 -> qs=2, 4+3 q heads per KV head, all eight A100 slots busy);
+ds1b_prefill.cpp keeps its old picker (qs=3). ds7b_prefill_stream2() exposes the FFN second
+stream for the test harness.
+Kernel (DS-7B shape, warm, same process, tlrun, load 3.4-3.6): per layer N=1024 qs1 23.33 ms
+-> qs2 13.83 ms (1.69x), N=128 1.11 -> 0.74 ms; output bitwise identical to qs=1 at both
+lengths (maxabs 0.000e+00), numpy fp32 reference rel 1.597e-04 (N=128) / 1.721e-04 (N=1024),
+TCM 393,216 B.
+Engine (DS-7B all-Q4_0, MAXT 1280, warm, same process, tlrun, load 3.4-3.5): TTFT N=128/
+256/512/1024 = 1.001/1.970/3.954/8.040 s (wave 23: 1.017/2.020/4.085/8.373); attention
+phase 19.9/46.9/121.3/371.3 ms, N=1024 635 -> 371 (1.71x); greedy 16 ids identical at all
+lengths; logit maxdiff vs the token-by-token path 0.732/0.854/0.322/0.361, the same values
+as wave 23 at the same lengths. qkv 668 and FFN 7000 ms at N=1024 are unchanged; the FFN
+load path is still 84% of TTFT and is the next lever. The auto path picks qs=2 with no
+override (checked).
+Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
+bench/test_attn_qsplit.py (1.5B, qs2/qs3) bitwise at N=128/1024; test_prefill_attn_engine.py
+rel 1.550e-04 (N=128) / 1.744e-04 (N=1024); Qwen3-0.6B on the same libime2bridge N=128/1024
+= 117.7/965.9 ms, first ids 6551/311, ids match; DS-1.5B N=128 259.8 ms at qs 3, ids match,
+logit maxdiff 4.134e-01 (wave 22: 259.5 ms / 4.134e-01).
+Build: wave-23 libds7b line (ds7b_graph.cpp, prefill_attn_smt.cpp, ds7b_prefill.cpp +
+ime2_kernels.o/rvv_kernels.o/repack.o, -lggml-base -lspert -lopenblas) -> libds7b.w24.so,
+smoke-tested then installed as libds7b.so (wave 23 kept as libds7b.pre-w24.so); wave-22
+libime2bridge line (5 TUs incl. prefill_attn_smt.cpp) -> libime2bridge.w24.so, installed as
+libime2bridge.so (wave 22 kept as libime2bridge.w22keep.so). New bench/test_attn_qsplit7b.py
+(bitwise check + per-layer timing for the 7B shape).
+Next: the FFN (84.5% of 7B TTFT at ~3.8 GB/s per worker, wave-20 load path) has no byte cut
+left inside the Q4_0/m16 format; attention is now 4.6% of TTFT. A possible cheap check is
+ds1b qs=4 (8 tasks of 2+2+1+1 heads vs qs=3 with two idle slots), which trades extra pack
+copies for two more workers.
