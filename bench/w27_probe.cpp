@@ -296,42 +296,59 @@ struct P {
     float * Cn[8];
     int K, N, kb, nblk;
     float ms[2][2];   // [4w|8w][armA|armB]
-    float stld[3];    // read-only / write / write-then-read 512 B, ns per access
+    float stld[4];    // read / write / 2r+1w / store+read, ns per 512 B
 };
 
-// store->load turnaround probe: 512 B chunks, 2 MB per arm, one worker times it
+// store->load turnaround probe: 512 B chunks, 2 MB per arm, all four workers timed by worker 0
 static void stld_run(spert::Context * ctx, P * p) {
     const uint32_t wid = ctx->program_id(0);
     float * b = p->scratch + (size_t)wid * (1 << 19);
     const int NCH = 4096;           // 4096 * 512 B = 2 MB
-    vfloat32m4_t s = __riscv_vfmv_v_f_f32m4(0.0f, __riscv_vsetvl_e32m4(128));
+    size_t vl = __riscv_vsetvl_e32m4(128);
+    vfloat32m4_t z = __riscv_vfmv_v_f_f32m4(0.0f, vl);
     ctx->sync();
+    // (a) streaming read, four independent accumulators
     double t0 = now_ms();
-    for (int i = 0; i < NCH; ++i) {
-        vfloat32m4_t v = __riscv_vle32_v_f32m4(b + (size_t)i * 128, 128);
-        s = __riscv_vfadd_vv_f32m4(s, v, 128);
+    vfloat32m4_t s0 = z, s1 = z, s2 = z, s3 = z;
+    for (int i = 0; i < NCH; i += 4) {
+        s0 = __riscv_vfadd_vv_f32m4(s0, __riscv_vle32_v_f32m4(b + (size_t)i * 128, vl), vl);
+        s1 = __riscv_vfadd_vv_f32m4(s1, __riscv_vle32_v_f32m4(b + (size_t)(i + 1) * 128, vl), vl);
+        s2 = __riscv_vfadd_vv_f32m4(s2, __riscv_vle32_v_f32m4(b + (size_t)(i + 2) * 128, vl), vl);
+        s3 = __riscv_vfadd_vv_f32m4(s3, __riscv_vle32_v_f32m4(b + (size_t)(i + 3) * 128, vl), vl);
     }
     double t1 = now_ms();
-    __riscv_vse32_v_f32m4(b, s, __riscv_vsetvl_e32m4(128));
+    s0 = __riscv_vfadd_vv_f32m4(__riscv_vfadd_vv_f32m4(s0, s1, vl), __riscv_vfadd_vv_f32m4(s2, s3, vl), vl);
+    __riscv_vse32_v_f32m4(b + 262144, s0, vl);
     asm volatile("fence rw, rw" ::: "memory");
     double t2 = now_ms();
+    // (b) streaming write only
     for (int i = 0; i < NCH; ++i)
-        __riscv_vse32_v_f32m4(b + (size_t)i * 128, s, __riscv_vsetvl_e32m4(128));
+        __riscv_vse32_v_f32m4(b + (size_t)i * 128, s0, vl);
     asm volatile("fence rw, rw" ::: "memory");
     double t3 = now_ms();
+    // (c) 2 reads + 1 write on 512 B chunks (the silu pattern), addresses offset to avoid aliasing
     for (int i = 0; i < NCH; ++i) {
         float * q = b + (size_t)i * 128;
-        __riscv_vse32_v_f32m4(q, s, __riscv_vsetvl_e32m4(128));
-        asm volatile("fence rw, rw" ::: "memory");
-        vfloat32m4_t v = __riscv_vle32_v_f32m4(q, 128);
-        s = __riscv_vfadd_vv_f32m4(s, v, 128);
+        vfloat32m4_t x = __riscv_vle32_v_f32m4(q, vl);
+        vfloat32m4_t y = __riscv_vle32_v_f32m4(q + 65536, vl);
+        __riscv_vse32_v_f32m4(q, __riscv_vfadd_vv_f32m4(x, y, vl), vl);
     }
+    asm volatile("fence rw, rw" ::: "memory");
     double t4 = now_ms();
-    __riscv_vse32_v_f32m4(b + 65536, s, __riscv_vsetvl_e32m4(128));
+    // (d) store then immediate read of the same 512 B (turnaround)
+    for (int i = 0; i < NCH; ++i) {
+        float * q = b + (size_t)i * 128;
+        __riscv_vse32_v_f32m4(q, s0, vl);
+        asm volatile("fence rw, rw" ::: "memory");
+        s1 = __riscv_vfadd_vv_f32m4(s1, __riscv_vle32_v_f32m4(q, vl), vl);
+    }
+    double t5 = now_ms();
+    __riscv_vse32_v_f32m4(b + 262144, s1, vl);
     if (wid == 0) {
         p->stld[0] = (float)((t1 - t0) * 1e6 / NCH);
         p->stld[1] = (float)((t3 - t2) * 1e6 / NCH);
         p->stld[2] = (float)((t4 - t3) * 1e6 / NCH);
+        p->stld[3] = (float)((t5 - t4) * 1e6 / NCH);
     }
     ctx->sync();
 }
@@ -375,8 +392,8 @@ int main(int argc, char ** argv) {
     if (argc > 4 && !strcmp(argv[4], "stld")) {
         auto f = st.launch(spert::Grid{4u}, stld_run, &p);
         f.sync();
-        printf("stld 512B per access: read-only %.0f ns  write-only %.0f ns  write+read %.0f ns\n",
-               p.stld[0] * 1.0f, p.stld[1] * 1.0f, p.stld[2] * 1.0f);
+        printf("stld 512B per access: read %.0f ns  write %.0f ns  2r+1w %.0f ns  store+read %.0f ns (4 workers)\n",
+               p.stld[0] * 1.0f, p.stld[1] * 1.0f, p.stld[2] * 1.0f, p.stld[3] * 1.0f);
         return 0;
     }
     auto pack = [](spert::Context * ctx, P * p) {
