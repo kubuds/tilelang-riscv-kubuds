@@ -243,6 +243,80 @@ static void m16_qpack128(const float * a, int K, uint8_t * out) {
     }
 }
 
+
+// wave 28: silu(g) * u fed straight into the A16 pack. Same arithmetic and
+// rounding as silu_mul_v followed by m16_qpack128 on the same f32 values (the
+// engine A/B checks bitwise equality of the logits), but the f32 silu output
+// never goes to memory: g and u are read once and only the 54 KB A16 is
+// written, against a 192 KB silu write plus a 192 KB re-read today.
+static inline void m16_qpack_group(const int8_t * tmp, const float * sc, uint8_t * gb) {
+    uint8_t blk[128] __attribute__((aligned(64)));
+    for (int g = 0; g < 2; ++g) {
+        for (int kb = 0; kb < 4; ++kb) {
+            for (int sub = 0; sub < 2; ++sub) {
+                for (int r = 0; r < 4; ++r) {
+                    const int8_t * src = tmp + (g * 8 + sub * 4 + r) * 128 + kb * 32;
+                    for (int j = 0; j < 32; ++j) blk[r * 32 + j] = (uint8_t)src[j];
+                }
+                m16_pack128(blk, gb + g * 1152 + kb * 128 + sub * 64,
+                            gb + g * 1152 + 512 + kb * 128 + sub * 64);
+            }
+        }
+        _Float16 * va = (_Float16 *)(gb + g * 1152 + 1024);
+        for (int r = 0; r < 8; ++r) {
+            _Float16 h = (_Float16)sc[g * 8 + r];
+            for (int j = 0; j < 8; ++j) va[r * 8 + j] = h;
+        }
+    }
+}
+
+static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * out) {
+    const int ng = K / 128;
+    int8_t tmp[16 * 128] __attribute__((aligned(64)));
+    float row[128] __attribute__((aligned(64)));
+    const float L2E = 1.4426950408889634f, LN2 = 0.6931471805599453f;
+    for (int gi = 0; gi < ng; ++gi) {
+        uint8_t * gb = out + (size_t)gi * 2304;
+        float sc[16];
+        for (int r = 0; r < 16; ++r) {
+            const float * gr = g + (size_t)r * K + (size_t)gi * 128;
+            const float * ur = u + (size_t)r * K + (size_t)gi * 128;
+            int i = 0;
+            while (i < 128) {
+                size_t vl = __riscv_vsetvl_e32m4((size_t)(128 - i));
+                vfloat32m4_t x = __riscv_vle32_v_f32m4(gr + i, vl);
+                vfloat32m4_t uu = __riscv_vle32_v_f32m4(ur + i, vl);
+                vfloat32m4_t t = __riscv_vfneg_v_f32m4(x, vl);
+                vfloat32m4_t kl = __riscv_vfmul_vf_f32m4(t, L2E, vl);
+                kl = __riscv_vfmax_vf_f32m4(kl, -126.0f, vl);
+                kl = __riscv_vfmin_vf_f32m4(kl, 126.0f, vl);
+                vint32m4_t ki = __riscv_vfcvt_x_f_v_i32m4(kl, vl);
+                vfloat32m4_t kf = __riscv_vfcvt_f_x_v_f32m4(ki, vl);
+                vfloat32m4_t rr = __riscv_vfsub_vv_f32m4(t, __riscv_vfmul_vf_f32m4(kf, LN2, vl), vl);
+                vfloat32m4_t p = __riscv_vfmv_v_f_f32m4(1.0f / 720.0f, vl);
+                p = __riscv_vfmadd_vv_f32m4(p, rr, __riscv_vfmv_v_f_f32m4(1.0f / 120.0f, vl), vl);
+                p = __riscv_vfmadd_vv_f32m4(p, rr, __riscv_vfmv_v_f_f32m4(1.0f / 24.0f, vl), vl);
+                p = __riscv_vfmadd_vv_f32m4(p, rr, __riscv_vfmv_v_f_f32m4(1.0f / 6.0f, vl), vl);
+                p = __riscv_vfmadd_vv_f32m4(p, rr, __riscv_vfmv_v_f_f32m4(0.5f, vl), vl);
+                p = __riscv_vfmadd_vv_f32m4(p, rr, __riscv_vfmv_v_f_f32m4(1.0f, vl), vl);
+                p = __riscv_vfmadd_vv_f32m4(p, rr, __riscv_vfmv_v_f_f32m4(1.0f, vl), vl);
+                ki = __riscv_vadd_vx_i32m4(ki, 127, vl);
+                ki = __riscv_vsll_vx_i32m4(ki, 23, vl);
+                vfloat32m4_t e = __riscv_vfmul_vv_f32m4(p, __riscv_vreinterpret_v_i32m4_f32m4(ki), vl);
+                vfloat32m4_t den = __riscv_vfadd_vf_f32m4(e, 1.0f, vl);
+                vfloat32m4_t sig = __riscv_vfrdiv_vf_f32m4(den, 1.0f, vl);
+                __riscv_vse32_v_f32m4(row + i, __riscv_vfmul_vv_f32m4(__riscv_vfmul_vv_f32m4(x, sig, vl), uu, vl), vl);
+                i += (int)vl;
+            }
+            float mx = m16_absmax128(row);
+            _Float16 hh = (_Float16)(mx > 1e-12f ? mx / 127.0f : 1.0f);
+            if ((float)hh <= 0.f) hh = (_Float16)1.0f;
+            sc[r] = (float)hh;
+            m16_quant128(row, (float)hh, tmp + r * 128);
+        }
+        m16_qpack_group(tmp, sc, gb);
+    }
+}
 #define VZERO(R) "vxor.vv " R ", " R ", " R "\n\t"
 
 #define VSTR(ACC) \
@@ -663,6 +737,7 @@ static size_t  g_qh_cap = 0, g_kvh_cap = 0;
 static int     g_attn_mode = 1;    // 1 = SMT block attention on A100, 0 = host OpenBLAS
 static int     g_blk = -1;          // wave 19: -1 auto, 0 column split, 1 block round-robin
 static int     g_nw = 0;            // wave 26: 0 auto, 4 or 8 = block-mode workers (one/two streams)
+static int     g_siluf = 1;          // wave 28: 1 = fused silu + A16 pack in block mode (no f32 silu staging write)
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
 static double  g_qkv_ms = 0.0;
@@ -724,6 +799,10 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_NW")) {
         const int v = atoi(e);
         g_nw = (v == 4 || v == 8) ? v : 0;
+    }
+    if (const char * e = getenv("TL_PREFILL_SILUF")) {
+        const int v = atoi(e);
+        g_siluf = v ? 1 : 0;
     }
     m16_init_consts();
     struct timespec tt0;
@@ -1010,8 +1089,10 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_fb[2] += t1 - t0;
                 t0 = now_ms();
-                gemm16_slice(Bp(a->wg[l], l, 4), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_g4[si], FF, HID);
-                gemm16_slice(Bp(a->wu[l], l, 5), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_u4[si], FF, HID);
+                uint8_t * a16p = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
+                const bool siluf = blk && g_siluf;
+                gemm16_slice(Bp(a->wg[l], l, 4), a16p, g_g4[si], FF, HID);
+                gemm16_slice(Bp(a->wu[l], l, 5), a16p, g_u4[si], FF, HID);
                 t1 = now_ms();
                 if (wid == 0) g_fb[3] += t1 - t0;
                 t0 = now_ms();
@@ -1019,8 +1100,12 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_fb[6] += t1 - t0;
                 t0 = now_ms();
-                for (int mi = 0; mi < m; ++mi)
-                    silu_mul_v(g_g4[si] + (size_t)mi * FF + f0, g_u4[si] + (size_t)mi * FF + f0, f1 - f0);
+                if (siluf) {
+                    silu_qpack16_f32(g_g4[si], g_u4[si], FF, a16p);
+                } else {
+                    for (int mi = 0; mi < m; ++mi)
+                        silu_mul_v(g_g4[si] + (size_t)mi * FF + f0, g_u4[si] + (size_t)mi * FF + f0, f1 - f0);
+                }
                 t1 = now_ms();
                 if (wid == 0) g_fb[4] += t1 - t0;
                 t0 = now_ms();
@@ -1028,8 +1113,11 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_fb[6] += t1 - t0;
                 t0 = now_ms();
-                quantize_pack16(g_g4[si], FF, qai, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
-                gemm16_slice(Bp(a->wd[l], l, 6), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_d4[si], HID, FF);
+                if (!siluf) quantize_pack16(g_g4[si], FF, qai, a16p);
+                t1 = now_ms();
+                if (wid == 0) g_fb[7] += t1 - t0;
+                t0 = now_ms();
+                gemm16_slice(Bp(a->wd[l], l, 6), a16p, g_d4[si], HID, FF);
                 t1 = now_ms();
                 if (wid == 0) g_fb[5] += t1 - t0;
                 if (!blk) ctx->sync();
@@ -1110,6 +1198,8 @@ extern "C" void qwen_prefill_set_attn(int mode) { qg::g_attn_mode = mode ? 1 : 0
 extern "C" void qwen_prefill_set_blk(int mode) { qg::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
 extern "C" int qwen_prefill_get_blk() { return qg::g_blk; }
 extern "C" void qwen_prefill_set_nw(int n) { qg::g_nw = (n == 4 || n == 8) ? n : 0; }
+extern "C" void qwen_prefill_set_siluf(int m) { qg::g_siluf = m ? 1 : 0; }
+extern "C" int qwen_prefill_get_siluf() { return qg::g_siluf; }
 extern "C" int qwen_prefill_get_nw() { return qg::g_nw; }
 
 extern "C" void qwen_prefill_get_times(double * attn_ms, double * total_ms,

@@ -899,3 +899,36 @@ Regressions (run after the commit; bench-only change, library untouched): cpu
 test_tilelang_cpu_gemm.py 2 passed, llvm test_tilelang_llvm_gemm.py 2 passed (per file,
 TL_PRELOAD=1); bench/test_prefill_attn_engine.py (script, not pytest) rel 1.550e-04 at N=128 and
 1.744e-04 at N=1024, TCM 393,216 B - the wave-24/25/26 values, so the untouched library is healthy.
+
+58. Prefill staging is compute/L2-bound, not byte-bound; the silu division is the real cost but its last-bit change is not safe (2026-12-12, wave 28).
+Wave 27 pointed at the store side of the staging buffers. This wave measures that side and closes it.
+(a) Fused silu + A16 pack in block mode (riscv/qwen_graph.cpp, default on; TL_PREFILL_SILUF=0 or
+qwen_prefill_set_siluf(0) restores the wave-27 path). silu_qpack16_f32 computes silu(g)*u per
+128-element group straight into the int8 A16 layout, so the 192 KB f32 silu write and the 192 KB
+re-read disappear (m16_qpack_group is the nibble pack of m16_qpack128 split out; the original
+function is untouched). Bitwise: siluf 1 vs 0 logit maxdiff 0.000e+00 at N=128 and N=1024, and the
+library old-vs-new maxdiff is unchanged at N=128/256/512/1024 = 0.801/0.937/0.539/0.898, the
+wave-19/26 values. Timing is neutral: fused silu+pack 78.9-80 ms vs silu 46 + quantize 35 at
+N=1024; the pass is exp/pack compute plus L2 traffic, not the staging round trip.
+Left on because it is bitwise, removes 384 KB per 16-token block, and the same pass is 84 percent
+of DS-7B TTFT (a candidate for the ds1b/ds7b prefill clones next).
+(b) The silu reciprocal is the dominant item: vfrdiv in silu_mul_v measures 0.199 ms per 16x3072 on
+the A100 against 0.078 ms for vfrec7 plus one Newton step (2.5x, bench/w28_rec.cpp; relative error
+2.7e-5 for one step, 8e-8 for two, bench/w28_rcp2.cpp, powers of two included). In the engine the
+phase is partly memory-bound, so the end-to-end win is 28 ms at N=1024 (TTFT 940 vs 968, 2.9%).
+Rejected on numerics: even a three-step, essentially correctly-rounded reciprocal leaves the
+old-vs-new logit maxdiff at 7.24 at N=256 against 0.94 baseline, and one step flips a greedy id
+there (8791 vs 10602 at decode step 9). The f16 KV cache and the int8 A16 pack amplify last-bit
+changes, so prefill silu has to stay bitwise; the NR code is not in the tree.
+(c) f16 gate/up staging epilogue: abandoned. bench/w28_map.cpp documents the two A100 conversion
+traps found on the way: vfncvt.f.f.w takes SEW = the RESULT width (e16; with e32 the hardware
+writes each f16 into the high half of a 32-bit lane, interleaved zeros), and an odd-numbered
+source register is an illegal instruction even at LMUL=1 (copy to an even register with vmv1r.v
+first). A complete f16 epilogue built this way still corrupted 1.4 percent of the outputs, and
+since (a) shows the path is not byte-bound the lever is moot. Reverted; the f32 epilogue stays.
+Install: libime2bridge.so <- wave-28 build; wave 26 kept as libime2bridge.w26keep.so.
+New bench: w28_siluf.py (fusion A/B), w28_xlib.py (per-library logit/hidden dumps), w28_rec.cpp
+(vfrdiv vs vfrec7+NR), w28_rcp2.cpp (reciprocal accuracy), w28_map.cpp (vfncvt lane map),
+w28_div.cpp (vfrdiv is scalar/vector, i.e. 1/den).
+Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
+bench/test_prefill_attn_engine.py rel 1.550e-04 at N=128 on the installed .so.
