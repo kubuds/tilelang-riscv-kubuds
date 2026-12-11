@@ -895,5 +895,7 @@ lever is the store side of the staging buffers, not the GEMM: silu alone moves a
 16-token block (g and u read, g written) which measures 0.95 GB/s per worker, so an f16 staging
 format for the gate/up output (silu then quantizes to int8 anyway) would halve those bytes; not
 attempted this wave.
-Regressions (bench-only change; library untouched): cpu test_tilelang_cpu_gemm.py, llvm
-test_tilelang_llvm_gemm.py and bench/test_prefill_attn_engine.py run separately with TL_PRELOAD=1.
+Regressions (run after the commit; bench-only change, library untouched): cpu
+test_tilelang_cpu_gemm.py 2 passed, llvm test_tilelang_llvm_gemm.py 2 passed (per file,
+TL_PRELOAD=1); bench/test_prefill_attn_engine.py (script, not pytest) rel 1.550e-04 at N=128 and
+1.744e-04 at N=1024, TCM 393,216 B - the wave-24/25/26 values, so the untouched library is healthy.
