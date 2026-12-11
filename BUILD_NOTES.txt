@@ -721,3 +721,44 @@ libime2bridge.so (wave 21 kept as libime2bridge.w21keep.so). New bench: test_att
 --attn-qs and prints the qs used. Next: port the blocked prefill to DS-7B (NKV=4 fills the
 four slots at qs=1, nkvg=7), and DS-1.5B attention is now 205 ms against FFN 1741 ms at
 N=1024 - FFN is again the only large phase.
+
+53. DS-7B blocked prefill (2026-12-11, wave 23). riscv/ds7b_prefill.cpp clones
+riscv/ds1b_prefill.cpp with the Qwen2.5-7B dims (HID 3584, NH 28, NKV 4, FF 18944,
+VOCAB 152064). ds7b_graph.cpp gains ds7b_stream() so prefill and decode share the main
+4-core stream; a prefill+decode process still holds two spert streams (main + FFN
+second). NKV=4 fills all four A100 slots at qs=1 with nkvg=7 q heads per worker (7 is odd,
+so the wave-22 q split cannot divide it and attention stays single-stream). A16 is
+148 x 2304 = 340,992 B against a measured 393,216 B per-program TCM, so it stays TCM
+resident; the gate+up phase time at N=1024 (4.1 s) is consistent with that - a global
+fallback would add ~90 GB of A16 re-reads per worker. The m16 GEMM, the 16-token block
+round-robin over 8 workers on two streams and the short-prompt 4-way column split are
+unchanged.
+Build (from /work/mahiru/src/tl): g++ -O3 -fopenmp -ffast-math -fPIC -shared
+-march=rv64gcv_zfh_zvfh_zba_zbb_zbs_zicbop_zihintpause_zawrs_zicond_zvbb_xsmtvdotii
+-I/work/mahiru/src/llama.cpp/ggml/include -I.../ggml/src -I.../ggml-cpu
+-I.../ggml-spacemit -I/work/mahiru/tools/spine-runtime.riscv64.0.6.3/include
+riscv/ds7b_graph.cpp riscv/prefill_attn_smt.cpp riscv/ds7b_prefill.cpp
+ime2_kernels.o rvv_kernels.o repack.o -lggml-base -lspert -lopenblas -o libds7b.w23.so;
+smoke-tested, then installed as libds7b.so (pre-wave-23 kept as libds7b.pre-w23.so).
+New harness bench/ds7b_prefill_cli.py (same old/new/id gates as ds1b, plus --topk).
+Measured (DS-7B all-Q4_0, MAXT 1280, warm, same process, tlrun, load 3.4-3.7): TTFT
+N=128/256/512/1024 = 26.73/55.17/117.45/263.93 s token-by-token -> 1.017/2.020/4.085/
+8.373 s (26.3/27.3/28.8/31.5x); greedy 16 ids identical at all four lengths; logit
+maxdiff 0.732/0.854/0.322/0.361. Phases at N=1024: qkv 664, attention 635, FFN 7074 ms;
+FFN split o 381, res 94, norm 84, gate+up 4110, silu 360, down 1984. FFN is 84.5% of
+TTFT and runs at ~3.8 GB/s per worker on the wave-20 load path; attention is 7.6% with
+4 tasks (one KV head per worker, the second stream idle).
+Short prompts: N=8/32/64 = 1.617/6.494/13.097 s -> 0.305/0.585/0.968 s (5.3/11.1/13.5x);
+greedy 16 ids match at 64 but diverge at 8/32. Not a path bug: forcing the column split
+at 64 matches, and forcing the block path at 8/32 produces exactly the same logits as
+the column path (maxdiff 2.469/0.492 in both). At N=8 the top-1 logit agrees (id 279,
+19.38 vs 19.03, margin ~3.5) and the divergence appears later in the 16-token
+continuation - a near-tie flip amplified by the per-128 activation scales, not a wiring
+error. N >= 64 remains the engine gate.
+Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
+bench/test_prefill_attn_engine.py rel 1.550e-04 (N=128) on the unchanged libime2bridge;
+the attention TU embedded in libds7b.so, driven through ds7b_stream() on random fp16
+Q/K/V, matches its numpy reference at rel 1.934e-04 (N=128), TCM reported 393,216 B.
+Next: DS-7B attention would need an uneven q split (nkvg=7) to use the second stream;
+the large item remains the GEMM load path, every worker re-reading the weights per
+16-token block.
