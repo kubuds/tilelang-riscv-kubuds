@@ -800,3 +800,38 @@ Next: the FFN (84.5% of 7B TTFT at ~3.8 GB/s per worker, wave-20 load path) has 
 left inside the Q4_0/m16 format; attention is now 4.6% of TTFT. A possible cheap check is
 ds1b qs=4 (8 tasks of 2+2+1+1 heads vs qs=3 with two idle slots), which trades extra pack
 copies for two more workers.
+
+55. Triton prefill attention: 38x behind the SMT kernel; ds1b qs=4 neutral (2026-12-11, wave 25).
+The Triton route was the last open attention path. The board already carries the Nov FlagGems
+_spacemit FA kernel with the article's techniques (row-stride softmax, causal front/back task
+alternation, tiered 128x128 f16 tiles, KV split, GQA packing), but it had only been measured on
+decode shapes. bench/triton_fa_prefill_probe.py measures it at the engine prefill geometry
+(B=1, H_Q=16, H_KV=8, N_Q=N_KV=1024, D=128, causal, fp16; triton313 env + edited FlagGems
+tree, tlrun, load 3.7-4.6): 272.9 ms per layer (17.1 ms per q head) against the SMT prefill
+kernel's 7.22 ms/layer - 37.8x slower, 32 ns per (row, key) pair against 0.86. Tile changes
+go the wrong way (64/64 305.4 ms); the pair rate is flat against the Nov decode battery, so
+no launch-plan knob closes the gap (128/128 272.7, 128/64 297.1, 64/64 305.2, 64/32 380.7 ms).
+D=128 causal number (1.281 ms for one head over eight A100 threads, ~10.2 core-ms) is 2.8x
+less per-core efficient than the SMT kernel (3.6 core-ms per head), so <2 ms/layer is not
+reachable from the code on this board. Numerics at the prefill shape: maxdiff 1.55e-03 vs a
+float32 reference (1.74e-03 / 2.06e-03 at 512 / 256).
+Wave-24 follow-up: ds1b attention qs=4 (8 tasks, 2+2+1+1 q heads per KV head) is neutral
+against qs=3, not a gain: two runs give 6.96/6.83 ms vs 6.92/6.83 (best) and 7.02/6.85 vs
+6.98/6.92 (mean) at N=1024, identical at N=128 (0.35 ms), bitwise identical output. The
+critical path is two q heads either way and qs=4 pays one more KV pack per KV head, so the
+1.5B keeps qs=3. bench_attn_qs.py gained the qs4_2s arm so the check stays reproducible.
+Baselines on the installed libraries (warm, same process, tlrun, load 3.4-6.5): Qwen3-0.6B
+TTFT N=128/256/512/1024 = 117.7/224.9/457.3/964.2 ms (first ids 6551/6777/2613/311); DS-1.5B
+N=128/1024 = 260.4/2134.8 ms at qs 3 (ids match, logit maxdiff 4.134e-01); DS-7B N=128/1024 =
+1000.1/8082.1 ms (attention 371.2 ms at qs 2, ids match, logit maxdiff 7.321e-01/3.610e-01).
+These match waves 19/22/24 within load noise; no regression from the wave-24 installs.
+Regressions (no library code changed this wave): cpu 9 files 88 passed, llvm 5 files 18 passed
+(per file, TL_PRELOAD=1); test_prefill_attn_engine.py rel 1.550e-04 (N=128) / 1.744e-04
+(N=1024); test_prefill_attn_smt2.py bitwise_equal, rel 1.536e-04 (N=256); test_attn_qsplit.py
+bitwise at N=128/1024 (rel 1.757e-04); test_attn_qsplit7b.py bitwise at N=128/1024 (rel
+1.597e-04/1.721e-04; qs2 13.46 vs qs1 23.05 ms per layer at N=1024).
+Next: the FFN is 50-87% of TTFT for all three models. Per-core GEMM load rates differ by
+model (0.6B gate+up ~5.3 GB/s of B+A16 against the wave-20 probe ceiling of 6.3-7.0; 7B
+gate+up ~6.3), so what binds is not settled. Before any m32 work, run block-mode FFN with
+nw=4 (one stream) against nw=8 and compare per-core bytes/s: 2x slower = per-core load path
+(m32 cannot win), <2x = a shared resource (only then can B-sharing pay for its extra A16).

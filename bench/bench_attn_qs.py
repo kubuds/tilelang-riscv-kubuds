@@ -3,6 +3,7 @@
 qs1 = tl_prefill_attn_smt (wave 21 path, 2 of 4 workers busy)
 qs2 = tl_prefill_attn_smt_qs(qs=2), one stream, 4 workers x 3 q heads
 qs3 = tl_prefill_attn_smt2_qs(qs=3), two streams, 6 workers x 2 q heads
+qs4 = tl_prefill_attn_smt2_qs(qs=4), two streams, 8 tasks 2+2+1+1 q heads (wave25: slower than qs3)
 Same process, warm, best/mean of 10.
 Usage: python3 bench_attn_qs.py [lib.so] [N,N,...]
 """
@@ -45,6 +46,8 @@ for N in NS:
             [ctypes.c_void_p(st), ctypes.c_void_p(st2)] + args[1:] + [2]),
            ("qs3_2s", lib.tl_prefill_attn_smt2_qs,
             [ctypes.c_void_p(st), ctypes.c_void_p(st2)] + args[1:] + [3]),
+           ("qs4_2s", lib.tl_prefill_attn_smt2_qs,
+            [ctypes.c_void_p(st), ctypes.c_void_p(st2)] + args[1:] + [4]),
            ("qs2_2s_end", lib.tl_prefill_attn_smt2_qs,
             [ctypes.c_void_p(st), ctypes.c_void_p(st2)] + args[1:] + [2])]
     out = []
