@@ -662,6 +662,7 @@ static _Float16 * g_vh = nullptr;  // fp16 V  [NKV][npad][HD]
 static size_t  g_qh_cap = 0, g_kvh_cap = 0;
 static int     g_attn_mode = 1;    // 1 = SMT block attention on A100, 0 = host OpenBLAS
 static int     g_blk = -1;          // wave 19: -1 auto, 0 column split, 1 block round-robin
+static int     g_nw = 0;            // wave 26: 0 auto, 4 or 8 = block-mode workers (one/two streams)
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
 static double  g_qkv_ms = 0.0;
@@ -720,6 +721,10 @@ static void prefill_attn(const float * Q, const float * KC, const float * VC, fl
 extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT) {
     using namespace qg;
     if (n <= 0 || n > maxT) return -2;
+    if (const char * e = getenv("TL_PREFILL_NW")) {
+        const int v = atoi(e);
+        g_nw = (v == 4 || v == 8) ? v : 0;
+    }
     m16_init_consts();
     struct timespec tt0;
     clock_gettime(CLOCK_MONOTONIC, &tt0);
@@ -880,10 +885,10 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         spert::Stream * st2 = get_stream2();
         const int nblk = (n + 15) / 16;
         const int blk = (g_blk >= 0) ? g_blk : (nblk >= 4 ? 1 : 0);
-        const int nw = (blk && st2) ? 8 : 4;
+        const int nw = (blk && st2 && g_nw != 4) ? 8 : 4;
         auto fa = st->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq, g_qh, g_kh, g_vh,
                              n, npad, l, need_pq, 0, nw, blk);
-        if (blk && st2) {
+        if (blk && st2 && nw == 8) {
             auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq, g_qh,
                                    g_kh, g_vh, n, npad, l, need_pq, 4, 8, 1);
             if (!fa2.valid()) fprintf(stderr, "wave19: qkv stream2 launch not admitted\n");
@@ -1053,7 +1058,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             }
         };
         auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk);
-        if (blk && st2) {
+        if (blk && st2 && nw == 8) {
             auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1);
             if (!fc2.valid()) fprintf(stderr, "wave19: ffn stream2 launch not admitted\n");
             fc.sync();
@@ -1104,6 +1109,8 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
 extern "C" void qwen_prefill_set_attn(int mode) { qg::g_attn_mode = mode ? 1 : 0; }
 extern "C" void qwen_prefill_set_blk(int mode) { qg::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
 extern "C" int qwen_prefill_get_blk() { return qg::g_blk; }
+extern "C" void qwen_prefill_set_nw(int n) { qg::g_nw = (n == 4 || n == 8) ? n : 0; }
+extern "C" int qwen_prefill_get_nw() { return qg::g_nw; }
 
 extern "C" void qwen_prefill_get_times(double * attn_ms, double * total_ms,
                                        unsigned long long * tcm) {

@@ -835,3 +835,26 @@ model (0.6B gate+up ~5.3 GB/s of B+A16 against the wave-20 probe ceiling of 6.3-
 gate+up ~6.3), so what binds is not settled. Before any m32 work, run block-mode FFN with
 nw=4 (one stream) against nw=8 and compare per-core bytes/s: 2x slower = per-core load path
 (m32 cannot win), <2x = a shared resource (only then can B-sharing pay for its extra A16).
+
+56. Prefill block-mode worker count: 4-worker FFN is 1.9x, per-worker load path binds (2026-12-11, wave 26).
+qwen_graph.cpp gains g_nw (0 auto, 4 or 8), read from TL_PREFILL_NW at
+qwen_prefill_fwd entry and set by qwen_prefill_set_nw(). nw=4 runs block mode on one
+4-core stream (16-token blocks, stride 4*nw); nw=8 keeps the wave-19 two-stream
+round-robin. The knob only changes block assignment, so logits are bitwise identical
+(maxdiff 0.0 across an 8/4/8 sequence at N=1024; the CLI ids gate matches the token
+path in both arms with the same logit maxdiff 8.980e-01).
+Measured (Qwen3-0.6B all-Q4_0, MAXT 2048, warm, same process, tlrun, load 3.3):
+qwen_prefill_set_nw 8/4/8 gives TTFT 963.7/1604.1/950.3 ms, qkv 248.6/431.4/246.9,
+FFN 507.8/976.9/507.3. Two independent CLI runs (load 4.0 and 11.8 at start):
+N=128 119.0 vs 199.7 ms; N=1024 976.7 vs 1629.8 ms (qkv 249.2 vs 436.1, FFN 518.8 vs
+985.8, attention 207.3 vs 206.7). FFN sub-phases at N=1024 (worker 0, 28 layers):
+gate+up 225 vs 446 ms (1.98x), down 120 vs 236 (1.97x), o_proj 63 vs 129 (2.05x).
+The per-worker B rate is flat: gate+up 3.53 vs 3.56 GB/s, down 3.31 vs 3.36, o_proj
+4.19 vs 4.09. Four workers are 1.9x slower on the FFN, not 1.0x, so the pass is bound
+by the per-worker serial load path, not a shared DDR/L2 ceiling. With all eight A100
+cores already used there is no worker-count lever left, and sharing B across more rows
+cannot pay (wave 20 measured m32 at 1.00-1.04x on these shapes). The next FFN lever
+must cut instructions or bytes per worker (A16 load/pack, load width), not widen the
+row tile. Bench: bench/w26_prefill_nw.py; TL_PREFILL_NW=4|8 selects independent arms.
+Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
+bench/test_prefill_attn_engine.py rel 1.550e-04 (N=128) on the w26 library.
