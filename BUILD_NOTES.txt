@@ -858,3 +858,42 @@ must cut instructions or bytes per worker (A16 load/pack, load width), not widen
 row tile. Bench: bench/w26_prefill_nw.py; TL_PREFILL_NW=4|8 selects independent arms.
 Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
 bench/test_prefill_attn_engine.py rel 1.550e-04 (N=128) on the w26 library.
+
+57. Prefill GEMM load width: the kernel is load-path-bound in the arrangement it already uses (2026-12-12, wave 27).
+Wave 26 left "cut instructions or bytes per worker (A16 load/pack, load width)" as the next FFN lever.
+This wave tests the load-width half with a controlled swap at identical bytes and identical load
+instruction count: the engine arranges each k-block as A16 narrow (4 x 128 B vle8 into v2/v3) and B wide
+(one 512 B vl4r into v4-v7); bench/w27_probe.cpp arm B keeps the same 1088 B and the same 6 loads but
+gives A16 one 512 B vl4r into v4-v7 (layout relaid per k-block as [g0lo 128][g0hi 128][g1lo 128]
+[g1hi 128], group still 4*512 + 128 + 128 = 2304 B) and B four 128 B vle8 into v2/v3. Both arms nox
+(weights pre-XORed, the qwen_prefill_set_xor(1) path); outputs bitwise equal (maxabs 0.000e+00 at all
+four shape/worker combinations). Whole-register loads require a destination aligned to their width:
+vl4r into v2 is SIGILL on this core (only multiples of 4 for vl4r, of 2 for vl2r).
+Measured (warm, best of 5-7, tlrun, load 3.3-3.6):
+  4w K=1024 N=3072: A 0.1375-0.1385 ms (179-180 ns/kb/core) vs B 0.2160-0.2165 (281-282) = 0.64x
+  8w K=1024 N=3072: A 0.523-0.533 ms (170-173) vs B 1.005-1.007 (327-328) = 0.52-0.53x
+  4w K=3072 N=1024: A 0.1139 ms (148) vs B 0.1876 (244) = 0.61x
+  8w K=3072 N=1024: A 0.3997 ms (130) vs B 0.6858 (223) = 0.58x
+The wide-A/narrow-B arrangement is 1.53-1.92x SLOWER at the same bytes, and arm A reproduces the
+engine's per-k-block cost (163 ns). The load path meters 128 B chunks and a wide load into registers
+that the first vmadot needs immediately costs more than four narrow ones. Together with wave 20 (m32 /
+B sharing 1.00-1.04x, TCM staging 0.88x, L1-hot and vsetvli flat = bytes, not instructions) the
+prefill GEMM lever is closed: 16 rows is the register-file maximum (8 f16 + 16 f32 accumulators for
+32 columns), so B bytes per token cannot fall, and A16 is already 1 B per activation and B 0.5625 B
+per weight. The engine sits at that floor (6.7 GB/s of load-path bytes per core, all eight cores).
+Side probe (same binary, argv[4] = stld, 4 workers): 512 B streaming read 149-150 ns (3.4 GB/s per
+core on disjoint buffers, i.e. DDR-bound), 2 reads + 1 write 261-266 ns, store-then-immediate-read
+139-148 ns - no store->load turnaround penalty on the staging buffers. The write-only arm
+(1.9 us per 512 B store in a tight loop) is store-queue-bound and not a bandwidth number; do not
+quote it.
+Engine baseline on the installed wave-26 library (Qwen3-0.6B all-Q4_0, MAXT 2048, warm, tlrun,
+load 3.3): TTFT N=1024 967.9 ms = qkv 249.1 (norm+quant 26, gemm 148, q-head 25, kv-head 48) +
+attention 212.6 + FFN 505.7 (o_proj 63, res 7, norm+quant 17, gate+up 222, silu 46, down 121,
+lm_head + launch about 30). 554 ms of the 968 is GEMM at the wall, 213 is attention and about 199 is
+staging/epilogue work (silu 46, kv-head 48, q-head 25, norm+quant 43, launches about 30). The next
+lever is the store side of the staging buffers, not the GEMM: silu alone moves about 588 KB per
+16-token block (g and u read, g written) which measures 0.95 GB/s per worker, so an f16 staging
+format for the gate/up output (silu then quantizes to int8 anyway) would halve those bytes; not
+attempted this wave.
+Regressions (bench-only change; library untouched): cpu test_tilelang_cpu_gemm.py, llvm
+test_tilelang_llvm_gemm.py and bench/test_prefill_attn_engine.py run separately with TL_PRELOAD=1.
