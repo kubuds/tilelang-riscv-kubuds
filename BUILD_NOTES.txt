@@ -999,3 +999,34 @@ rel 1.550e-04 (N=128), TCM 393,216 B; ds1b smoke N=128 6667.2 -> 258.0 ms (25.8x
 invoking tlrun.sh - exporting it inside the wrapper comes after tlrun decided LD_PRELOAD, and the
 matrix then reports 8 spurious "module tvm_ffi.testing has no attribute" collection errors (seen
 once this wave, rerun clean with TL_PRELOAD=1 tlrun.sh).
+
+61. Decode attention on the A100 workers vectorized with RVV m4 (2026-12-12, wave 31).
+qwen_graph_fwd computed per-head attention with scalar loops: for every key, HD=128 scalar
+loads + multiply-adds for QK and again for PV. At pos=1024 the workers moved KV at only
+~3.7 GB/s (235 MB per token over the 28 layers) and decode measured 84.7-85.9 ms/token
+(11.7 tok/s). The QK dot is now one 512 B vle32 m4 load + vfmul + vfredusum per key; PV is
+one 512 B load + vfmacc with a scalar weight, and its per-lane accumulation order is
+unchanged, so PV stays bitwise. Both loops are 2-way unrolled (QK: two independent
+reductions; PV: two sequential vfmacc into the same accumulator, order preserved).
+Prefill is untouched: prefill logits vs the wave-30 library are bitwise equal at
+N=1/16/64/128/512/1024/2048 (maxdiff 0.000e+00), first ids unchanged, repeat runs of the
+same arm are bitwise equal. Decode greedy ids match the wave-30 library for 48 tokens at
+N=1024 and 64 tokens at N=128/1024. The only numeric change is the fp32 QK reduction order:
+decode logits after 64 steps differ by max 0.22-0.48 with the same argmax at every checked step.
+Measured (warm, independent processes, tlrun, load 3.4-4.5), decode ms/token old -> new:
+pos 1 20.07 -> 19.20 (1.05x), 16 21.05 -> 19.39, 64 24.26 -> 20.52 (1.18x), 128 28.24 ->
+21.69 (1.30x), 512 52.78 -> 28.93 (1.82x), 1024 85.19/85.93 -> 37.98/38.24 (2.24-2.25x,
+11.7 -> 26.2-26.3 tok/s). TTFT is unchanged (940-962 ms at N=1024; attention 199-212 ms,
+the spread is process noise). pos=2048 decode cannot be measured with MAXT=2048 (decode
+starts at row 2048, out of range); prefill at 2048 is unaffected.
+Install: libime2bridge.so <- wave-31 build (2-way unrolled); wave 30 kept as
+libime2bridge.w30keep.so. The non-unrolled probe is libime2bridge.w31b.so: 37.8-38.0 vs
+39.7 ms/token, so the unroll is worth about 4 percent.
+Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
+bench/test_prefill_attn_engine.py rel 1.550e-04 (N=128), TCM 393,216 B; ds1b prefill N=128
+6650.6 -> 258.1 ms (25.8x), logit maxdiff 4.134e-01, ids match (the wave-24/29/30 values).
+Harness: bench/qwen_prefill_cli.py gained --time-decode and --save-logits. Multi-N runs with
+32+ decode steps abort at exit (exit 134) in BOTH the wave-30 and wave-31 libraries; single-N
+runs exit 0, so the abort is teardown, not the new kernel.
+Next: the same m4 load pattern applies to ds1b/ds7b decode attention (still scalar); the
+remaining 38 ms at pos=1024 is about 19 ms attention at ~12 GB/s plus ~18.5 ms of weights.

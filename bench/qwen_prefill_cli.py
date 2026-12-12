@@ -163,6 +163,8 @@ def main():
     ap.add_argument("--xor", type=int, default=0, help="1 = pre-XOR weights + nox kernel (wave 13; measured 0.95x, default off)")
     ap.add_argument("--xor-ab", action="store_true", help="A/B the pre-XOR GEMM path at each N")
     ap.add_argument("--repeat", type=int, default=0, help="run prefill_new k times, print pairwise logit maxdiff")
+    ap.add_argument("--time-decode", type=int, default=0, help="after prefill_new, time this many decode steps")
+    ap.add_argument("--save-logits", default="", help="prefix for npy logit dumps after prefill_new")
     args = ap.parse_args()
     print("lib", lib._name, "load", os.getloadavg()[0])
     text = ("The history of computing is a long story of ideas that became machines. "
@@ -247,11 +249,29 @@ def main():
             for m in modes:
                 set_attn(m)
                 first_n, t_new = prefill_new(ids)
+                if args.save_logits:
+                    np.save(f"{args.save_logits}-p{n}.npy", logits[:VOCAB].copy())
                 print(f"N={n:4d} {'smt' if m else 'blas'} new {t_new*1e3:8.1f} ms  first {first_n}  "
                       f"attn {LAST['attn_ms']:7.1f} qkv {LAST['qkv_ms']:8.1f} ffn {LAST['ffn_ms']:8.1f}")
                 qb = LAST.get("qb"); fb = LAST.get("fb")
                 if qb: print(f"  qkv split ms: norm+quant {qb[0]:.0f} gemm {qb[1]:.0f} barrier {qb[2]:.0f} q-head {qb[3]:.0f} kv-head {qb[4]:.0f}")
                 if fb: print(f"  ffn split ms: o_proj {fb[0]:.0f} res {fb[1]:.0f} norm+quant {fb[2]:.0f} gate+up {fb[3]:.0f} silu {fb[4]:.0f} down {fb[5]:.0f} barrier {fb[6]:.0f}")
+            if args.time_decode:
+                seq = [first_n]
+                cur = first_n
+                for _ in range(2):
+                    xv[:] = embed(cur); lib.qwen_graph_fwd(arr, n, MAXT); cur = greedy_first()
+                t0 = time.perf_counter()
+                for i in range(args.time_decode):
+                    xv[:] = embed(cur)
+                    assert lib.qwen_graph_fwd(arr, n + i, MAXT) == 0
+                    cur = greedy_first()
+                    seq.append(cur)
+                dt = (time.perf_counter() - t0) / args.time_decode
+                print(f"  decode pos={n} {dt*1e3:8.2f} ms/token = {1.0/dt:5.1f} tok/s")
+                print("  ids " + " ".join(str(x) for x in seq))
+            if args.save_logits:
+                np.save(f"{args.save_logits}-d{n}.npy", logits[:VOCAB].copy())
             continue
         first_o, t_old = prefill_old(ids)
         lg_old = logits[:VOCAB].copy()
