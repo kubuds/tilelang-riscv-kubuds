@@ -1065,3 +1065,17 @@ python, not "-m pytest"), so one 7B baseline run overlapped: prefill took 13.6 s
 8.0 s and its prefill logits differed from the new arm by 21.6 - excluded as concurrent
 contamination. Every other run has bitwise-identical prefill logits across arms. Widen
 tlrun's pattern to "flagos/w2" or keep the two shifts disjoint.
+
+62a. Follow-up on entry 62 (2026-12-12, wave 32). While the FlagGems w226 suite was
+running pytest batches on the same board, two runs of the *same* pre-wave DS-7B library
+produced prefill logits that differ by 14.55, and each differed from the wave-32 arm by
+21.6-23.1, while the prefill code is identical in all three builds. In the clean window
+(before the FlagGems shift started at 22:44) the same comparison was bitwise 0.000e+00 at
+N=128/512/1024. Conclusion: DS-7B prefill logits are unreliable while another spert-using
+campaign is active. Protocol for future A/Bs: run both arms, require bitwise-equal prefill
+logits, otherwise discard the pair. The extended 32-token DS-7B decode-id check at N=1024
+is left open (its baseline could not be measured cleanly); the clean 12-token x 3-length
+and 17 timed-token comparisons stand. Note also that tlrun's 20 s quiet window can start a
+run in the gap between two FlagGems batches (the 23:06:56 run did); the w226_pN probe
+scripts themselves are plain "triton313 python" and are not matched by tlrun's pgrep
+pattern at all.
