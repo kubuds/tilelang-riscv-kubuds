@@ -1030,3 +1030,38 @@ Harness: bench/qwen_prefill_cli.py gained --time-decode and --save-logits. Multi
 runs exit 0, so the abort is teardown, not the new kernel.
 Next: the same m4 load pattern applies to ds1b/ds7b decode attention (still scalar); the
 remaining 38 ms at pos=1024 is about 19 ms attention at ~12 GB/s plus ~18.5 ms of weights.
+
+62. Decode attention on DS-1.5B and DS-7B vectorized with RVV m4 (2026-12-12, wave 32).
+ds1b_graph.cpp and ds7b_graph.cpp still ran the scalar per-head loop that wave 31 had
+already replaced in qwen_graph.cpp: for every key, 128 scalar loads and multiply-adds for
+QK, then the same for PV. Both DS decode graphs now use the identical kernel: one 512 B
+vle32 m4 load + vfmul + vfredusum per key for QK, one 512 B load + vfmacc with a scalar
+weight for PV, both 2-way unrolled; the PV per-lane accumulation order is unchanged, so PV
+stays bitwise. <riscv_vector.h> added to both files; prefill is untouched.
+Correctness: prefill logits vs the wave-31 (1.5B) / wave-29 (7B) libraries are bitwise equal
+(maxdiff 0.000e+00) at N=1/128/512/1024 for the 1.5B and N=128/512/1024 for the 7B; greedy
+ids match at every length (24 tokens at four lengths for the 1.5B, 64 more at N=1024; 12
+tokens at three lengths for the 7B plus the 17 timed continuation tokens). The only numeric
+change is the fp32 QK reduction order: decode logits after the timed runs differ by
+0.21-0.50 with the same argmax at every checked step.
+Measured (warm, independent arms, tlrun; DS-1.5B load 3.4 vs 4.7, DS-7B 4.0 vs 5.1),
+decode ms/token old -> new:
+  DS-1.5B pos 1 50.40 -> 49.23, 128 57.85 -> 50.70, 512 80.47 -> 55.97, 1024 109.72 ->
+  63.27 (9.1 -> 15.8 tok/s, 1.73x); a repeat at pos=1024 measured 112.97 -> 63.59.
+  DS-7B pos 128 217.38 -> 206.66, 512 260.10 -> 223.11, 1024 317.48 -> 233.05 (3.1 -> 4.3
+  tok/s, 1.36x).
+Install: libime2bridge.so <- wave-32 build, libds7b.so <- wave-32 build; pre-wave libraries
+kept as libime2bridge.w32base.so and libds7b.w32base.so.
+Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
+bench/test_prefill_attn_engine.py rel 1.550e-04, TCM 393,216 B; ds1b smoke N=128 6483.1 ->
+255.8 ms (25.34x), logit maxdiff 4.065e-01, ids match; ds7b smoke N=128 26845.0 -> 990.5 ms
+(27.10x), maxdiff 7.020e-01, ids match. The smoke maxdiffs moved slightly from the wave-24
+values because the "old" arm now decodes through the new attention; ids still match.
+Harness: ds1b/ds7b prefill CLIs gained --time-decode, --save-logits and --skip-old (DS_LIB /
+EMB_LIB already allowed library A/B).
+Process note: a FlagGems shift on the same board started w226 probes at 22:44 and kept the
+CPUs busy; tlrun's pgrep pattern does not match the new script names (plain triton313
+python, not "-m pytest"), so one 7B baseline run overlapped: prefill took 13.6 s instead of
+8.0 s and its prefill logits differed from the new arm by 21.6 - excluded as concurrent
+contamination. Every other run has bitwise-identical prefill logits across arms. Widen
+tlrun's pattern to "flagos/w2" or keep the two shifts disjoint.

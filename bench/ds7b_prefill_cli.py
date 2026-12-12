@@ -38,6 +38,9 @@ def main():
     ap.add_argument("--max-t", type=int, default=1280)
     ap.add_argument("--blk", type=int, default=-1, help="-1 auto, 0 column, 1 block round-robin")
     ap.add_argument("--attn-qs", type=int, default=-1, help="q workers per KV head; -1 auto")
+    ap.add_argument("--time-decode", type=int, default=0, help="after prefill, time this many decode steps")
+    ap.add_argument("--save-logits", default="", help="prefix for npy logit/id dumps")
+    ap.add_argument("--skip-old", action="store_true", help="skip the token-by-token old path")
     ap.add_argument("--topk", type=int, default=0, help="print top-k logits for old and new")
     a = ap.parse_args()
     MAXT = a.max_t
@@ -124,6 +127,8 @@ def main():
         return out
 
     def run_old(ids):
+        if a.skip_old:
+            return None, None, 0.0
         KC[:] = 0; VC[:] = 0
         t0 = time.perf_counter()
         for pos, t in enumerate(ids):
@@ -145,6 +150,27 @@ def main():
         assert rc == 0, rc
         lg = first_logits()
         ids = decode_ids(int(np.argmax(lg)), n, a.ngen)
+        if a.time_decode and ids:
+            cur = int(ids[-1]); p0 = n + a.ngen
+            for j in range(2):
+                xv[:] = embed(cur)
+                assert lib.ds7b_graph_fwd(arr, p0 + j, MAXT) == 0
+                cur = int(np.argmax(logits[:VOCAB]))
+            t1 = time.perf_counter()
+            seq = [cur]
+            for i in range(a.time_decode):
+                xv[:] = embed(cur)
+                assert lib.ds7b_graph_fwd(arr, p0 + 2 + i, MAXT) == 0
+                cur = int(np.argmax(logits[:VOCAB]))
+                seq.append(cur)
+            tdec = (time.perf_counter() - t1) / a.time_decode
+            print(f"   decode pos={n} {tdec*1e3:8.2f} ms/token = {1.0/tdec:5.1f} tok/s")
+            print("   ids " + " ".join(str(x) for x in seq))
+            if a.save_logits:
+                np.save(f"{a.save_logits}-d{n}.npy", logits[:VOCAB].copy())
+        if a.save_logits:
+            np.save(f"{a.save_logits}-p{n}.npy", lg)
+            np.save(f"{a.save_logits}-g{n}.npy", np.array(ids, dtype=np.int32))
         return lg, ids, dt
 
     print("N, old_ms, new_ms, speedup, logit_maxdiff, ids_match")
@@ -153,7 +179,8 @@ def main():
         ids = ids_all[:N]
         lg_old, ids_old, dt_old = run_old(ids)
         lg_new, ids_new, dt_new = run_new(ids)
-        md = float(np.max(np.abs(lg_old - lg_new)))
+        md = float(np.max(np.abs(lg_old - lg_new))) if lg_old is not None else float("nan")
+        match = (ids_old == ids_new) if ids_old is not None else "-"
         am = ctypes.c_double(); tm = ctypes.c_double()
         lib.ds7b_prefill_get_times(ctypes.byref(am), ctypes.byref(tm))
         qk = ctypes.c_double(); ff = ctypes.c_double()
@@ -161,7 +188,7 @@ def main():
         fb = (ctypes.c_double * 8)(); qb = (ctypes.c_double * 8)()
         lib.ds7b_prefill_get_ffn_split(fb); lib.ds7b_prefill_get_qkv_split(qb)
         print(f"{N}, {dt_old*1e3:.1f}, {dt_new*1e3:.1f}, {dt_old/dt_new:.2f}, {md:.3e}, "
-              f"{ids_old == ids_new}, qs {lib.ds7b_prefill_get_attn_qs()}")
+              f"{match}, qs {lib.ds7b_prefill_get_attn_qs()}")
         if a.topk > 0:
             for tag, lg in (("old", lg_old), ("new", lg_new)):
                 idx = np.argpartition(-lg, a.topk)[:a.topk]
