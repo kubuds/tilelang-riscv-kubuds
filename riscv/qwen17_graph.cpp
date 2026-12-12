@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <algorithm>
+#include <riscv_vector.h>
 
 namespace qg17 {
 enum { NL = 28, HID = 2048, NH = 16, NKV = 8, HD = 128, FF = 6144, VOCAB = 151936 };
@@ -125,7 +126,8 @@ extern "C" int qwen17_graph_fwd(void * const * ptrs, int pos, int maxT) {
                     memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + a->pos) * HD, g_v + h * HD, HD * sizeof(float));
                 }
                 ctx->sync();
-                // 3. attention, 4 heads per worker
+                // 3. attention, 4 heads per worker (wave 33: RVV m4 over HD=128)
+                const size_t vla = __riscv_vsetvl_e32m4((size_t)HD);
                 for (int h = ith; h < NH; h += 4) {
                     const float * qh = g_q + h * HD;
                     const int kvh = h * NKV / NH;
@@ -133,23 +135,43 @@ extern "C" int qwen17_graph_fwd(void * const * ptrs, int pos, int maxT) {
                     const float * vh = a->VC + ((size_t)l * NKV + kvh) * a->maxT * HD;
                     float * sc = g_sc[ith];
                     float mx = -1e30f;
-                    for (int t = 0; t <= a->pos; ++t) {
-                        const float * kt = kh + (size_t)t * HD;
-                        float s = 0.0f;
-                        for (int dd = 0; dd < HD; ++dd) s += qh[dd] * kt[dd];
+                    vfloat32m4_t qv = __riscv_vle32_v_f32m4(qh, vla);
+                    vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
+                    int t = 0;
+                    for (; t + 1 <= a->pos; t += 2) {
+                        vfloat32m4_t k0 = __riscv_vle32_v_f32m4(kh + (size_t)t * HD, vla);
+                        vfloat32m4_t k1 = __riscv_vle32_v_f32m4(kh + (size_t)(t + 1) * HD, vla);
+                        vfloat32m4_t p0 = __riscv_vfmul_vv_f32m4(qv, k0, vla);
+                        vfloat32m4_t p1 = __riscv_vfmul_vv_f32m4(qv, k1, vla);
+                        float s0 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(p0, seed, vla));
+                        float s1 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(p1, seed, vla));
+                        sc[t] = s0 * 0.08838834764831845f;
+                        sc[t + 1] = s1 * 0.08838834764831845f;
+                        if (sc[t] > mx) mx = sc[t];
+                        if (sc[t + 1] > mx) mx = sc[t + 1];
+                    }
+                    for (; t <= a->pos; ++t) {
+                        vfloat32m4_t kv = __riscv_vle32_v_f32m4(kh + (size_t)t * HD, vla);
+                        vfloat32m4_t pr = __riscv_vfmul_vv_f32m4(qv, kv, vla);
+                        float s = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(pr, seed, vla));
                         sc[t] = s * 0.08838834764831845f;
                         if (sc[t] > mx) mx = sc[t];
                     }
                     float sum = 0.0f;
-                    for (int t = 0; t <= a->pos; ++t) { sc[t] = expf(sc[t] - mx); sum += sc[t]; }
+                    for (int t2 = 0; t2 <= a->pos; ++t2) { sc[t2] = expf(sc[t2] - mx); sum += sc[t2]; }
                     float inv = 1.0f / sum;
-                    float * oh = g_att + h * HD;
-                    for (int dd = 0; dd < HD; ++dd) oh[dd] = 0.0f;
-                    for (int t = 0; t <= a->pos; ++t) {
-                        float w = sc[t] * inv;
-                        const float * vt = vh + (size_t)t * HD;
-                        for (int dd = 0; dd < HD; ++dd) oh[dd] += w * vt[dd];
+                    vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vla);
+                    int u = 0;
+                    for (; u + 1 <= a->pos; u += 2) {
+                        float w0 = sc[u] * inv, w1 = sc[u + 1] * inv;
+                        acc = __riscv_vfmacc_vf_f32m4(acc, w0, __riscv_vle32_v_f32m4(vh + (size_t)u * HD, vla), vla);
+                        acc = __riscv_vfmacc_vf_f32m4(acc, w1, __riscv_vle32_v_f32m4(vh + (size_t)(u + 1) * HD, vla), vla);
                     }
+                    for (; u <= a->pos; ++u) {
+                        float w = sc[u] * inv;
+                        acc = __riscv_vfmacc_vf_f32m4(acc, w, __riscv_vle32_v_f32m4(vh + (size_t)u * HD, vla), vla);
+                    }
+                    __riscv_vse32_v_f32m4(g_att + h * HD, acc, vla);
                 }
                 ctx->sync();
                 // 4. o_proj + residual

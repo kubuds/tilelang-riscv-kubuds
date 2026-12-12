@@ -20,6 +20,7 @@ MAXT = 512
 
 
 def main():
+    global MAXT
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--dims", required=True, help="HID,NH,NKV,FF,NL,VOCAB")
@@ -30,8 +31,12 @@ def main():
     ap.add_argument("--llama-chat", action="store_true", help="build Llama-3 chat template with special ids")
     ap.add_argument("--prompt", default="The capital of France is")
     ap.add_argument("--ngen", type=int, default=32)
+    ap.add_argument("--maxt", type=int, default=512)
+    ap.add_argument("--save-logits", default=None)
+    ap.add_argument("--print-ids", action="store_true")
     a = ap.parse_args()
     HID, NH, NKV, FF, NL, VOCAB = [int(x) for x in a.dims.split(",")]
+    MAXT = a.maxt
 
     bridge = ctypes.CDLL("/work/mahiru/src/tl/libime2bridge.so", mode=ctypes.RTLD_GLOBAL)
     lib = ctypes.CDLL(a.lib)
@@ -121,6 +126,8 @@ def main():
         xv[:] = embed(t)
         assert fn(arr, pos, MAXT) == 0
     pre = time.perf_counter() - t0
+    if a.save_logits:
+        np.save(a.save_logits + ".pre.npy", logits[:VOCAB].copy())
     out = []
     eos = int(g.meta.get("tokenizer.ggml.eos_token_id", -1))
     eot = next((i for i, t in enumerate(g.tokens) if t == "<|eot_id|>"), -1)
@@ -139,6 +146,10 @@ def main():
     print(f"model={a.model} dims={a.dims} lm={a.lm}")
     print(f"prompt_tokens={len(ids)} prefill={pre*1e3:.1f} ms ({len(ids)/pre:.1f} tok/s)")
     print(f"decode={dt/n*1e3:.2f} ms/tok  {n/dt:.2f} tok/s  rss={rss:.0f} MB")
+    if a.print_ids:
+        print("ids:", out)
+    if a.save_logits:
+        np.save(a.save_logits + ".gen.npy", logits[:VOCAB].copy())
     print("output:", bpe.decode(out))
 
 
