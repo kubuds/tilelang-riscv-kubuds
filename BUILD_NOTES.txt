@@ -963,3 +963,39 @@ Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD
 bench/test_prefill_attn_engine.py rel 1.550e-04 (N=128), TCM 393,216 B; ds1b_prefill_cli N=128 old
 6655.5 -> 254.3 ms (26.2x), logit maxdiff 4.134e-01, ids match; ds7b_prefill_cli N=128 26826.4 ->
 992.7 ms (27.0x), logit maxdiff 7.321e-01, ids match (the wave-24 values).
+60. Prefill q/k head stage: two-pass norm+rope+store; kv-head 44.3 -> 34.4 ms (2026-12-12, wave 30).
+The qkv pass per-head stage ran three passes over each 128-float row (rmsnorm_v writes the row
+back, rope_v reads and rewrites it, f32_to_f16_v reads it again) plus two fp32 memcpys for K/V.
+Three probes first (all on one A100 worker, bitwise-checked):
+- bench/w30_normq.cpp: fusing the residual+norm+A16-pack staging round trip at the FFN norm site
+  is bitwise but only 1.027x at m16 (0.066 -> 0.064 ms per 16x1024 block). That phase is ALU-bound
+  (vfredusum chain + gather pack), not staging-bound. Not integrated.
+- bench/w30b_head.cpp: holding the whole row in four m4 registers and doing norm+rope+store in one
+  pass is 0.67x (register spills; engine code 0.333-0.42 us per call). Rejected.
+- bench/w30c_head2.cpp: the two-pass form wins. Pass 1 is the rmsnorm_v reduction loop verbatim;
+  pass 2 fuses the weight scale, rope and the fp16/fp32 head-major stores in m4 chunk pairs
+  (d, d+64), so nothing goes through the f32 staging row. q arm 0.333 -> 0.310 us (1.07x),
+  k arm 0.420 -> 0.337 us (1.25x), memcmp 0 against the old path on the fp16 and fp32 outputs.
+Integrated as qk_head_2pass() in qwen_graph.cpp for both the q-head and kv-head loops. The K arm
+writes the fp32 cache row and the fp16 copy straight from registers; V keeps memcpy+f16 (the fused
+V copy measured 0.72x). The staged q/k GEMM output is now read-only: nothing reads it after the
+head loop, the next block GEMM overwrites it.
+Bitwise: prefill logits vs the installed wave-29 library maxdiff 0.000e+00 at N=32 (column split),
+128/256/512/1024 (block split) and 2048; first ids 4345/6551/6777/2613/311/13 identical; the CLI
+old-vs-new greedy 16-id decode matches at N=128/1024 with logit maxdiff unchanged (8.013e-01 /
+8.980e-01, the wave-19/26 values).
+Measured (warm, independent processes per arm, tlrun, load 3.4-4.0):
+  N=1024 TTFT 941.3 ms (4 runs, 933.7-949.7) vs 971.9 (960.4-984.0); qkv phase 224.8 vs 241.6
+  (-16.8 ms, -7.0 percent): kv-head 34.3-34.4 vs 44.3, q-head 19.2-21.8 vs 22.2. The attention
+  phase also read about 10 ms lower in the w30 runs although no attention code changed - treated
+  as run-to-run variance, not claimed as an effect.
+  N=2048 TTFT 2265 vs 2294 ms, qkv 441-443 vs 482-486 (-42 ms, -8.6 percent).
+  N=128/256/512: qkv 30.1-30.8 / 58.1 / 113.6-115.1 vs 31.3-31.7 / 61.5-62.4 / 121.8-124.3.
+Install: libime2bridge.so <- wave-30 build; wave 29 kept as libime2bridge.w29keep.so.
+New bench: w30_normq.cpp, w30b_head.cpp, w30c_head2.cpp, w30_dump.py (logits dump + phases).
+Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1); attn engine
+rel 1.550e-04 (N=128), TCM 393,216 B; ds1b smoke N=128 6667.2 -> 258.0 ms (25.8x), logit maxdiff
+4.134e-01, ids match (the wave-24/29 values). Process note: TL_PRELOAD must be exported before
+invoking tlrun.sh - exporting it inside the wrapper comes after tlrun decided LD_PRELOAD, and the
+matrix then reports 8 spurious "module tvm_ffi.testing has no attribute" collection errors (seen
+once this wave, rerun clean with TL_PRELOAD=1 tlrun.sh).

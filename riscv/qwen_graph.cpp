@@ -129,6 +129,52 @@ static inline void f32_to_f16_v(_Float16 * __restrict d, const float * __restric
     }
 }
 
+// wave 30: two-pass q/k head stage.  Pass 1 is the rmsnorm_v reduction loop
+// verbatim (same chunk order and vfredusum chain, so the scale is bitwise
+// equal); pass 2 fuses the weight scale, rope and the head-major fp16/fp32
+// stores, so the fp32 staging round trip and the separate rope / f16 passes
+// disappear.  out32 may be null.  Element ops are the same intrinsics in the
+// same order as rmsnorm_v + rope_v + f32_to_f16_v, so the bytes are identical.
+static inline void qk_head_2pass(const float * __restrict x, const float * __restrict w,
+                                 const float * __restrict cosT, const float * __restrict sinT,
+                                 int pos, _Float16 * __restrict out16, float * __restrict out32) {
+    const int half = HD / 2;
+    vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+    int i = 0;
+    while (i < HD) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(HD - i));
+        vfloat32m4_t v = __riscv_vle32_v_f32m4(x + i, vl);
+        red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, vl), red, vl);
+        i += (int)vl;
+    }
+    const float r = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)HD + 1e-6f);
+    const float * cs = cosT + (size_t)pos * half;
+    const float * sn = sinT + (size_t)pos * half;
+    int d = 0;
+    while (d < half) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(half - d));
+        vfloat32m4_t a = __riscv_vle32_v_f32m4(x + d, vl);
+        vfloat32m4_t b = __riscv_vle32_v_f32m4(x + half + d, vl);
+        vfloat32m4_t ya = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(a, r, vl),
+                                                 __riscv_vle32_v_f32m4(w + d, vl), vl);
+        vfloat32m4_t yb = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(b, r, vl),
+                                                 __riscv_vle32_v_f32m4(w + half + d, vl), vl);
+        vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs + d, vl);
+        vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn + d, vl);
+        vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(ya, cc, vl),
+                                                 __riscv_vfmul_vv_f32m4(yb, ss, vl), vl);
+        vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(ya, ss, vl),
+                                                 __riscv_vfmul_vv_f32m4(yb, cc, vl), vl);
+        if (out32) {
+            __riscv_vse32_v_f32m4(out32 + d, oa, vl);
+            __riscv_vse32_v_f32m4(out32 + half + d, ob, vl);
+        }
+        __riscv_vse16_v_f16m2(out16 + d, __riscv_vfncvt_f_f_w_f16m2(oa, vl), vl);
+        __riscv_vse16_v_f16m2(out16 + half + d, __riscv_vfncvt_f_f_w_f16m2(ob, vl), vl);
+        d += (int)vl;
+    }
+}
+
 // per-worker scratch in global memory (up to 8 workers, wave 19)
 static float g_xn[8][HID];
 static float g_q[NH * HD], g_k[NKV * HD], g_v[NKV * HD], g_att[NH * HD];
@@ -930,11 +976,12 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 for (int h = blk ? 0 : (int)wid; h < NH; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
-                        float * qv = g_q4[si] + (size_t)mi * (NH * HD) + h * HD;
-                        rmsnorm_v(qv, a->qn[l], qv, HD, 1e-6f);
-                        rope_v(qv, HD, i, a->cosT, a->sinT);
-                        if (need_pq) memcpy(pq + ((size_t)h * n + i) * HD, qv, HD * sizeof(float));
-                        f32_to_f16_v(pqh + ((size_t)h * npad + i) * HD, qv, HD);
+                        const float * qv = g_q4[si] + (size_t)mi * (NH * HD) + h * HD;
+                        // wave 30: two-pass head stage; qv stays read-only
+                        // (nothing reads the staged q GEMM output afterwards).
+                        qk_head_2pass(qv, a->qn[l], a->cosT, a->sinT, i,
+                                      pqh + ((size_t)h * npad + i) * HD,
+                                      need_pq ? pq + ((size_t)h * n + i) * HD : nullptr);
                     }
                 }
                 t1 = now_ms();
@@ -943,13 +990,15 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 for (int h = blk ? 0 : (int)wid; h < NKV; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
-                        float * kv = g_k4[si] + (size_t)mi * (NKV * HD) + h * HD;
-                        float * vv = g_v4[si] + (size_t)mi * (NKV * HD) + h * HD;
-                        rmsnorm_v(kv, a->kn[l], kv, HD, 1e-6f);
-                        rope_v(kv, HD, i, a->cosT, a->sinT);
-                        memcpy(a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD, kv, HD * sizeof(float));
+                        const float * kv = g_k4[si] + (size_t)mi * (NKV * HD) + h * HD;
+                        const float * vv = g_v4[si] + (size_t)mi * (NKV * HD) + h * HD;
+                        // wave 30: K runs the two-pass head stage straight into
+                        // the fp32 cache and the fp16 copy; V keeps memcpy+f16
+                        // (the fused V copy measured 0.72x).
+                        qk_head_2pass(kv, a->kn[l], a->cosT, a->sinT, i,
+                                      pkh + ((size_t)h * npad + i) * HD,
+                                      a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD);
                         memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD, vv, HD * sizeof(float));
-                        f32_to_f16_v(pkh + ((size_t)h * npad + i) * HD, kv, HD);
                         f32_to_f16_v(pvh + ((size_t)h * npad + i) * HD, vv, HD);
                     }
                 }
