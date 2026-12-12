@@ -932,3 +932,34 @@ New bench: w28_siluf.py (fusion A/B), w28_xlib.py (per-library logit/hidden dump
 w28_div.cpp (vfrdiv is scalar/vector, i.e. 1/den).
 Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
 bench/test_prefill_attn_engine.py rel 1.550e-04 at N=128 on the installed .so.
+
+59. Prefill silu->A16 fusion ported to DS-1.5B/7B: bitwise, neutral on 1.5B, slower on 7B; default off (2026-12-12, wave 29).
+Wave 28 left the fused silu + A16 pack as a candidate for the ds1b/ds7b prefill clones because
+DS-7B's FFN is 84 percent of TTFT. This wave ports it: prefill_m16.h gains m16_qpack_group and
+silu_qpack16_f32 (the same functions qwen_graph.cpp carries since wave 28), and ds1b_prefill.cpp /
+ds7b_prefill.cpp call silu_qpack16_f32 in block mode behind g_siluf (default 0; TL_PREFILL_SILUF=1
+or ds1b/ds7b_prefill_set_siluf(1) enables). The column split keeps the shared-staging path: its
+FF slices FF/4 are not 128-aligned, so one worker cannot own a quantization group.
+Bitwise: siluf 1 vs 0 logit maxdiff 0.000e+00 at N=128 and N=1024 on both models, and repeats of the
+same arm are identical. The default path was also compared against the previously installed
+libraries (w29 vs w28 libime2bridge, w29 vs w24 libds7b) at N=128: maxdiff 0.000e+00, same first id
+15344, so the port is a no-op when the knob is off.
+Measured (warm, same process, tlrun, load 3.4-5.8):
+  DS-1.5B N=1024 TTFT 2073.0/2060.3 ms (siluf1) vs 2058.6 (siluf0); FFN 1698/1687 vs 1686;
+  silu phase 273 vs 170 ms but the down phase drops 459 -> 350 (the separate quantize pass is
+  folded into the silu phase): net within 0.1-0.7 percent. N=128 258.1/252.4 vs 255.1 ms.
+  DS-7B N=1024 TTFT 8639.9/8416.7/8377.6 ms (siluf1, two orders) vs 8145.6/8004.1/7994.6 (siluf0):
+  fused is 3.4-7.9 percent SLOWER. The silu phase is 577-586 vs 354-383 ms and down 1890-1984 vs
+  1985-2021; the extra cost is the fused loop's 32-stream strided read of g and u (16 rows each,
+  75,776 B row stride at FF=18944), which does not stay in L1, while the old path's silu is a
+  row-major sequential stream. N=128 is equal (972-979 ms both).
+Decision: default 0 on both DS models, knob retained for A/B. The 0.6B keeps its wave-28 fused path
+(separate copy in qwen_graph.cpp; timing-neutral there, 384 KB less staging per block).
+Build/install: libds7b.w29.so (ds7b_graph + prefill_attn_smt + ds7b_prefill) and
+libime2bridge.w29.so (qwen_graph + ds1b_graph + ds1b_prefill + ime2_bridge + prefill_attn_smt),
+smoke-tested then installed; wave 28 bridge kept as libime2bridge.w28keep.so and wave 24 DS-7B as
+libds7b.w24keep.so. New bench: w29_siluf.py (siluf A/B/A with --order and --dump).
+Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1);
+bench/test_prefill_attn_engine.py rel 1.550e-04 (N=128), TCM 393,216 B; ds1b_prefill_cli N=128 old
+6655.5 -> 254.3 ms (26.2x), logit maxdiff 4.134e-01, ids match; ds7b_prefill_cli N=128 26826.4 ->
+992.7 ms (27.0x), logit maxdiff 7.321e-01, ids match (the wave-24 values).

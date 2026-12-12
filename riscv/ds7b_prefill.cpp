@@ -77,6 +77,7 @@ static size_t g_qh_cap = 0, g_kvh_cap = 0;
 static int g_blk = -1;             // -1 auto, 0 column split, 1 block round-robin
 static int g_attn_qs = -1;         // -1 auto; >0 forces the worker split
 static int g_attn_qs_used = 1;     // value actually used by the last prefill
+static int g_siluf = 0;            // wave 29: 1 = fused silu + A16 pack in block mode (measured neutral on 1.5B, slower on 7B; default off)
 // q workers per KV head: fill the worker slots. nkvg need not divide qs
 // (wave 24: nkvg=7, qs=2 -> 4+3 q heads per KV head, all 8 slots busy).
 static int pick_attn_qs(int workers, int nkvh, int nkvg) {
@@ -132,6 +133,7 @@ static inline void add_bias16(float * y, const float * b, int N, int m) {
 extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT) {
     using namespace ds7;
     if (n <= 0 || n > maxT) return -2;
+    if (const char * e = getenv("TL_PREFILL_SILUF")) g_siluf = atoi(e) ? 1 : 0;
     const int npad = (n + 63) & ~63;
     if (npad > maxT) return -2;
     m16_init_consts();
@@ -383,8 +385,9 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_fb[2] += t1 - t0;
                 t0 = now_ms();
-                gemm16_slice(a->wg[l], pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_g4[si], FF, HID);
-                gemm16_slice(a->wu[l], pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_u4[si], FF, HID);
+                uint8_t * a16p = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
+                gemm16_slice(a->wg[l], a16p, g_g4[si], FF, HID);
+                gemm16_slice(a->wu[l], a16p, g_u4[si], FF, HID);
                 t1 = now_ms();
                 if (wid == 0) g_fb[3] += t1 - t0;
                 t0 = now_ms();
@@ -392,8 +395,16 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_fb[6] += t1 - t0;
                 t0 = now_ms();
-                for (int mi = 0; mi < m; ++mi)
-                    silu_mul_v(g_g4[si] + (size_t)mi * FF + f0, g_u4[si] + (size_t)mi * FF + f0, f1 - f0);
+                // wave 29: fused silu + A16 pack (block mode only; the column
+                // split owns FF ranges that are not 128-aligned and must keep
+                // the shared-staging path)
+                const bool siluf = blk && g_siluf;
+                if (siluf) {
+                    silu_qpack16_f32(g_g4[si], g_u4[si], FF, a16p);
+                } else {
+                    for (int mi = 0; mi < m; ++mi)
+                        silu_mul_v(g_g4[si] + (size_t)mi * FF + f0, g_u4[si] + (size_t)mi * FF + f0, f1 - f0);
+                }
                 t1 = now_ms();
                 if (wid == 0) g_fb[4] += t1 - t0;
                 t0 = now_ms();
@@ -401,8 +412,8 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_fb[6] += t1 - t0;
                 t0 = now_ms();
-                quantize_pack16(g_g4[si], FF, nullptr, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
-                gemm16_slice(a->wd[l], pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_d4[si], HID, FF);
+                if (!siluf) quantize_pack16(g_g4[si], FF, nullptr, a16p);
+                gemm16_slice(a->wd[l], a16p, g_d4[si], HID, FF);
                 t1 = now_ms();
                 if (wid == 0) g_fb[5] += t1 - t0;
                 if (!blk) ctx->sync();
@@ -475,6 +486,8 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
 
 extern "C" void ds7b_prefill_set_blk(int mode) { ds7::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
 extern "C" void ds7b_prefill_set_attn_qs(int qs) { ds7::g_attn_qs = qs > 0 ? qs : -1; }
+extern "C" void ds7b_prefill_set_siluf(int m) { ds7::g_siluf = m ? 1 : 0; }
+extern "C" int ds7b_prefill_get_siluf() { return ds7::g_siluf; }
 extern "C" int ds7b_prefill_get_attn_qs() { return ds7::g_attn_qs_used; }
 extern "C" int ds7b_prefill_get_blk() { return ds7::g_blk; }
 extern "C" void ds7b_prefill_get_times(double * attn_ms, double * total_ms) {
