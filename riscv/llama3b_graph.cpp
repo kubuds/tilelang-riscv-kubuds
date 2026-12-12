@@ -47,7 +47,22 @@ static float g_g[FF], g_u[FF], g_o[HID], g_d[HID];
 static float g_sc[4][8192];
 static uint8_t * g_qa = nullptr;
 static size_t g_qa_bytes = 0;
+static spert::Stream * g_stream = nullptr;
+// Shared 4-core stream: dense_prefill.cpp launches on the same stream the
+// decode graph uses, so a prefill+decode process holds two spert streams
+// (main + prefill attention second), not three.
+static spert::Stream * stream() {
+    if (!g_stream) {
+        spert::StreamConfig c;
+        c.n_cores = 4;
+        g_stream = new spert::Stream(c);
+        if (!g_stream->valid()) { delete g_stream; g_stream = nullptr; }
+    }
+    return g_stream;
+}
 }  // namespace lg3b
+
+extern "C" void * llama3b_stream() { return (void *)lg3b::stream(); }
 
 extern "C" int llama3b_graph_fwd(void * const * ptrs, int pos, int maxT) {
     using namespace lg3b;
@@ -73,13 +88,8 @@ extern "C" int llama3b_graph_fwd(void * const * ptrs, int pos, int maxT) {
     a.pos = pos;
     a.maxT = maxT;
 
-    static spert::Stream * st = nullptr;
-    if (!st) {
-        spert::StreamConfig c;
-        c.n_cores = 4;
-        st = new spert::Stream(c);
-        if (!st->valid()) return -1;
-    }
+    spert::Stream * st = stream();
+    if (!st) return -1;
     const size_t a_row = (size_t)(FF / 32) * spacemit_kernels::q8_blk_size(32, true);
     if (a_row * 4 > g_qa_bytes) {
         free(g_qa);

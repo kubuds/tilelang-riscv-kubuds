@@ -1117,3 +1117,46 @@ Process notes: (a) do not edit tlrun.sh while a run is starting - a mid-read rew
 see a truncated file ("syntax error near unexpected token fi", line 33) and one qwen8 baseline
 arm silently ran nothing; re-ran it. (b) tlrun's wait pattern was widened to
 "flagos/w[0-9]|w2[0-9][0-9]_" as wave 32 requested, so the new FlagGems probe names are matched.
+
+64. Dense prefill: one runtime-dim blocked engine for the five libdense graphs (2026-12-13, wave 34).
+The five libdense graphs (Qwen3-1.7B/4B/8B, Qwen2.5-3B, Llama-3.2-3B) had no prefill entry: "prefill" fed
+tokens one at a time through the decode graph (0.10-0.24 s/token, 50-118 s at N=520-950). New
+riscv/dense_prefill.cpp is a runtime-dimension clone of the ds1b/qwen prefill engine: 16-token row blocks,
+the m16 IME2 GEMM (prefill_m16.h), 8 workers block round-robin over two 4-core spert streams, the SMT block
+attention kernel, KV written straight into the existing per-layer fp32 decode cache, lm_head on the last row
+only. Two per-layer pointer layouts match the decode graphs: qknorm (7 weights + an,fn,qn,kn; Qwen3) and
+bias (7 weights + bq,bk,bv,an,fn; Qwen2.5/Llama). The caller reports dims (dense_prefill_set_dims), flags
+(bit0 qk-norm, bit1 bias) and passes its decode graph's own 4-core stream; each dense graph gained a
+<name>_stream() accessor and now creates the stream in a namespace-level stream(), so a prefill+decode
+process holds two spert streams (main + prefill attention second), not three. Harness: dense_qwen3_cli.py /
+dense_qwen2_cli.py gained --prefill, --qs and a prefill_phases line (dense_prefill_get_times/get_phases).
+Correctness (same prompt, greedy ids, independent processes through tlrun):
+  qwen17 N=131 16/16 identical; N=941 16/16 identical; prefill logits maxdiff 0.66/0.70 with equal argmax;
+    two new-arm runs are bitwise identical (0.0).
+  qwen4 N=521 16/16 identical, maxdiff 0.48 pre / 0.31 gen.
+  qwen8 N=521 16/16 identical (all 286, degenerate prompt) and N=5 8/8 identical, maxdiff 0.64/0.29.
+  qwen25_3b N=521: first 6 identical, then a flip at token 7 - at that step the old margin was 0.119
+    (279 vs 330) and the new arm puts 330 ahead by 0.268; natural-text prompt N=187 flips at token 9
+    (17 vs 15 inside a date string); prefill logits maxdiff 1.28 at N=521. The fp16 Q/K/V staging is the
+    source class (qs=4 vs qs=1 is bitwise 0.0, so the wave-22 q-split is not the cause); same near-tie
+    class as the wave-33 llama flip.
+  llama3b N=522: the first token flips (old 17 vs new 16; old margin 0.027, new margin 0.011, maxdiff
+    0.199), the remaining 15 are identical.
+Measured (warm, independent processes, tlrun, load 5.4-7.8; prompt = fox sentence repeated, old =
+token-by-token through the decode graph, new = one blocked prefill launch):
+  qwen17 N=941 57149 -> 2383 ms (24.0x); N=951 2344 ms (phases qkv 336, attn 352, ffn 1537);
+    N=131 6992 -> 487 ms (14.4x).
+  qwen4  N=521 67232 -> 3092 ms (21.7x).
+  qwen8  N=521 118245 -> 5190 ms (22.8x).
+  qwen25_3b N=521 51328 -> 2210 ms (23.2x); natural text N=187 17870 -> 852 ms (21.0x).
+  llama3b N=522 52259 -> 2435 ms (21.5x).
+  Decode ms/token is unchanged in every arm (the KV layout is untouched; qwen17 69.58 vs 69.87 at N=941,
+  llama 107.53 vs 107.47). qwen17 phase shares at N=951: ffn 69%, qkv 15%, attn 16%. The engine reads the
+  prefill weight stream once per 16 rows: about 661 MB per token / 16 = 41 GB per 951-token prompt in
+  2.34 s = 18.6 GB/s, i.e. at the measured DDR rate, so the dense prefill is bandwidth-bound exactly like
+  the 0.6B and DS engines.
+Install: libdense.so <- wave-34 build; the wave-33 binary is libdense.w33.so (rollback).
+Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 through tlrun);
+bench/test_prefill_attn_engine.py N=128 rel 1.550e-04, TCM 393,216 B (unchanged).
+Next: the dense FFN share (69%) is the same m16 load-path wall as wave 27; an fp32 K/V attention staging
+variant is the only lever left for the near-tie flips.

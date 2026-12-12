@@ -34,6 +34,8 @@ def main():
     ap.add_argument("--maxt", type=int, default=512)
     ap.add_argument("--save-logits", default=None)
     ap.add_argument("--print-ids", action="store_true")
+    ap.add_argument("--prefill", action="store_true", help="blocked prefill engine (one launch) for the prompt")
+    ap.add_argument("--qs", type=int, default=0, help="force the prefill attention q-split (0 auto)")
     a = ap.parse_args()
     HID, NH, NKV, FF, NL, VOCAB = [int(x) for x in a.dims.split(",")]
     MAXT = a.maxt
@@ -43,6 +45,23 @@ def main():
     bridge.ime2_repack_q4.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
     fn = getattr(lib, a.func)
     fn.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_int, ctypes.c_int]
+    pf = pfd = pff = None
+    strm_fn = None
+    if a.prefill:
+        strm_fn = getattr(lib, a.func.replace("_graph_fwd", "_stream"))
+        strm_fn.restype = ctypes.c_void_p
+        pf = lib.dense_prefill_fwd
+        pf.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+                       ctypes.c_int, ctypes.c_int]
+        pf.restype = ctypes.c_int
+        pfd = lib.dense_prefill_set_dims
+        pfd.argtypes = [ctypes.c_int] * 6
+        pff = lib.dense_prefill_set_flags
+        pff.argtypes = [ctypes.c_int]
+        lib.dense_prefill_get_times.argtypes = [ctypes.POINTER(ctypes.c_double)] * 2
+        pqs = lib.dense_prefill_set_attn_qs
+        pqs.argtypes = [ctypes.c_int]
+        lib.dense_prefill_get_phases.argtypes = [ctypes.POINTER(ctypes.c_double)] * 2
 
     g = GGUF(a.model)
     bpe = QwenBPE(g.tokens, g.meta["tokenizer.ggml.merges"])
@@ -122,10 +141,26 @@ def main():
     KC[:] = 0
     VC[:] = 0
     t0 = time.perf_counter()
-    for pos, t in enumerate(ids):
-        xv[:] = embed(t)
-        assert fn(arr, pos, MAXT) == 0
+    if a.prefill:
+        xb = np.zeros((len(ids), HID), dtype=np.float32)
+        for i, t in enumerate(ids):
+            xb[i] = embed(t)
+        pfd(HID, NH, NKV, FF, NL, VOCAB)
+        pff(2)
+        if a.qs:
+            pqs(a.qs)
+        rc = pf(strm_fn(), arr, xb.ctypes.data, len(ids), MAXT)
+        assert rc == 0, ("dense prefill rc", rc)
+    else:
+        for pos, t in enumerate(ids):
+            xv[:] = embed(t)
+            assert fn(arr, pos, MAXT) == 0
     pre = time.perf_counter() - t0
+    if a.prefill:
+        am, tm, qm, fm = (ctypes.c_double() for _ in range(4))
+        lib.dense_prefill_get_times(ctypes.byref(am), ctypes.byref(tm))
+        lib.dense_prefill_get_phases(ctypes.byref(qm), ctypes.byref(fm))
+        print(f"prefill_phases qkv={qm.value:.1f} attn={am.value:.1f} ffn={fm.value:.1f} total={tm.value:.1f} ms")
     if a.save_logits:
         np.save(a.save_logits + ".pre.npy", logits[:VOCAB].copy())
     out = []
