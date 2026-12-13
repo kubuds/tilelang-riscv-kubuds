@@ -1308,3 +1308,45 @@ variant is the only lever left for the near-tie flips.
     instruction); after this wave the softmax is ~2.2 ms, pack_q/pack_k/pack_v 1.21, epilogue 0.63,
     copykv 0.21. The remaining softmax cost is the P store and the per-key-block structure, not the ALU.
     Bench: bench/w39_main.cpp (driver), bench/w39_ablate.py (regenerates the ablation variants).
+
+70. wave 40 (2026-12-14): A16 pack path accounting; four candidates measured and rejected (no functional change).
+    Goal: locate the remaining prefill staging headroom after waves 38/39 closed attention. Probes
+    (bench/w40_*.cpp, one A100 core, engine shapes, 16 reps, sources L2-hot):
+      m16_qpack128 (A16 pack): K=1024 16 rows 50.6-54.1 us; K=2048 (attention output / o_proj input)
+        100.4-108.0 us.
+      silu_qpack16_f32 K=3072: 356-405 us, split as silu core 259.5-265.1 + pack/absmax/quant 128.7;
+        inside the core: vfrdiv.vf 141.6, exp polynomial 47.0, loads/mul/store 70.4.
+      rmsnorm_v 16 rows x HID 1024: 38.9 us.
+    Engine phases at N=1024 (installed wave-39 library, load 3.1-3.5): TTFT 896.9-912.8 ms; attention
+      173.3-178.5; qkv 216.2-219.7 (norm+quant 19-22, gemm 148-149, q-head 20-23, kv-head 23); ffn
+      510.1-520.2 (o_proj 64-67, res 6-7, norm+quant 18, gate+up 222-226, silu 64-79, down 88-90) plus
+      8.4 ms fixed for the lm_head launch and the final norm/argmax. Per 16-token block: GEMM 2.35 ms
+      (72 percent) + staging 0.88 ms (27 percent) = qkv norm+quant 89 (rmsnorm 39 + qpack 50), q-head 94,
+      kv-head 107, attention-output pack 119 (untimed in the phase counters), o_proj residual 31, ffn
+      norm+quant 80, silu 362.
+    ALU calibration (same core): f32 0.0348 ns/lane (m4 and m8 identical -> 512-bit datapath, element bound),
+      f16 0.0194 (1.8x), u8 0.0087, vfredmax m4 56.7 ns/op, vrgather.vv u8 36.2 ns (m1) / 142.9 (m2) /
+      602.9 (m4, 128 lanes), u16 m4 571.1. Every staging function measures at the vector-issue floor
+      (~4 ns per instruction), so the byte-move and load patterns are not the limiter.
+    Rejected, in measurement order:
+      (a) reductions grouped four rows at a time (latency overlap): 0.83-0.90x, slower.
+      (b) one row load feeding absmax and quantize from registers: 1.02-1.05x only.
+      (c) pack interleave via vrgather over the 4-row window: u8 m4 0.81x, u16 m4 571 ns per op, both
+          slower; via four 32-byte loads + vslideup: 1.08-1.12x on qpack but not bitwise as implemented,
+          and the byte moves it removes are only ~50 ns of a ~550 ns sub-block.
+      (d) sigmoid reciprocal via vfrec7 + two Newton steps: 2.0x on the silu core (265.1 -> 133.3 us;
+          full silu+pack 405.4 -> 298.9), max relative deviation 2.5e-7 on uniform [-4,4], but (i) e = INF
+          for x <~ -88 turns 0*(2 - INF*0) into NaN where vfrdiv.vf returns exactly 0, and (ii) even away
+          from that range the engine logits move 0.48-6.9 (rel 2-26 percent) at 128/256/512/1024 because
+          the per-128 int8 rounding flips; greedy 16 ids identical at all four lengths. Rejected: not
+          bitwise for -7.6 ms TTFT.
+    Conclusion: with the GEMM at the vmadot issue floor and every staging loop at the vector-issue floor,
+      the remaining bitwise headroom in this engine is a few percent (pack_q into the head stage ~-10 ms,
+      the V mirror double write ~-4 ms, lm_head 8-way split ~-4 ms). The next real step needs fewer bytes
+      (f32 -> f16 gate/up staging halves the silu read and the gate/up store) and has to be evaluated as a
+      numerical change, not a bitwise one.
+    Bench: bench/w40_pack.cpp, w40_pack2.cpp, w40_pack3.cpp, w40_silu.cpp, w40_fix.cpp, w40_alu.cpp,
+      w40_gather.cpp and their *_main.cpp drivers. libime2bridge.w40.so / libdense.w40.so / libds7b.w40.so
+      on the board are the rejected NR build; the installed libraries are unchanged (wave 39).
+    Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 through tlrun). The
+      tree is identical to the wave-39 commit apart from this note and the probe sources.
