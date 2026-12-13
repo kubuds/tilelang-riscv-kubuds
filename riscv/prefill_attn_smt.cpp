@@ -17,6 +17,7 @@
 enum { BM64E = 64 };
 
 static int32_t g_offE[64];
+static uint32_t g_ixbc[64];
 
 // wave 13: row max over the 8 lanes of each row (lane = row*8 + col), the same
 // XOR-shuffle tree as rowsum8. Replaces the wave-5 scalar per-row max loop,
@@ -28,6 +29,29 @@ static inline vfloat32m2_t rowmax8_e(vfloat32m2_t v, vuint32m2_t x1, vuint32m2_t
     v = __riscv_vfmax_vv_f32m2(v, __riscv_vrgather_vv_f32m2(v, x4, vl), vl);
     return v;
 }
+// wave 39: row max without the three vrgather rounds (a gather measures ~165 ns
+// on this core). Prefix max inside each 8-lane row through vfslide1down plus a
+// masked vfmax (seven shifts), then a single vrgather broadcasts the col-0 lane
+// of every row. Max over the same eight finite values, so bitwise equal to the
+// XOR-shuffle tree.
+static uint64_t g_rm_mask[7];
+static void init_rm_masks() {
+    for (int k = 0; k < 7; k++) {
+        uint64_t m = 0;
+        for (int i = 0; i < 64; i++)
+            if ((i % 8) <= 6 - k) m |= (uint64_t)1 << i;
+        g_rm_mask[k] = m;
+    }
+}
+static inline vfloat32m2_t rowmax8_s(vfloat32m2_t v, vuint32m2_t xbc, size_t vl) {
+    for (int k = 0; k < 7; k++) {
+        vbool16_t mk = __riscv_vlm_v_b16((const uint8_t *)&g_rm_mask[k], vl);
+        vfloat32m2_t s = __riscv_vfslide1down_vf_f32m2(v, 0.0f, vl);
+        v = __riscv_vfmax_vv_f32m2_m(mk, v, s, vl);
+    }
+    return __riscv_vrgather_vv_f32m2(v, xbc, vl);
+}
+
 static void init_idxE() {
     for (int i = 0; i < 64; i++) g_offE[i] = (i % 8) - (i / 8);
 }
@@ -375,6 +399,10 @@ static unsigned long g_base_seen[8];
 // accumulators follow wave 4 exactly. Output is token-major fp32.
 static void attn_head_e(WkE &w, const WArgs &a, int h) {
     const size_t vl = 64;
+    const vuint32m2_t ixbc = __riscv_vle32_v_u32m2(g_ixbc, vl);
+    const vuint32m2_t ix1 = __riscv_vle32_v_u32m2(g_ix1, vl);
+    const vuint32m2_t ix2 = __riscv_vle32_v_u32m2(g_ix2, vl);
+    const vuint32m2_t ix4 = __riscv_vle32_v_u32m2(g_ix4, vl);
     const int N = a.N, nkt = N / 8;
 const int nqb = N / BM64E;
     for (int i = 0; i < nqb; i++) {
@@ -429,9 +457,7 @@ const int nqb = N / BM64E;
                         for (int j = 1; j < 8; j++)
                             tmax = __riscv_vfmax_vv_f32m2(tmax, ld32(w.s + (j >> 1) * 512 + H * 128 + (j & 1) * 64, vl), vl);
                         vfloat32m2_t tm = __riscv_vfmul_vf_f32m2(tmax, 0.08838834764831845f, vl);
-                        vfloat32m2_t m8 = rowmax8_e(tm, __riscv_vle32_v_u32m2(g_ix1, vl),
-                                                    __riscv_vle32_v_u32m2(g_ix2, vl),
-                                                    __riscv_vle32_v_u32m2(g_ix4, vl), vl);
+                        vfloat32m2_t m8 = rowmax8_s(tm, ixbc, vl);
                         float *ms = w.ms + g8 * 64;
                         vfloat32m2_t mold = ld32(ms, vl);
                         vfloat32m2_t mv = __riscv_vfmax_vv_f32m2(m8, mold, vl);
@@ -466,7 +492,7 @@ const int nqb = N / BM64E;
         float invl[8];
         for (int g = 0; g < BM64E / 8; g++) {
             const float *acc = w.ot + g * 1024;
-            vfloat32m2_t lvv = rowsum8(__riscv_vle32_v_f32m2(w.lv[g], vl), __riscv_vle32_v_u32m2(g_ix1, vl), __riscv_vle32_v_u32m2(g_ix2, vl), __riscv_vle32_v_u32m2(g_ix4, vl), vl);
+            vfloat32m2_t lvv = rowsum8(__riscv_vle32_v_f32m2(w.lv[g], vl), ix1, ix2, ix4, vl);
             float lt[64];
             st32(lt, lvv, vl);
             for (int q = 0; q < 8; q++) invl[q] = 1.0f / lt[q * 8];
@@ -553,7 +579,9 @@ extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K
     if (!stream) return -1;
     if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
     static bool inited = false;
-    if (!inited) { init_idx(); init_idxE(); inited = true; }
+    if (!inited) { init_idx(); init_idxE(); init_rm_masks();
+                   for (int i = 0; i < 64; i++) g_ixbc[i] = (uint32_t)((i / 8) * 8);
+                   inited = true; }
     ensure_kbufs(0, (size_t)(N / 8) * 16 * 64 * 2);
     WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, 1};
     auto fut = launch_attn((spert::Stream *)stream, a, 0, 0, 4);
@@ -574,7 +602,9 @@ extern "C" int tl_prefill_attn_smt_qs(void * stream, const void * Q, const void 
     if (qs > nkvg) qs = nkvg;   // more slices than heads has no work to give
     while (qs > 1 && (NH / nkvg) * qs > 8) qs--;   // wave 24: uneven split is fine
     static bool inited = false;
-    if (!inited) { init_idx(); init_idxE(); inited = true; }
+    if (!inited) { init_idx(); init_idxE(); init_rm_masks();
+                   for (int i = 0; i < 64; i++) g_ixbc[i] = (uint32_t)((i / 8) * 8);
+                   inited = true; }
     ensure_kbufs(0, (size_t)(N / 8) * 16 * 64 * 2);
     WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, qs};
     auto fut = launch_attn((spert::Stream *)stream, a, 0, 0, 4);
@@ -593,7 +623,9 @@ extern "C" int tl_prefill_attn_smt2_qs(void * sA, void * sB, const void * Q, con
     if (qs > nkvg) qs = nkvg;   // more slices than heads has no work to give
     while (qs > 1 && (NH / nkvg) * qs > 8) qs--;   // wave 24: uneven split is fine
     static bool inited = false;
-    if (!inited) { init_idx(); init_idxE(); inited = true; }
+    if (!inited) { init_idx(); init_idxE(); init_rm_masks();
+                   for (int i = 0; i < 64; i++) g_ixbc[i] = (uint32_t)((i / 8) * 8);
+                   inited = true; }
     const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
     ensure_kbufs(0, need);
     ensure_kbufs(4, need);
@@ -616,7 +648,9 @@ extern "C" int tl_prefill_attn_smt2(void * sA, void * sB, const void * Q, const 
     if (!sA || !sB) return -1;
     if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
     static bool inited = false;
-    if (!inited) { init_idx(); init_idxE(); inited = true; }
+    if (!inited) { init_idx(); init_idxE(); init_rm_masks();
+                   for (int i = 0; i < 64; i++) g_ixbc[i] = (uint32_t)((i / 8) * 8);
+                   inited = true; }
     const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
     ensure_kbufs(0, need);
     ensure_kbufs(4, need);

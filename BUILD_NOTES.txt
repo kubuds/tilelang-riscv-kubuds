@@ -1277,3 +1277,34 @@ variant is the only lever left for the near-tie flips.
     Next: check qwen8/llama3b with the same dispatch (same code path, not re-measured); the
       remaining prefill attention share is softmax (3.14 of 7.05 ms/layer) and the pack loops, both
       at the 16-byte-op / vector-issue floor of this core.
+
+69. wave 39 (2026-12-14): prefill attention softmax - hoisted reduce indices + slide row max, no vrgather rounds.
+    Ablation first (bench/w39_main.cpp, N=1024, two 4-core streams, 1 worker/call, warm, 8 reps; the
+    engine kernel itself, min of 8): 6.75 ms/layer. Replacing the vexp body with one multiply: 6.76
+    (the vector ALU is idle in this kernel, so exp arithmetic is free). Dropping the P convert+store:
+    6.55 (+0.20). Dropping the mask pass: 6.67 (+0.08). Forcing need_scale=0: 6.37 (+0.38 for the O
+    rescale). Dropping rowmax8 (m8 = tm): 5.21 (+1.16). Hoisting the three g_ix* index vectors out of
+    the rowmax8/rowsum8 calls: 6.49 (+0.26). One vrgather round instead of three: 6.02 (+0.36 per
+    round, i.e. ~165 ns per vrgather.vv on this core). A fused per-half max computed from the QK
+    accumulators inside a single qk_block_m32 asm (skip the separate 8-tile max pass for non-diagonal
+    key blocks) is bitwise and saved 0.00 ms: the cost is the horizontal reduction, not the S loads.
+    Change: rowmax8_s computes the per-row max with seven vfslide1down + masked vfmax steps (prefix max
+    within each 8-lane row) and one vrgather that broadcasts the col-0 lane; ix1/ix2/ix4/ixbc are loaded
+    once per attn_head_e. Max over the same finite values, so the output is bitwise identical to wave 38
+    (probe dump cmp at N=1024: equal; prefill logits maxdiff 0.0 at N=128/256/512/1024).
+    Measured (Qwen3-0.6B all-Q4_0, MAXT 2048, warm, independent processes through tlrun, load 5.5-6.6):
+      kernel 6.75 -> 6.10 ms/layer (-9.6%);
+      TTFT N=128/256/512/1024 114.3/220.3/445.6/947.6 -> 110.2/211.1/426.3/896.9 ms (-3.6/-4.2/-4.3/-5.3%),
+      attention phase 12.1/25.9/69.7/196.5 -> 11.5/23.6/62.1/171.4 ms (-5/-9/-11/-12.8%), qkv/ffn flat;
+      greedy 16 ids identical at all four lengths (ids 6551/6777/2613/311 starts).
+    Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 through tlrun);
+    attn engine N=128 rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393,216 (the wave-24/25/26/37 values).
+    Install: libime2bridge.so and libdense.so <- wave-39 builds; wave-38 kept as .w38keep.so.
+    libds7b.so stays at the wave-36 build (its DS-7B numbers were not re-validated this wave under a
+    load-12 board; the kernel change is bitwise, so it can be installed with the next DS change).
+    Dense smoke on the new libdense: qwen17 57 tokens prefill 276.9 ms, decode 53.24 ms/token, output
+    "The history of computing is a long story".
+    Floor note: <2 ms/layer stays out of reach. QK+PV are 1.59 ms at the vmadot issue floor (~3 ns per
+    instruction); after this wave the softmax is ~2.2 ms, pack_q/pack_k/pack_v 1.21, epilogue 0.63,
+    copykv 0.21. The remaining softmax cost is the P store and the per-key-block structure, not the ALU.
+    Bench: bench/w39_main.cpp (driver), bench/w39_ablate.py (regenerates the ablation variants).
