@@ -1241,3 +1241,39 @@ variant is the only lever left for the near-tie flips.
     through tlrun); attn engine N=128 rel 1.550e-04, TCM 393,216 B.
     Next: the five dense graphs are now level with the 0.6B/DS decode; the remaining dense prefill share
     is the FFN load path (qwen8 ffn 4.10-4.25 s of 5.1-5.3 s), the wave-27 wall.
+
+68. wave 38 (2026-12-13): prefill attention - 8-worker dense dispatch + 1 KB V copy.
+    Two changes. (a) dense_prefill.cpp called tl_prefill_attn_smt (one 4-core stream) whenever
+    attn_qs == 1. pick_attn_qs returns 1 for every NKV=8 graph, so qwen17/qwen4/qwen8/llama3b ran
+    the blocked prefill attention on 4 workers while their qkv/FFN phases already used both streams;
+    the 0.6B engine (qwen_graph.cpp) has always used tl_prefill_attn_smt2 in that case. The dispatch
+    now calls tl_prefill_attn_smt2 (one KV head per worker, global task step 8) when the second
+    stream exists; qs > 1 (qwen25_3b) is unchanged. (b) prefill_attn_smt.cpp replaced the
+    per-(qblock, key block) 16 KB V TCM staging memcpy with 16 x 1 KB e8m8 vector copies (2.67x on
+    that loop: 0.551 -> 0.206 ms per layer in the 1-worker microbench; 1 KB is the widest e8m8 op
+    at VLEN=1024).
+    Measured (independent processes through tlrun, warm; base = the same tree without both changes):
+      qwen17 N=951: attention 352.2/353.9 -> 187.1/187.1 ms, TTFT 2389/2457 -> 2228/2272 ms
+        (-7.7%), qkv and ffn phases flat; 16 greedy ids identical.
+      qwen4 N=521: attention 371.5 -> 193.1 ms, TTFT 3034 -> 2847 ms (-6.2%), ids identical.
+      Qwen3-0.6B N=1024: attention 201.9/201.8 -> 195.5/189.6 ms, TTFT 934/938 -> 929/921 ms
+        (-1.2%); prefill logits and post-decode logits bitwise 0.0 vs base.
+    Kernel phase probe (bench/w38_phase.cpp, 1 A100 worker, N=1024): 7.41 -> 7.05 ms/layer; base
+      split pack_k 0.38, pack_v 0.25, pack_q 0.58, copykv 0.63, qk 0.82, softmax 3.14, pv 0.77,
+      epilogue 0.63 ms.
+    Ablations (bitwise, slower, kept out of the tree): the 8 S tiles held in registers across
+      mask/max/exp 7.41 -> 8.40 ms/layer (register spill); PV reading V straight from L2 with no TCM
+      copy 7.50 (pv 0.77 -> 1.43); scalar pack_q 1.00x and scalar pack_k 0.01x (19.2 ms, a 16 KB
+      store-stride pathology); epilogue scalar/m2/row-major variants 0.63 -> 0.63/1.07/0.72 ms.
+      pack_q (0.58) and pack_k (0.38) are bound by 16-byte-unit memory-op issue, not by the vector
+      op itself.
+    Build: the wave-36 g++ line (5 TUs + objs; libdense: five graph TUs + dense_prefill.cpp +
+      prefill_attn_smt.cpp), -o libime2bridge.w38.so / libdense.w38.so, 31/36 s.
+    Install: libime2bridge.so and libdense.so <- wave-38; pre-wave binaries kept as
+      libime2bridge.w38base.so / libdense.w38base.so (md5 of the former equals the wave-36 build, so
+      the rollback is exact).
+    Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 through
+      tlrun); attn engine N=128 rel 1.550e-04, N=1024 (w38 library) rel 1.744e-04, TCM 393,216.
+    Next: check qwen8/llama3b with the same dispatch (same code path, not re-measured); the
+      remaining prefill attention share is softmax (3.14 of 7.05 ms/layer) and the pack loops, both
+      at the 16-byte-op / vector-issue floor of this core.

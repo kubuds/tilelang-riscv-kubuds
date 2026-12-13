@@ -36,6 +36,8 @@
 
 extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K, const void * V,
                                    float * O, int N, int NH, int nkvg, long orow, long ohead);
+extern "C" int tl_prefill_attn_smt2(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                    float * O, int N, int NH, int nkvg, long orow, long ohead);
 extern "C" int tl_prefill_attn_smt_qs(void * stream, const void * Q, const void * K, const void * V,
                                       float * O, int N, int NH, int nkvg, long orow, long ohead,
                                       int qs);
@@ -422,12 +424,19 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         struct timespec ta0, ta1;
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc;
+        // wave 38: with one task per KV head (qs == 1) the two 4-core streams still
+        // apply - one KV head per worker, the same split tl_prefill_attn_smt2 uses
+        // in the 0.6B engine (wave 18). The single-stream call here halved the
+        // dense attention throughput on every NKV=8 graph.
         if (attn_qs > 1 && st2)
             arc = tl_prefill_attn_smt2_qs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, nh, nh / nkv,
                                           (long)nh * hd, (long)hd, attn_qs);
         else if (attn_qs > 1)
             arc = tl_prefill_attn_smt_qs(st, g_qh, g_kh, g_vh, g_pa, npad, nh, nh / nkv,
                                          (long)nh * hd, (long)hd, attn_qs);
+        else if (st2)
+            arc = tl_prefill_attn_smt2(st, st2, g_qh, g_kh, g_vh, g_pa, npad, nh, nh / nkv,
+                                       (long)nh * hd, (long)hd);
         else
             arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, nh, nh / nkv,
                                       (long)nh * hd, (long)hd);

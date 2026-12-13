@@ -388,7 +388,14 @@ const int nqb = N / BM64E;
         pack_q64_e(a.Q, N, h, q0, w.qp);
         for (int kb = 0; kb < nkb; kb++) {
             const f16 *kbase = w.kp + (size_t)kb * 8 * 64;
-            memcpy(w.vtcm, w.vt + (size_t)kb * 8 * 16 * 64, (size_t)8 * 16 * 64 * 2);
+            {   // wave 38: 1 KB vector copy (e8m8) instead of glibc memcpy; 2.7x on this loop.
+                const uint8_t *cs = (const uint8_t *)(w.vt + (size_t)kb * 8 * 16 * 64);
+                uint8_t *cd = (uint8_t *)w.vtcm;
+                for (int off = 0; off < 8 * 16 * 64 * 2; off += 1024) {
+                    size_t cvl = __riscv_vsetvl_e8m8(1024);
+                    __riscv_vse8_v_u8m8(cd + off, __riscv_vle8_v_u8m8(cs + off, cvl), cvl);
+                }
+            }
             for (int g = 0; g < BM64E / 32; g++) {
                 const int r0 = q0 + g * 32;
                 if (kb * BN > r0 + 31) continue;
