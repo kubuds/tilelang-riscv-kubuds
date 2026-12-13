@@ -55,6 +55,7 @@ struct Args {
     const float * nf, * cosT, * sinT;
     const void * lm;
     float * x, * KC, * VC, * logits;
+    _Float16 * KC16, * VC16;   // wave 37: mirror supplied by the decode graph
     int pos, maxT;
     int hid, nh, nkv, hd, ff, nl, vocab;
     int bias;   // 1 = add per-head q/k/v bias
@@ -133,6 +134,7 @@ static float * g_g4 = nullptr, * g_u4 = nullptr;
 static float * g_at4 = nullptr;
 static float * g_pa = nullptr;
 static _Float16 * g_qh = nullptr, * g_kh = nullptr, * g_vh = nullptr;
+static _Float16 * g_kc16 = nullptr, * g_vc16 = nullptr;   // wave 37 mirror (per-graph, from the decode TU)
 static uint8_t * g_qa = nullptr;
 static size_t g_qa_bytes = 0;
 static size_t g_cap_xn = 0, g_cap_xs = 0, g_cap_q4 = 0, g_cap_k4 = 0, g_cap_v4 = 0;
@@ -183,6 +185,7 @@ extern "C" void dense_prefill_set_dims(int hid, int nh, int nkv, int ff, int nl,
     dpf::g_ff = ff; dpf::g_nl = nl; dpf::g_vocab = vocab;
 }
 extern "C" void dense_prefill_set_flags(int flags) { dpf::g_flags = flags; }
+extern "C" void dense_prefill_set_kv16(void * k, void * v) { dpf::g_kc16 = (_Float16 *)k; dpf::g_vc16 = (_Float16 *)v; }
 extern "C" void dense_prefill_set_blk(int mode) { dpf::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
 extern "C" void dense_prefill_set_attn_qs(int qs) { dpf::g_attn_qs = qs > 0 ? qs : -1; }
 extern "C" int dense_prefill_get_attn_qs() { return dpf::g_attn_qs_used; }
@@ -251,6 +254,9 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     a.logits = (float *)ptrs[pi++];
     a.pos = n - 1;
     a.maxT = maxT;
+#ifndef TL_KV16_OFF
+    a.KC16 = g_kc16; a.VC16 = g_vc16;
+#endif
     a.hid = hid; a.nh = nh; a.nkv = nkv; a.hd = hd; a.ff = ff; a.nl = nl; a.vocab = vocab;
     a.bias = bias;
 
@@ -363,17 +369,28 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                         float * vc = a->VC + (((size_t)l * nkv + h) * a->maxT + i) * hd;
                         _Float16 * ko = pkh + ((size_t)h * npad + i) * hd;
                         _Float16 * vo = pvh + ((size_t)h * npad + i) * hd;
+                        _Float16 * kc16 = a->KC16 ? a->KC16 + (((size_t)l * nkv + h) * a->maxT + i) * hd : nullptr;
+                        _Float16 * vc16 = a->VC16 ? a->VC16 + (((size_t)l * nkv + h) * a->maxT + i) * hd : nullptr;
                         if (a->bias) {
                             add_bias1(kv, a->bk[l] + (size_t)h * hd, hd);
                             add_bias1(vv, a->bv[l] + (size_t)h * hd, hd);
                             rope_v(kv, hd, i, a->cosT, a->sinT);
-                            memcpy(kc, kv, hd * sizeof(float));
-                            f32_to_f16_v(ko, kv, hd);
+                            if (kc16) {
+                                f32_to_f16_v(ko, kv, hd, kc16);
+                            } else {
+                                memcpy(kc, kv, hd * sizeof(float));
+                                f32_to_f16_v(ko, kv, hd);
+                            }
                         } else {
-                            qk_head_hd(kv, a->kn[l], a->cosT, a->sinT, i, hd, ko, kc);
+                            qk_head_hd(kv, a->kn[l], a->cosT, a->sinT, i, hd, ko, kc16 ? nullptr : kc);
+                            if (kc16) memcpy(kc16, ko, hd * sizeof(_Float16));
                         }
-                        memcpy(vc, vv, hd * sizeof(float));
-                        f32_to_f16_v(vo, vv, hd);
+                        if (vc16) {
+                            f32_to_f16_v(vo, vv, hd, vc16);
+                        } else {
+                            memcpy(vc, vv, hd * sizeof(float));
+                            f32_to_f16_v(vo, vv, hd);
+                        }
                     }
                 }
                 t1 = now_ms();

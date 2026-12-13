@@ -149,6 +149,15 @@ def main():
         pff(2)
         if a.qs:
             pqs(a.qs)
+        kvp = getattr(lib, a.func.replace("_graph_fwd", "_kv16_prepare"), None)
+        kvs = getattr(lib, "dense_prefill_set_kv16", None)
+        if kvp is not None and kvs is not None:
+            kvp.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p)]
+            kvp.restype = ctypes.c_int
+            kvs.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            kk, vv = ctypes.c_void_p(), ctypes.c_void_p()
+            if kvp(MAXT, ctypes.byref(kk), ctypes.byref(vv)) == 0:
+                kvs(kk, vv)
         rc = pf(strm_fn(), arr, xb.ctypes.data, len(ids), MAXT)
         assert rc == 0, ("dense prefill rc", rc)
     else:

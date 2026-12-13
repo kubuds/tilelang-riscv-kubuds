@@ -1209,3 +1209,35 @@ variant is the only lever left for the near-tie flips.
     Install: libime2bridge.so and libds7b.so <- wave-36 builds; wave-35/32 binaries kept as
     libime2bridge.w36base.so and libds7b.w36base.so, OFF controls as .w36off.so.
     Next: port the same mirror + vector exp to the five libdense graphs and dense_prefill.
+
+67. wave 37 (2026-12-13): fp16 KV mirror + vector exp in the five libdense decode graphs and dense_prefill.
+    Same port as waves 35/36 (0.6B, DS), now for qwen17/qwen4/qwen8/qwen25_3b/llama3b_graph.cpp and
+    dense_prefill.cpp. Each graph keeps an internal fp16 K/V mirror ([NL][NKV][MAXT][HD]) allocated on the
+    first call; the decode append writes it beside the fp32 cache (kept; TL_KV16_DROP32 removes it and is
+    not faster, so it stays off), the decode QK/PV loads are e16m2 + vfwcvt.f.f.v and the softmax exp uses
+    the prefill 2^f polynomial. dense_prefill.cpp gained dense_prefill_set_kv16() and one <graph>_kv16_prepare()
+    hook per graph (five symbols in libdense.so): the blocked prefill writes the mirror through the second
+    destination of f32_to_f16_v and skips the fp32 KC/VC stores, so decode continues at pos=n on the fp16
+    cache. Both CLIs call the hook only if the library exports it, so the same CLI drives old and new
+    libraries. -DTL_KV16_OFF reproduces wave 34 (libdense.w37off.so).
+    Correctness (independent processes through tlrun): 16 greedy ids identical old->new on all five at
+    N=131 (qwen17/qwen4/qwen8/qwen25 fox prompt; llama raw at N=132) and 32/32 identical on the timing
+    runs at N=521-951; prefill logits bitwise 0.0 (the prefill attention reads its fp16 staging, not the
+    cache); post-decode logits maxdiff qwen17 0.263, qwen4 0.187, qwen8 0.412, qwen25 0.314, llama 0.118
+    with equal argmax every step. w37 vs w37n (-DTL_KV16_DROP32) is bitwise 0.0, so the fp32 append stores
+    do not affect the mirror path.
+    Measured (warm, independent processes, tlrun, load 3.9-4.7; decode phase after the prompt):
+      decode ms/token fp32 -> fp16+vexp:
+        qwen17 N=951 69.90 -> 61.21 (1.14x, 14.3 -> 16.3 tok/s), blocked-prefill arm 70.18 -> 61.28;
+        qwen4 N=521 140.76 -> 131.29 (1.07x); qwen8 N=521 236.06 -> 228.76 (1.03x);
+        qwen25 N=521 104.21 -> 99.88 (1.04x); llama N=522 107.61 -> 101.07 (1.06x);
+        qwen17 N=131 54.77 -> 53.94 (1.02x).
+      prefill: qwen17 blocked TTFT N=951 2378.7 -> 2372.9 ms (neutral); token-by-token N=951
+        57843 -> 54225 ms (1.07x, the fp32 KV read also halves in the loop); qwen4 2944 -> 3031 (within
+        the +/-3 percent run-to-run spread), qwen8 5359 -> 5255, qwen25 2372 -> 2272, llama 2467 -> 2451 ms.
+      w37n (fp32 append stores dropped): qwen17 N=951 61.34 ms/token, no gain over w37 -> install w37.
+    Install: libdense.so <- wave-37 build; wave-34 binary kept as libdense.w34.so; w37off and w37n kept
+    as A/B controls. Regression: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1
+    through tlrun); attn engine N=128 rel 1.550e-04, TCM 393,216 B.
+    Next: the five dense graphs are now level with the 0.6B/DS decode; the remaining dense prefill share
+    is the FFN load path (qwen8 ffn 4.10-4.25 s of 5.1-5.3 s), the wave-27 wall.
