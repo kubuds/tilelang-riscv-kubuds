@@ -25,8 +25,28 @@ struct Args {
     const float * nf, * cosT, * sinT;
     const void * lm;
     float * x, * KC, * VC, * logits;
+    _Float16 * KC16, * VC16;   // wave 35: fp16 mirror read by the decode attention
     int pos, maxT;
 };
+
+// wave 35: vector exp for the decode softmax (same degree-5 2^f polynomial as
+// the prefill attention kernel; expf's scalar loop cost ~1.5 ms/token at
+// pos=1024 across 28 layers).
+static inline vfloat32m4_t vexp32(vfloat32m4_t x, size_t vl) {
+    vfloat32m4_t z = __riscv_vfmul_vf_f32m4(x, 1.4426950408889634f, vl);
+    z = __riscv_vfmax_vf_f32m4(z, -126.0f, vl);
+    vint32m4_t ni = __riscv_vfcvt_x_f_v_i32m4(z, vl);
+    vfloat32m4_t n = __riscv_vfcvt_f_x_v_f32m4(ni, vl);
+    vfloat32m4_t f = __riscv_vfsub_vv_f32m4(z, n, vl);
+    vfloat32m4_t p = __riscv_vfmv_v_f_f32m4(0.0013333558f, vl);
+    p = __riscv_vfmadd_vv_f32m4(p, f, __riscv_vfmv_v_f_f32m4(0.0096181291f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m4(p, f, __riscv_vfmv_v_f_f32m4(0.0555041087f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m4(p, f, __riscv_vfmv_v_f_f32m4(0.2402265070f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m4(p, f, __riscv_vfmv_v_f_f32m4(0.6931471806f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m4(p, f, __riscv_vfmv_v_f_f32m4(1.0f, vl), vl);
+    vint32m4_t e = __riscv_vsll_vx_i32m4(__riscv_vadd_vx_i32m4(ni, 127, vl), 23, vl);
+    return __riscv_vfmul_vv_f32m4(p, __riscv_vreinterpret_v_i32m4_f32m4(e), vl);
+}
 
 static inline void rmsnorm(const float * x, const float * w, float * y, int n, float eps) {
     float s = 0.0f;
@@ -119,12 +139,15 @@ static inline void rope_v(float * v, int hd, int pos, const float * cosT, const 
         d += (int)vl;
     }
 }
-static inline void f32_to_f16_v(_Float16 * __restrict d, const float * __restrict s, int n) {
+static inline void f32_to_f16_v(_Float16 * __restrict d, const float * __restrict s, int n,
+                                _Float16 * __restrict d2 = nullptr) {
     int i = 0;
     while (i < n) {
         size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
         vfloat32m4_t v = __riscv_vle32_v_f32m4(s + i, vl);
-        __riscv_vse16_v_f16m2(d + i, __riscv_vfncvt_f_f_w_f16m2(v, vl), vl);
+        vfloat16m2_t h = __riscv_vfncvt_f_f_w_f16m2(v, vl);
+        __riscv_vse16_v_f16m2(d + i, h, vl);
+        if (d2) __riscv_vse16_v_f16m2(d2 + i, h, vl);
         i += (int)vl;
     }
 }
@@ -137,7 +160,8 @@ static inline void f32_to_f16_v(_Float16 * __restrict d, const float * __restric
 // same order as rmsnorm_v + rope_v + f32_to_f16_v, so the bytes are identical.
 static inline void qk_head_2pass(const float * __restrict x, const float * __restrict w,
                                  const float * __restrict cosT, const float * __restrict sinT,
-                                 int pos, _Float16 * __restrict out16, float * __restrict out32) {
+                                 int pos, _Float16 * __restrict out16, float * __restrict out32,
+                                 _Float16 * __restrict out16b = nullptr) {
     const int half = HD / 2;
     vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, 32);
     int i = 0;
@@ -169,8 +193,14 @@ static inline void qk_head_2pass(const float * __restrict x, const float * __res
             __riscv_vse32_v_f32m4(out32 + d, oa, vl);
             __riscv_vse32_v_f32m4(out32 + half + d, ob, vl);
         }
-        __riscv_vse16_v_f16m2(out16 + d, __riscv_vfncvt_f_f_w_f16m2(oa, vl), vl);
-        __riscv_vse16_v_f16m2(out16 + half + d, __riscv_vfncvt_f_f_w_f16m2(ob, vl), vl);
+        vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vl);
+        vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vl);
+        __riscv_vse16_v_f16m2(out16 + d, oa16, vl);
+        __riscv_vse16_v_f16m2(out16 + half + d, ob16, vl);
+        if (out16b) {
+            __riscv_vse16_v_f16m2(out16b + d, oa16, vl);
+            __riscv_vse16_v_f16m2(out16b + half + d, ob16, vl);
+        }
         d += (int)vl;
     }
 }
@@ -610,6 +640,29 @@ static spert::Stream * get_stream2() {
     return st2->valid() ? st2 : nullptr;
 }
 
+#ifndef TL_KV16_OFF
+// wave 35: fp16 KV mirror. The decode attention is load-path bound (wave 31:
+// ~19 of 38 ms at pos=1024 reading 235 MB of fp32 KV at 12 GB/s); an fp16 copy
+// halves the bytes on the m4 loads and is written once per KV append. The fp32
+// cache is kept for the BLAS prefill fallback only and the fp16 prefill
+// staging path is unchanged.
+static _Float16 * g_kc16 = nullptr, * g_vc16 = nullptr;
+static size_t g_kv16_cap = 0;
+static int ensure_kv16(int maxT) {
+    const size_t need = (size_t)NL * NKV * maxT * HD;
+    if (need > g_kv16_cap) {
+        free(g_kc16); free(g_vc16);
+        g_kc16 = (_Float16 *)aligned_alloc(64, need * sizeof(_Float16));
+        g_vc16 = (_Float16 *)aligned_alloc(64, need * sizeof(_Float16));
+        if (!g_kc16 || !g_vc16) { g_kv16_cap = 0; return -1; }
+        memset(g_kc16, 0, need * sizeof(_Float16));
+        memset(g_vc16, 0, need * sizeof(_Float16));
+        g_kv16_cap = need;
+    }
+    return 0;
+}
+#endif
+
 }  // namespace qg
 
 extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
@@ -635,6 +688,10 @@ extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
     a.logits = (float *)ptrs[pi++];
     a.pos = pos;
     a.maxT = maxT;
+#ifndef TL_KV16_OFF
+    if (ensure_kv16(maxT) != 0) return -1;
+    a.KC16 = g_kc16; a.VC16 = g_vc16;
+#endif
 
     spert::Stream * st = get_stream();
     if (!st) return -1;
@@ -680,6 +737,10 @@ extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
                     rope(g_k + h * HD, HD, a->pos, a->cosT, a->sinT);
                     memcpy(a->KC + (((size_t)l * NKV + h) * a->maxT + a->pos) * HD, g_k + h * HD, HD * sizeof(float));
                     memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + a->pos) * HD, g_v + h * HD, HD * sizeof(float));
+#ifndef TL_KV16_OFF
+                    f32_to_f16_v(a->KC16 + (((size_t)l * NKV + h) * a->maxT + a->pos) * HD, g_k + h * HD, HD);
+                    f32_to_f16_v(a->VC16 + (((size_t)l * NKV + h) * a->maxT + a->pos) * HD, g_v + h * HD, HD);
+#endif
                 }
                 ctx->sync();
                 // 3. attention, 4 heads per worker (wave 31: RVV m4 over HD=128)
@@ -687,16 +748,26 @@ extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
                 for (int h = ith; h < NH; h += 4) {
                     const float * qh = g_q + h * HD;
                     const int kvh = h * NKV / NH;
+#ifndef TL_KV16_OFF
+                    const _Float16 * kh16 = a->KC16 + ((size_t)l * NKV + kvh) * a->maxT * HD;
+                    const _Float16 * vh16 = a->VC16 + ((size_t)l * NKV + kvh) * a->maxT * HD;
+                    const size_t vl16 = __riscv_vsetvl_e16m2((size_t)HD);
+#define LOADK(t) __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(kh16 + (size_t)(t) * HD, vl16), vl16)
+#define LOADV(t) __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(vh16 + (size_t)(t) * HD, vl16), vl16)
+#else
                     const float * kh = a->KC + ((size_t)l * NKV + kvh) * a->maxT * HD;
                     const float * vh = a->VC + ((size_t)l * NKV + kvh) * a->maxT * HD;
+#define LOADK(t) __riscv_vle32_v_f32m4(kh + (size_t)(t) * HD, vla)
+#define LOADV(t) __riscv_vle32_v_f32m4(vh + (size_t)(t) * HD, vla)
+#endif
                     float * sc = g_sc[ith];
                     float mx = -1e30f;
                     vfloat32m4_t qv = __riscv_vle32_v_f32m4(qh, vla);
                     vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
                     int t = 0;
                     for (; t + 1 <= a->pos; t += 2) {
-                        vfloat32m4_t k0 = __riscv_vle32_v_f32m4(kh + (size_t)t * HD, vla);
-                        vfloat32m4_t k1 = __riscv_vle32_v_f32m4(kh + (size_t)(t + 1) * HD, vla);
+                        vfloat32m4_t k0 = LOADK(t);
+                        vfloat32m4_t k1 = LOADK(t + 1);
                         vfloat32m4_t p0 = __riscv_vfmul_vv_f32m4(qv, k0, vla);
                         vfloat32m4_t p1 = __riscv_vfmul_vv_f32m4(qv, k1, vla);
                         float s0 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(p0, seed, vla));
@@ -707,27 +778,41 @@ extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
                         if (sc[t + 1] > mx) mx = sc[t + 1];
                     }
                     for (; t <= a->pos; ++t) {
-                        vfloat32m4_t kv = __riscv_vle32_v_f32m4(kh + (size_t)t * HD, vla);
+                        vfloat32m4_t kv = LOADK(t);
                         vfloat32m4_t pr = __riscv_vfmul_vv_f32m4(qv, kv, vla);
                         float s = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(pr, seed, vla));
                         sc[t] = s * 0.08838834764831845f;
                         if (sc[t] > mx) mx = sc[t];
                     }
+#ifndef TL_KV16_OFF
+                    vfloat32m1_t vsum = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
+                    for (int t2 = 0; t2 <= a->pos; t2 += 128) {
+                        size_t vlx = __riscv_vsetvl_e32m4((size_t)(a->pos + 1 - t2));
+                        vfloat32m4_t x = __riscv_vle32_v_f32m4(sc + t2, vlx);
+                        vfloat32m4_t e = vexp32(__riscv_vfsub_vf_f32m4(x, mx, vlx), vlx);
+                        __riscv_vse32_v_f32m4(sc + t2, e, vlx);
+                        vsum = __riscv_vfredusum_vs_f32m4_f32m1(e, vsum, vlx);
+                    }
+                    float sum = __riscv_vfmv_f_s_f32m1_f32(vsum);
+#else
                     float sum = 0.0f;
                     for (int t2 = 0; t2 <= a->pos; ++t2) { sc[t2] = expf(sc[t2] - mx); sum += sc[t2]; }
+#endif
                     float inv = 1.0f / sum;
                     vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vla);
                     int u = 0;
                     for (; u + 1 <= a->pos; u += 2) {
                         float w0 = sc[u] * inv, w1 = sc[u + 1] * inv;
-                        acc = __riscv_vfmacc_vf_f32m4(acc, w0, __riscv_vle32_v_f32m4(vh + (size_t)u * HD, vla), vla);
-                        acc = __riscv_vfmacc_vf_f32m4(acc, w1, __riscv_vle32_v_f32m4(vh + (size_t)(u + 1) * HD, vla), vla);
+                        acc = __riscv_vfmacc_vf_f32m4(acc, w0, LOADV(u), vla);
+                        acc = __riscv_vfmacc_vf_f32m4(acc, w1, LOADV(u + 1), vla);
                     }
                     for (; u <= a->pos; ++u) {
                         float w = sc[u] * inv;
-                        acc = __riscv_vfmacc_vf_f32m4(acc, w, __riscv_vle32_v_f32m4(vh + (size_t)u * HD, vla), vla);
+                        acc = __riscv_vfmacc_vf_f32m4(acc, w, LOADV(u), vla);
                     }
                     __riscv_vse32_v_f32m4(g_att + h * HD, acc, vla);
+#undef LOADK
+#undef LOADV
                 }
                 ctx->sync();
                 // 4. o_proj + residual
@@ -895,6 +980,10 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     a.logits = (float *)ptrs[pi++];
     a.pos = n - 1;
     a.maxT = maxT;
+#ifndef TL_KV16_OFF
+    if (ensure_kv16(maxT) != 0) return -1;
+    a.KC16 = g_kc16; a.VC16 = g_vc16;
+#endif
 
     spert::Stream * st = get_stream();
     if (!st) return -1;
@@ -1016,11 +1105,23 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         // wave 30: K runs the two-pass head stage straight into
                         // the fp32 cache and the fp16 copy; V keeps memcpy+f16
                         // (the fused V copy measured 0.72x).
+#ifdef TL_KV16_OFF
                         qk_head_2pass(kv, a->kn[l], a->cosT, a->sinT, i,
                                       pkh + ((size_t)h * npad + i) * HD,
                                       a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD);
                         memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD, vv, HD * sizeof(float));
                         f32_to_f16_v(pvh + ((size_t)h * npad + i) * HD, vv, HD);
+#else
+                        float * kc32 = (g_attn_mode == 0)
+                            ? a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD : nullptr;
+                        _Float16 * k16 = a->KC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD;
+                        _Float16 * v16 = a->VC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD;
+                        qk_head_2pass(kv, a->kn[l], a->cosT, a->sinT, i,
+                                      pkh + ((size_t)h * npad + i) * HD, kc32, k16);
+                        if (g_attn_mode == 0)
+                            memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD, vv, HD * sizeof(float));
+                        f32_to_f16_v(pvh + ((size_t)h * npad + i) * HD, vv, HD, v16);
+#endif
                     }
                 }
                 t1 = now_ms();
