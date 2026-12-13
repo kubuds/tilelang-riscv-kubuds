@@ -27,7 +27,8 @@
 #include <algorithm>
 #include <riscv_vector.h>
 
-extern "C" void * ds1b_stream();   // ds1b_graph.cpp: shared 4-core stream
+extern "C" void * ds1b_stream();
+extern "C" int ds1b_kv16_prepare(int maxT, void ** k, void ** v);   // fp16 KV mirror shared with the decode graph
 extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K, const void * V,
                                    float * O, int N, int NH, int nkvg, long orow, long ohead);
 extern "C" int tl_prefill_attn_smt_qs(void * stream, const void * Q, const void * K, const void * V,
@@ -46,6 +47,7 @@ struct Args {
     const float * nf, * cosT, * sinT;
     const void * lm;
     float * x, * KC, * VC, * logits;
+    _Float16 * KC16, * VC16;   // wave 36: fp16 mirror also read by the decode graph
     int pos, maxT;
 };
 
@@ -162,6 +164,10 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     a.logits = (float *)ptrs[pi++];
     a.pos = n - 1;
     a.maxT = maxT;
+    a.KC16 = nullptr; a.VC16 = nullptr;
+#ifndef TL_KV16_OFF
+    if (ds1b_kv16_prepare(maxT, (void **)&a.KC16, (void **)&a.VC16) != 0) return -1;
+#endif
 
     spert::Stream * st = (spert::Stream *)ds1b_stream();
     if (!st) return -1;
@@ -269,10 +275,17 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         add_bias1(kv, a->bk[l] + (size_t)h * HD, HD);
                         add_bias1(vv, a->bv[l] + (size_t)h * HD, HD);
                         rope_v(kv, HD, i, a->cosT, a->sinT);
+#ifdef TL_KV16_OFF
                         memcpy(a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD, kv, HD * sizeof(float));
                         memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD, vv, HD * sizeof(float));
                         f32_to_f16_v(pkh + ((size_t)h * npad + i) * HD, kv, HD);
                         f32_to_f16_v(pvh + ((size_t)h * npad + i) * HD, vv, HD);
+#else
+                        f32_to_f16_v(pkh + ((size_t)h * npad + i) * HD, kv, HD,
+                                     a->KC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD);
+                        f32_to_f16_v(pvh + ((size_t)h * npad + i) * HD, vv, HD,
+                                     a->VC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD);
+#endif
                     }
                 }
                 t1 = now_ms();

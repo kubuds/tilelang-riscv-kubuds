@@ -76,12 +76,15 @@ static inline void rope_v(float * v, int hd, int pos, const float * cosT, const 
         d += (int)vl;
     }
 }
-static inline void f32_to_f16_v(_Float16 * __restrict d, const float * __restrict s, int n) {
+static inline void f32_to_f16_v(_Float16 * __restrict d, const float * __restrict s, int n,
+                                _Float16 * __restrict d2 = nullptr) {
     int i = 0;
     while (i < n) {
         size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
         vfloat32m4_t v = __riscv_vle32_v_f32m4(s + i, vl);
-        __riscv_vse16_v_f16m2(d + i, __riscv_vfncvt_f_f_w_f16m2(v, vl), vl);
+        vfloat16m2_t h = __riscv_vfncvt_f_f_w_f16m2(v, vl);
+        __riscv_vse16_v_f16m2(d + i, h, vl);
+        if (d2) __riscv_vse16_v_f16m2(d2 + i, h, vl);
         i += (int)vl;
     }
 }
