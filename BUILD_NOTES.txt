@@ -1350,3 +1350,34 @@ variant is the only lever left for the near-tie flips.
       on the board are the rejected NR build; the installed libraries are unchanged (wave 39).
     Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 through tlrun). The
       tree is identical to the wave-39 commit apart from this note and the probe sources.
+
+71. wave 41 (2026-12-14): f16 gate/up staging in the 0.6B prefill FFN (TTFT -3.5 percent, numeric).
+    Goal: wave 40 left every staging function at the vector-issue floor and the m16 GEMM at the vmadot
+    floor, so the only remaining lever was fewer staging bytes; wave 40 handed off f32 -> f16 gate/up
+    staging with a numerical evaluation.  The gate+up GEMM stores 2 x 196 KB f32 per 16-token block and
+    the fused silu reads both, 786 KB per block of staging traffic.
+    Implementation: the new m16_gemm_x16 shares the M16M_BODY main loop with the f32 kernel and narrows
+    each 8x8 f32 m2 accumulator with one vfncvt.f.f.w (64 halfs, lane = row*8 + col) into eight 16-byte
+    row chunks; silu_qpack16_f16 reads f16 and widens with vfwcvt.f.f.v into the f32 arithmetic verbatim,
+    so the only numerical change is the f16 rounding of the gate/up store.  Knob TL_PREFILL_GF16
+    (default 1), setter qwen_prefill_set_gf16; buffers g_g16/g_u16 = 8 x 16 x FF halfs.
+    Trap that cost this wave: vslidedown.vi only encodes 0..31 and a chained slidedown (shift by 8, then
+    shift the result again) is invalid because lanes >= vl of the destination are tail-agnostic - this
+    core fills them with all-ones, i.e. f16 NaN.  Rows 2-7 read NaN, the engine produced nondeterministic
+    logits (repeat maxdiff 16-21) and the first token changed.  Fixed with vslidedown.vx from the source
+    register with t3 = 8, 16, ..., 56.  Isolated layout probe: bench/w41_epi.cpp (fills v16-v31 from
+    memory, runs the conversion + stores, dumps the 16x96 tile).
+    Measured (independent processes, tlrun, warm, load 3.4-4.3; control = same library with
+    TL_PREFILL_GF16=0, which is bitwise equal to wave 39 at all four lengths):
+      TTFT N=128/256/512/1024 = 107.6/208.9/421.1/892.5 -> 104.3/202.8/406.6/861.1 ms (-3.1/-2.9/-3.4/-3.5
+      percent).  Phase at N=1024: gate+up 219.7 -> 187.0 ms (-14.9 percent), silu 81.1 -> 80.9 (flat: the
+      silu is vector-issue bound, not read bound), down 88.6 -> 86.4, o_proj 64.0 -> 62.7.  A third run of
+      the installed default gave 869.0/873.3 ms; the previous install measured 908.8 in the same slot
+      (run-to-run session drift is about 16 ms, so the same-process control is the number to quote).
+    Correctness: GF16=0 is bitwise equal to wave 39 (logits maxdiff 0.0, 16 greedy ids equal at all four
+    lengths).  GF16=1: logits maxdiff 0.53-0.79 (rel 2.0-3.6 percent), argmax equal at all four lengths,
+    greedy 16 ids equal at 128/512/1024; at N=256 step 3 flips one token whose top-2 gap is 0.241 (old)
+    / 0.055 (new).  Decode is untouched (the staging is prefill-only).
+    Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 via tlrun); ds1b
+    smoke N=128 286.9 ms (qkv 23.5 attn 10.3 ffn 218.3, silu 20.8).
+    Installed: libime2bridge.so <- w41 (default GF16=1); rollback libime2bridge.w41base.so (md5 = wave 39).

@@ -217,6 +217,7 @@ static float g_xs[8][16][HID];                 // per-worker 16 input rows (m16 
 static float g_q4[8][16 * NH * HD], g_k4[8][16 * NKV * HD], g_v4[8][16 * NKV * HD];
 static float g_o4[8][16 * HID], g_d4[8][16 * HID];
 static float g_g4[8][16 * FF], g_u4[8][16 * FF];
+static _Float16 g_g16[8][16 * FF], g_u16[8][16 * FF];   // wave 41: f16 gate/up staging
 static float g_at4[8][16 * NH * HD];          // tail staging for att rows
 alignas(64) static uint8_t g_a16[8][(FF / 32) * 1024 + 4096];    // per-worker packed m16 A (96 KB max)
 static uint8_t * g_qa = nullptr;
@@ -346,6 +347,57 @@ static inline void m16_qpack_group(const int8_t * tmp, const float * sc, uint8_t
     }
 }
 
+// wave 41: silu + A16 pack reading f16 gate/up staging.  The arithmetic is the
+// f32 path verbatim (f16 -> f32 widening is exact), so the only numerical
+// change vs wave 39 is the f16 rounding in the GEMM epilogue.
+static void silu_qpack16_f16(const _Float16 * g, const _Float16 * u, int K, uint8_t * out) {
+    const int ng = K / 128;
+    int8_t tmp[16 * 128] __attribute__((aligned(64)));
+    float row[128] __attribute__((aligned(64)));
+    const float L2E = 1.4426950408889634f, LN2 = 0.6931471805599453f;
+    for (int gi = 0; gi < ng; ++gi) {
+        uint8_t * gb = out + (size_t)gi * 2304;
+        float sc[16];
+        for (int r = 0; r < 16; ++r) {
+            const _Float16 * gr = g + (size_t)r * K + (size_t)gi * 128;
+            const _Float16 * ur = u + (size_t)r * K + (size_t)gi * 128;
+            int i = 0;
+            while (i < 128) {
+                size_t vl = __riscv_vsetvl_e16m2((size_t)(128 - i));
+                vfloat32m4_t x = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(gr + i, vl), vl);
+                vfloat32m4_t uu = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(ur + i, vl), vl);
+                vfloat32m4_t t = __riscv_vfneg_v_f32m4(x, vl);
+                vfloat32m4_t kl = __riscv_vfmul_vf_f32m4(t, L2E, vl);
+                kl = __riscv_vfmax_vf_f32m4(kl, -126.0f, vl);
+                kl = __riscv_vfmin_vf_f32m4(kl, 126.0f, vl);
+                vint32m4_t ki = __riscv_vfcvt_x_f_v_i32m4(kl, vl);
+                vfloat32m4_t kf = __riscv_vfcvt_f_x_v_f32m4(ki, vl);
+                vfloat32m4_t rr = __riscv_vfsub_vv_f32m4(t, __riscv_vfmul_vf_f32m4(kf, LN2, vl), vl);
+                vfloat32m4_t p = __riscv_vfmv_v_f_f32m4(1.0f / 720.0f, vl);
+                p = __riscv_vfmadd_vv_f32m4(p, rr, __riscv_vfmv_v_f_f32m4(1.0f / 120.0f, vl), vl);
+                p = __riscv_vfmadd_vv_f32m4(p, rr, __riscv_vfmv_v_f_f32m4(1.0f / 24.0f, vl), vl);
+                p = __riscv_vfmadd_vv_f32m4(p, rr, __riscv_vfmv_v_f_f32m4(1.0f / 6.0f, vl), vl);
+                p = __riscv_vfmadd_vv_f32m4(p, rr, __riscv_vfmv_v_f_f32m4(0.5f, vl), vl);
+                p = __riscv_vfmadd_vv_f32m4(p, rr, __riscv_vfmv_v_f_f32m4(1.0f, vl), vl);
+                p = __riscv_vfmadd_vv_f32m4(p, rr, __riscv_vfmv_v_f_f32m4(1.0f, vl), vl);
+                ki = __riscv_vadd_vx_i32m4(ki, 127, vl);
+                ki = __riscv_vsll_vx_i32m4(ki, 23, vl);
+                vfloat32m4_t e = __riscv_vfmul_vv_f32m4(p, __riscv_vreinterpret_v_i32m4_f32m4(ki), vl);
+                vfloat32m4_t den = __riscv_vfadd_vf_f32m4(e, 1.0f, vl);
+                vfloat32m4_t sig = __riscv_vfrdiv_vf_f32m4(den, 1.0f, vl);
+                __riscv_vse32_v_f32m4(row + i, __riscv_vfmul_vv_f32m4(__riscv_vfmul_vv_f32m4(x, sig, vl), uu, vl), vl);
+                i += (int)vl;
+            }
+            float mx = m16_absmax128(row);
+            _Float16 hh = (_Float16)(mx > 1e-12f ? mx / 127.0f : 1.0f);
+            if ((float)hh <= 0.f) hh = (_Float16)1.0f;
+            sc[r] = (float)hh;
+            m16_quant128(row, (float)hh, tmp + r * 128);
+        }
+        m16_qpack_group(tmp, sc, gb);
+    }
+}
+
 static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * out) {
     const int ng = K / 128;
     int8_t tmp[16 * 128] __attribute__((aligned(64)));
@@ -406,6 +458,22 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
     "add t5, t5, %[LDC]\n\t" \
     "vslidedown.vi v9, " ACC ", 24\n\t" \
     "vse32.v v9, (t5)\n\t"
+
+// wave 41: f16 store of one 8x8 accumulator tile (64 halfs in one e16 m1
+// register, lane = row*8 + col).  Eight 16-byte row chunks, row stride LDC.
+// The row window is shifted with vslidedown.vx from the source register: a
+// chained slidedown is invalid because lanes >= vl of the destination are
+// tail-agnostic (this core fills them with all-ones = f16 NaN).
+#define VSTR16(A) \
+    "vse16.v " A ", (t5)\n\t" \
+    "add t5, t5, %[LDC]\n\t" \
+    "li t3, 8\n\t"  "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
+    "li t3, 16\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
+    "li t3, 24\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
+    "li t3, 32\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
+    "li t3, 40\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
+    "li t3, 48\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
+    "li t3, 56\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t"
 
 #define VMAD(ACC, BREG, T) \
     "vmadotus.hp " ACC ", v2, " BREG ", v0, " #T ", i4\n\t" \
@@ -484,7 +552,7 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
     "vxor.vx v4, v4, t3\n\t" "vxor.vx v5, v5, t3\n\t" \
     "vxor.vx v6, v6, t3\n\t" "vxor.vx v7, v7, t3\n\t"
 
-#define M16M_ASM(X4, PRET3) \
+#define M16M_BODY(X4, PRET3) \
             "vsetvli t0, x0, e8, m1\n\t" \
             "flh fa5, (%[S16])\n\t" \
             PRET3 \
@@ -499,6 +567,9 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
             VGM(X4) \
             "addi t4, t4, -1\n\t" \
             "bnez t4, 1b\n\t" \
+// wave 41: f32 C epilogue (same instructions, after the shared body)
+#define M16M_ASM(X4, PRET3) \
+            M16M_BODY(X4, PRET3) \
             "li t6, 8\n\t" \
             "mul s3, %[LDC], t6\n\t" \
             "add s3, %[DST], s3\n\t" \
@@ -521,6 +592,36 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
             "addi t5, s3, 64\n\t"      "add t5, t5, t4\n\t" VSTR("v29") \
             "addi t5, s3, 96\n\t"      VSTR("v30") \
             "addi t5, s3, 96\n\t"      "add t5, t5, t4\n\t" VSTR("v31")
+
+// wave 41: f16 C epilogue.  Same main loop; each 8x8 f32 m2 accumulator is
+// narrowed with one vfncvt.f.f.w (64 halfs) and stored as eight 16-byte row
+// chunks.  Row stride = ldc elements (2 bytes each).
+#define M16M_ASM16(X4, PRET3) \
+            M16M_BODY(X4, PRET3) \
+            "li t0, 64\n\t" \
+            "vsetvli t0, t0, e16, m1\n\t" \
+            "vfncvt.f.f.w v0, v16\n\t" \
+            "vfncvt.f.f.w v1, v18\n\t" \
+            "vfncvt.f.f.w v2, v20\n\t" \
+            "vfncvt.f.f.w v3, v22\n\t" \
+            "vfncvt.f.f.w v4, v24\n\t" \
+            "vfncvt.f.f.w v5, v26\n\t" \
+            "vfncvt.f.f.w v6, v28\n\t" \
+            "vfncvt.f.f.w v7, v30\n\t" \
+            "vsetivli t0, 8, e16, m1\n\t" \
+            "li t6, 8\n\t" \
+            "mul s3, %[LDC], t6\n\t" \
+            "add s3, %[DST], s3\n\t" \
+            "addi t5, %[DST], 0\n\t"   VSTR16("v0") \
+            "addi t5, %[DST], 16\n\t"  VSTR16("v1") \
+            "addi t5, %[DST], 32\n\t"  VSTR16("v2") \
+            "addi t5, %[DST], 48\n\t"  VSTR16("v3") \
+            "addi t5, s3, 0\n\t"       VSTR16("v4") \
+            "addi t5, s3, 16\n\t"      VSTR16("v5") \
+            "addi t5, s3, 32\n\t"      VSTR16("v6") \
+            "addi t5, s3, 48\n\t"      VSTR16("v7")
+
+
 
 #define M16M_CLOB \
             : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst) \
@@ -550,6 +651,27 @@ static inline void m16_gemm(const uint8_t * a16, const uint8_t * b, float * c,
                            size_t count_n, size_t k_blks, size_t ldc) {
     m16_gemm_x(a16, b, c, count_n, k_blks, ldc, false);
 }
+// wave 41: f16 destination variant (gate/up staging).  ldc is in elements.
+static void m16_gemm_x16(const uint8_t * a16, const uint8_t * b, _Float16 * c, size_t count_n,
+                         size_t k_blks, size_t ldc, bool nox) {
+    const size_t ldc_b = ldc * 2;
+    const int ng = (int)(k_blks / 4);
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const uint8_t * bp = b + (ni / 32) * k_blks * 576;
+        _Float16 * dst = c + ni;
+        if (!nox) {
+            asm volatile(M16M_ASM16(VX4, "li t3, 0x88\n\t") M16M_CLOB);
+        } else {
+            asm volatile(M16M_ASM16("", "") M16M_CLOB);
+        }
+    }
+}
+
+static inline void m16_gemm16(const uint8_t * a16, const uint8_t * b, _Float16 * c,
+                              size_t count_n, size_t k_blks, size_t ldc) {
+    m16_gemm_x16(a16, b, c, count_n, k_blks, ldc, false);
+}
+
 
 static void m16_init_consts() {
     static bool done = false;
@@ -890,6 +1012,7 @@ static int     g_attn_mode = 1;    // 1 = SMT block attention on A100, 0 = host 
 static int     g_blk = -1;          // wave 19: -1 auto, 0 column split, 1 block round-robin
 static int     g_nw = 0;            // wave 26: 0 auto, 4 or 8 = block-mode workers (one/two streams)
 static int     g_siluf = 1;          // wave 28: 1 = fused silu + A16 pack in block mode (no f32 silu staging write)
+static int     g_gf16 = 1;           // wave 41: 1 = f16 gate/up staging (f16 GEMM epilogue + f16 silu read)
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
 static double  g_qkv_ms = 0.0;
@@ -955,6 +1078,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_SILUF")) {
         const int v = atoi(e);
         g_siluf = v ? 1 : 0;
+    }
+    if (const char * e = getenv("TL_PREFILL_GF16")) {
+        g_gf16 = atoi(e) ? 1 : 0;
     }
     m16_init_consts();
     struct timespec tt0;
@@ -1224,6 +1350,15 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
                 m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
+            auto gemm16_slice16 = [&](const void * w, const uint8_t * a16, _Float16 * y, int N, int K) {
+                int per = blk ? N : (N + 3) / 4;
+                int n0 = blk ? 0 : (int)wid * per;
+                int n1 = std::min(N, n0 + per);
+                if (n0 >= n1) return;
+                const size_t g = (size_t)(K / 32) * 576;
+                const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
+                m16_gemm_x16(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
+            };
             const int per_o = blk ? HID : (HID + 3) / 4, o0 = blk ? 0 : (int)wid * per_o;
             const int o1 = blk ? HID : std::min((int)HID, o0 + per_o);
             const int per_f = blk ? FF : (FF + 3) / 4, f0 = blk ? 0 : (int)wid * per_f;
@@ -1262,8 +1397,14 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t0 = now_ms();
                 uint8_t * a16p = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
                 const bool siluf = blk && g_siluf;
-                gemm16_slice(Bp(a->wg[l], l, 4), a16p, g_g4[si], FF, HID);
-                gemm16_slice(Bp(a->wu[l], l, 5), a16p, g_u4[si], FF, HID);
+                const bool gf16 = siluf && g_gf16;
+                if (gf16) {
+                    gemm16_slice16(Bp(a->wg[l], l, 4), a16p, g_g16[si], FF, HID);
+                    gemm16_slice16(Bp(a->wu[l], l, 5), a16p, g_u16[si], FF, HID);
+                } else {
+                    gemm16_slice(Bp(a->wg[l], l, 4), a16p, g_g4[si], FF, HID);
+                    gemm16_slice(Bp(a->wu[l], l, 5), a16p, g_u4[si], FF, HID);
+                }
                 t1 = now_ms();
                 if (wid == 0) g_fb[3] += t1 - t0;
                 t0 = now_ms();
@@ -1272,7 +1413,8 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_fb[6] += t1 - t0;
                 t0 = now_ms();
                 if (siluf) {
-                    silu_qpack16_f32(g_g4[si], g_u4[si], FF, a16p);
+                    if (gf16) silu_qpack16_f16(g_g16[si], g_u16[si], FF, a16p);
+                    else silu_qpack16_f32(g_g4[si], g_u4[si], FF, a16p);
                 } else {
                     for (int mi = 0; mi < m; ++mi)
                         silu_mul_v(g_g4[si] + (size_t)mi * FF + f0, g_u4[si] + (size_t)mi * FF + f0, f1 - f0);
@@ -1370,6 +1512,8 @@ extern "C" void qwen_prefill_set_blk(int mode) { qg::g_blk = mode < 0 ? -1 : (mo
 extern "C" int qwen_prefill_get_blk() { return qg::g_blk; }
 extern "C" void qwen_prefill_set_nw(int n) { qg::g_nw = (n == 4 || n == 8) ? n : 0; }
 extern "C" void qwen_prefill_set_siluf(int m) { qg::g_siluf = m ? 1 : 0; }
+extern "C" void qwen_prefill_set_gf16(int m) { qg::g_gf16 = m ? 1 : 0; }
+extern "C" int qwen_prefill_get_gf16() { return qg::g_gf16; }
 extern "C" int qwen_prefill_get_siluf() { return qg::g_siluf; }
 extern "C" int qwen_prefill_get_nw() { return qg::g_nw; }
 
