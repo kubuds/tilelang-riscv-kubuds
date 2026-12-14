@@ -1381,3 +1381,38 @@ variant is the only lever left for the near-tie flips.
     Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 via tlrun); ds1b
     smoke N=128 286.9 ms (qkv 23.5 attn 10.3 ffn 218.3, silu 20.8).
     Installed: libime2bridge.so <- w41 (default GF16=1); rollback libime2bridge.w41base.so (md5 = wave 39).
+
+72. wave 42 (2026-12-14): 0.6B prefill silu reciprocal via vfrec7 + two Newton steps (silu phase -30 percent,
+    TTFT -2.5 percent at N=1024; numeric, greedy ids equal).
+    Goal: wave 41 left the fused silu+A16 pack at the vector-issue floor with vfrdiv.vf as the single most
+    expensive op (wave-40 probe: 141.6 of 259.5 us per K=3072 call).  Wave-40 candidate (d) was 2.0x on the
+    silu core but returned NaN for x < -88 (0 * (2 - INF*0)) and moved logits, so it was dropped.  This wave
+    re-tests it with the tail fixed and behind a same-binary knob.
+    Implementation: silu_qpack16_f16_rec7 in riscv/silu_w42.h, included from qwen_graph.cpp after
+    silu_qpack16_f16.  t = -x is clamped to +-80 before the exponent (e <= e^80 = 5.5e34, finite), so the
+    reciprocal never sees INF; vfrdiv.vf becomes vfrec7.v plus two Newton steps (sig = r*(2 - den*r)).  All
+    other arithmetic, the absmax/quant and the A16 pack are the wave-41 code verbatim.  TL_PREFILL_REC7
+    (default 1) and qwen_prefill_set_rec7/get_rec7 select the old f32 divide on the same library.
+    Probe (bench/w42_silu.cpp + w42_silu_main.cpp, one A100 core, 16 rows x K=3072, 16 reps): the full
+    f16-domain silu including pack is 359.0 us in the wave-41 kernel, 240.7 us with the rec7 reciprocal
+    (1.49x) and 204.7 us with the whole silu in f16 arithmetic (1.75x).  The rec7 variant's A16 output is
+    byte-identical to wave 41 on both test sets (0 / 55296 bytes differ for [-4,4] and [-40,40] data); the
+    f16-ALU variant flips 4.07 / 2.02 percent of bytes and is not taken.
+    Engine (independent processes, tlrun, warm, load 3.5-4.0, same library both arms): N=1024, three
+    alternating rounds, REC7=0 886.9 / 882.6 / 886.5 ms (silu 82 / 83 / 84 ms) vs REC7=1 864.0 / 863.7 /
+    861.9 ms (silu 59 / 58 / 58 ms), i.e. TTFT -22.1 ms (-2.5 percent), silu 83.0 -> 58.3 ms (-29.8
+    percent); qkv 216-220, attention 183-185, gate+up 191-196, down 86-90, o_proj 62-65 flat.  Four-length
+    sweep with the installed default (same slot, separate runs): TTFT N=128/256/512/1024 109.5 / 208.8 /
+    420.4 / 881.5 -> 105.6 / 201.4 / 406.1 / 851.6 ms (-3.4 to -3.6 percent).
+    Correctness: REC7=0 logits are byte-identical to the wave-41 library (npy cmp at N=1024), so the
+    knob-off path is unchanged.  REC7=1: logits maxdiff 0.43-0.92 (rel 1.6-4.1 percent), argmax equal at
+    128/256/512/1024, greedy 16 ids equal at all four lengths; decode unchanged, 20.1-28.3 ms/token at
+    pos 128-1024.  The engine is not bitwise even though the isolated kernel is: a 2.5e-7 reciprocal
+    wobble flips a handful of int8 A16 rounding boundaries (about 1.7e9 quantized elements at N=1024) and
+    the flips propagate - the same fingerprint as wave 41's f16 staging, not a new error source.
+    Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 via tlrun); ds1b
+    smoke N=128 257.3 ms (qkv 23.7 attn 10.7 ffn 222.5, silu 20.9), ids match.
+    Installed: libime2bridge.so <- w42 (md5 0dc53c0f, default REC7=1); rollback libime2bridge.w41keep.so
+    (md5 4389257d, the wave-41 install) and libime2bridge.w41base.so (md5 67344445, wave 39).  A rebuild
+    with the final header comment is byte-identical to the installed .so.
+    Bench: bench/w42_silu.cpp, bench/w42_silu_main.cpp.

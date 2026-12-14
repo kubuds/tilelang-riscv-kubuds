@@ -398,6 +398,7 @@ static void silu_qpack16_f16(const _Float16 * g, const _Float16 * u, int K, uint
     }
 }
 
+#include "silu_w42.h"
 static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * out) {
     const int ng = K / 128;
     int8_t tmp[16 * 128] __attribute__((aligned(64)));
@@ -1012,6 +1013,7 @@ static int     g_attn_mode = 1;    // 1 = SMT block attention on A100, 0 = host 
 static int     g_blk = -1;          // wave 19: -1 auto, 0 column split, 1 block round-robin
 static int     g_nw = 0;            // wave 26: 0 auto, 4 or 8 = block-mode workers (one/two streams)
 static int     g_siluf = 1;          // wave 28: 1 = fused silu + A16 pack in block mode (no f32 silu staging write)
+static int     g_silur = 1;         // wave 42: 1 = sigmoid reciprocal via vfrec7 + 2 Newton (bitwise)
 static int     g_gf16 = 1;           // wave 41: 1 = f16 gate/up staging (f16 GEMM epilogue + f16 silu read)
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
@@ -1081,6 +1083,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     }
     if (const char * e = getenv("TL_PREFILL_GF16")) {
         g_gf16 = atoi(e) ? 1 : 0;
+    }
+    if (const char * e = getenv("TL_PREFILL_REC7")) {
+        g_silur = atoi(e) ? 1 : 0;
     }
     m16_init_consts();
     struct timespec tt0;
@@ -1413,7 +1418,10 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_fb[6] += t1 - t0;
                 t0 = now_ms();
                 if (siluf) {
-                    if (gf16) silu_qpack16_f16(g_g16[si], g_u16[si], FF, a16p);
+                    if (gf16) {
+                        if (g_silur) silu_qpack16_f16_rec7(g_g16[si], g_u16[si], FF, a16p);
+                        else silu_qpack16_f16(g_g16[si], g_u16[si], FF, a16p);
+                    }
                     else silu_qpack16_f32(g_g4[si], g_u4[si], FF, a16p);
                 } else {
                     for (int mi = 0; mi < m; ++mi)
@@ -1513,6 +1521,8 @@ extern "C" int qwen_prefill_get_blk() { return qg::g_blk; }
 extern "C" void qwen_prefill_set_nw(int n) { qg::g_nw = (n == 4 || n == 8) ? n : 0; }
 extern "C" void qwen_prefill_set_siluf(int m) { qg::g_siluf = m ? 1 : 0; }
 extern "C" void qwen_prefill_set_gf16(int m) { qg::g_gf16 = m ? 1 : 0; }
+extern "C" void qwen_prefill_set_rec7(int m) { qg::g_silur = m ? 1 : 0; }
+extern "C" int qwen_prefill_get_rec7() { return qg::g_silur; }
 extern "C" int qwen_prefill_get_gf16() { return qg::g_gf16; }
 extern "C" int qwen_prefill_get_siluf() { return qg::g_siluf; }
 extern "C" int qwen_prefill_get_nw() { return qg::g_nw; }
