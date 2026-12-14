@@ -270,6 +270,17 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
     "vslidedown.vi v9, " ACC ", 24\n\t" \
     "vse32.v v9, (t5)\n\t"
 
+#define VSTR16(A) \
+    "vse16.v " A ", (t5)\n\t" \
+    "add t5, t5, %[LDC]\n\t" \
+    "li t3, 8\n\t"  "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
+    "li t3, 16\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
+    "li t3, 24\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
+    "li t3, 32\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
+    "li t3, 40\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
+    "li t3, 48\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
+    "li t3, 56\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t"
+
 #define VMAD(ACC, BREG, T) \
     "vmadotus.hp " ACC ", v2, " BREG ", v0, " #T ", i4\n\t" \
     "vmadot.hp   " ACC ", v3, " BREG ", v1, " #T ", i4\n\t"
@@ -347,7 +358,7 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
     "vxor.vx v4, v4, t3\n\t" "vxor.vx v5, v5, t3\n\t" \
     "vxor.vx v6, v6, t3\n\t" "vxor.vx v7, v7, t3\n\t"
 
-#define M16M_ASM(X4, PRET3) \
+#define M16M_BODY(X4, PRET3) \
             "vsetvli t0, x0, e8, m1\n\t" \
             "flh fa5, (%[S16])\n\t" \
             PRET3 \
@@ -362,6 +373,9 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
             VGM(X4) \
             "addi t4, t4, -1\n\t" \
             "bnez t4, 1b\n\t" \
+// wave 41: f32 C epilogue (same instructions, after the shared body)
+#define M16M_ASM(X4, PRET3) \
+            M16M_BODY(X4, PRET3) \
             "li t6, 8\n\t" \
             "mul s3, %[LDC], t6\n\t" \
             "add s3, %[DST], s3\n\t" \
@@ -384,6 +398,36 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
             "addi t5, s3, 64\n\t"      "add t5, t5, t4\n\t" VSTR("v29") \
             "addi t5, s3, 96\n\t"      VSTR("v30") \
             "addi t5, s3, 96\n\t"      "add t5, t5, t4\n\t" VSTR("v31")
+
+// wave 41: f16 C epilogue.  Same main loop; each 8x8 f32 m2 accumulator is
+// narrowed with one vfncvt.f.f.w (64 halfs) and stored as eight 16-byte row
+// chunks.  Row stride = ldc elements (2 bytes each).
+#define M16M_ASM16(X4, PRET3) \
+            M16M_BODY(X4, PRET3) \
+            "li t0, 64\n\t" \
+            "vsetvli t0, t0, e16, m1\n\t" \
+            "vfncvt.f.f.w v0, v16\n\t" \
+            "vfncvt.f.f.w v1, v18\n\t" \
+            "vfncvt.f.f.w v2, v20\n\t" \
+            "vfncvt.f.f.w v3, v22\n\t" \
+            "vfncvt.f.f.w v4, v24\n\t" \
+            "vfncvt.f.f.w v5, v26\n\t" \
+            "vfncvt.f.f.w v6, v28\n\t" \
+            "vfncvt.f.f.w v7, v30\n\t" \
+            "vsetivli t0, 8, e16, m1\n\t" \
+            "li t6, 8\n\t" \
+            "mul s3, %[LDC], t6\n\t" \
+            "add s3, %[DST], s3\n\t" \
+            "addi t5, %[DST], 0\n\t"   VSTR16("v0") \
+            "addi t5, %[DST], 16\n\t"  VSTR16("v1") \
+            "addi t5, %[DST], 32\n\t"  VSTR16("v2") \
+            "addi t5, %[DST], 48\n\t"  VSTR16("v3") \
+            "addi t5, s3, 0\n\t"       VSTR16("v4") \
+            "addi t5, s3, 16\n\t"      VSTR16("v5") \
+            "addi t5, s3, 32\n\t"      VSTR16("v6") \
+            "addi t5, s3, 48\n\t"      VSTR16("v7")
+
+
 
 #define M16M_CLOB \
             : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst) \
@@ -413,6 +457,28 @@ static inline void m16_gemm(const uint8_t * a16, const uint8_t * b, float * c,
                            size_t count_n, size_t k_blks, size_t ldc) {
     m16_gemm_x(a16, b, c, count_n, k_blks, ldc, false);
 }
+
+// wave 41: f16 destination variant (gate/up staging).  ldc is in elements.
+static void m16_gemm_x16(const uint8_t * a16, const uint8_t * b, _Float16 * c, size_t count_n,
+                         size_t k_blks, size_t ldc, bool nox) {
+    const size_t ldc_b = ldc * 2;
+    const int ng = (int)(k_blks / 4);
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const uint8_t * bp = b + (ni / 32) * k_blks * 576;
+        _Float16 * dst = c + ni;
+        if (!nox) {
+            asm volatile(M16M_ASM16(VX4, "li t3, 0x88\n\t") M16M_CLOB);
+        } else {
+            asm volatile(M16M_ASM16("", "") M16M_CLOB);
+        }
+    }
+}
+
+static inline void m16_gemm16(const uint8_t * a16, const uint8_t * b, _Float16 * c,
+                              size_t count_n, size_t k_blks, size_t ldc) {
+    m16_gemm_x16(a16, b, c, count_n, k_blks, ldc, false);
+}
+
 
 static void m16_init_consts() {
     static bool done = false;

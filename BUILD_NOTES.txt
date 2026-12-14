@@ -1467,3 +1467,47 @@ variant is the only lever left for the near-tie flips.
     revalidated this wave; the shared kernel change is bitwise).
     Harness/scratch: /work/mahiru/tl-campaign/work/w43/{w43_final.py,w43_knob.py,w43_packmode.py,
     w43_dyn.py,w43_silu16.py,final_ab_sameproc.json}.
+
+74. wave 44 (2026-12-14): dense prefill staging port from the 0.6B engine - measured across all five graphs, rejected (mixed, engine reverted).
+    Motivation: waves 41-43 gave the 0.6B prefill f16 gate/up staging (TTFT -3.5 percent), vfrec7+2 Newton
+    silu (silu -30 percent), fused silu+A16 pack and direct K/V mirror read (-3.0 percent total).  The five
+    libdense graphs (dense_prefill.cpp, wave 34) still used the old f32 gate/up staging, row-wise silu_mul_v
+    and a separate quantize_pack16.  This wave ported the staging chain (f16 GEMM epilogue, fused
+    silu_qpack16_f16/f32, rec7) into dense_prefill.cpp behind knobs dense_prefill_set_siluf/gf16/rec7
+    (env TL_PREFILL_SILUF/GF16/REC7) and A/B'd it on every dense graph.
+    Implementation (reverted after measurement): prefill_m16.h gained the wave-41 f16 C epilogue (VSTR16,
+    split M16M_BODY / M16M_ASM16, m16_gemm_x16); dense_prefill.cpp added g_g16/g_u16 buffers, gemm16_slice16
+    and the siluf/gf16/rec7 branches in the FFN kernel.  Only the prefill_m16.h helper + the probe stay in
+    the tree; dense_prefill.cpp is back at HEAD (the installed libdense.so stays wave 43, md5 dd605a7e).
+    Same-process alternating A/B (one process per model, old = siluf0/gf160/rec70, new = all 1; qwen3/2
+    flags as in dense_qwen*_cli; greedy 16 ids):
+      qwen17 N=951 (8 reps, maxt 1024): old min/med 1943.3/1949.4 -> new 1965.9/1984.3 ms (+1.8 percent);
+        ffn 1468.2 -> 1489.1; logits maxdiff 0.687 rel 2.07 percent; ids 16/16 equal.
+      qwen4  N=521 (3 reps): old 2704.6/2705.5 -> new 2630.9/2630.9 ms (-2.7 percent); ffn 2099.4 ->
+        2027.0; maxdiff 0.761 rel 2.33 percent; ids equal.
+      qwen8  N=473 (2 reps): old 3955.9/3960.8 -> new 4170.0/4189.4 ms (+5.4 percent); ffn 3290.6 ->
+        3505.7; maxdiff 0.476 rel 1.38 percent; ids equal.
+      qwen25_3b N=521 (5 reps; earlier 2-rep run 2167.0 -> 2056.7): old 2083.5/2098.2 -> new
+        2024.7/2033.5 ms (-3.1 percent); ffn 1835.2 -> 1777.0; maxdiff 0.383 rel 1.31 percent; ids equal.
+      llama3b N=485 (2 reps, --zero-bias --llama-chat): old 1768.2/1769.7 -> new 1838.5/1840.6 ms
+        (+3.9 percent); ffn 1403.7 -> 1475.1; maxdiff 0.262 rel 2.86 percent; greedy 16 ids differ at
+        token 9 on the degenerate repeat prompt (old output is itself a repeating loop).
+    Attribution on qwen17 N=951: fused f32 silu (siluf=1,gf16=0) was +5.3 percent (2065.8 vs 1961.6,
+    bitwise logits 0.0 vs old, confirming the fused pack is bitwise but slower: group-major 16-row strided
+    loads lose L1 vs row-major silu_mul_v + m16_qpack128); f16 staging with rec7 off 2003.5, with rec7
+    1988.3 (rec7 takes the silu span 161 -> 115 ms but DDR-bound workers just shift the time to other
+    phases); separate-path rec7 (old silu_mul_v + vfrec7 Newton) fb4 101.5 -> 66.4 ms yet total
+    1969.3 -> 1965.6 min / 1979.5 -> 1983.9 med (neutral).
+    Probe bench/w44_gemm.cpp (single A100 core, warm, 5 reps, m16_gemm_x vs m16_gemm_x16, maxdiff rel
+    2.5e-4..3.9e-4): ratio x16/x at K,N = 1024,3072: 0.913; 2048,3072: 0.917; 1024,6144: 1.009;
+    2048,6144: 1.032; 2048,9728: 0.990; 2048,11008: 1.010; 3072,8192: 1.022; 4096,12288: 1.018.
+    The f16 epilogue only wins when N=3072 (0.6B FF, B 1.8 MB, L2-resident repeated calls); at every
+    dense gate/up shape (7-57 MB weight matrix) it is 1-3 percent slower, and the five graphs split
+    +1.8/-2.7/+5.4/-3.1/+3.9 percent end to end.  Dense prefill is weight-stream bound (qwen17 N=951
+    reads 0.93 GB x 60 blocks = 56 GB in 1.94 s = 28.7 GB/s), so a change that does not cut weight bytes
+    or adds epilogue issue cost cannot win uniformly; a per-model default is not acceptable.
+    Regressions: compile check of libdense/libime2bridge/libds7b with the final prefill_m16.h
+    (work/w44/lib*.w44final.so); full per-file pytest matrix (cpu 9 files, llvm 5 files, TL_PRELOAD=1 via
+    tlrun), bench/test_prefill_attn_engine.py, dense qwen17 smoke.
+    Harness/scratch: /work/mahiru/tl-campaign/work/w44/{w44_dense_ab.py,w44_gemm.cpp,w44_gemm,
+    ab*.log,ab*.json,attr17.log}; bench/w44_gemm.cpp in the repo.
