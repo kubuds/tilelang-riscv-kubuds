@@ -1558,3 +1558,37 @@ variant is the only lever left for the near-tie flips.
     Harness: /work/mahiru/tl-campaign/work/w45/{w45_decode_bench.py,w45_patch_all.py,
     w45_bw_probe.cpp,base-*,new3-*,ab_*.json,ds1_*,ds7_*,q17_*,q25_*,l3b_*}; probe source
     bench/w45_bw_probe.cpp in the tree.
+76. wave 46 (2026-12-15): A16 nibble pack without vrgather (16-bit nibble math + vnsrl narrowing), bitwise, 0.6B prefill TTFT -3.1 percent.
+    Motivation: m16_pack128 built the two 64-byte packed halves with four vrgather.vv per
+    128-byte block (gather measured 36.2 ns/op in wave 40), and every A16 staging site calls
+    it: qkv norm+quant, ffn norm+quant, silu_qpack16_f16_rec7 and the o_proj activation pack.
+    Probe bench/w46_packfast.cpp (single A100 core via spert Grid{4}, pid 0, 32 reps) shows
+    pack_group 3.4 -> 1.2 us per 128-column group (2.88x), full qpack K=1024 46.8 -> 29.5 us
+    and K=2048 95.0 -> 59.7 us (1.59x each); 0/64 pack128 block mismatches and full qpack
+    K=1024/2048 byte-equal.
+    Change: view the 128 input bytes as 64 u16 lanes, build low and high packed-nibble u16
+    words with shifts/masks, narrow each with one vnsrl (e8mf2, vl 64) and store 64 bytes.
+    Applies to riscv/qwen_graph.cpp (with TL_PREFILL_PACKOLD / qwen_prefill_set_packold for
+    same-process A/B, default 0 = new) and riscv/prefill_m16.h (DS/dense prefill, always new).
+    Measurements (warm, same-process alternating A/B, 5 reps per arm, one process, load 4.6,
+    old pack = TL_PREFILL_PACKOLD=1): median TTFT N=128/256/512/1024 =
+      100.5/197.8/396.9/841.2 -> 97.5/191.4/384.2/815.1 ms (-3.0/-3.2/-3.2/-3.1 percent).
+    N=1024 phases: qkv 206.7 -> 204.0 (qb norm+quant 18.1 -> 14.5), attn 162.9 -> 163.1,
+    ffn 471.2 -> 447.8 (fb norm+quant 17.3 -> 13.3, silu 61.3 -> 48.8, o_proj staging rest
+    about -6.9).  Logits maxdiff 0.0 at all four lengths and greedy 16 ids identical; separate
+    processes with the installed library gave N=128/1024 median 97.8/812.7 ms (min 808.1) and
+    logits npy md5 equal to the w45 library (p128 9c565ba2, p1024 a2978c63).
+    Installed libs verified bitwise: DS-1.5B N=1024 prefill logits/ids md5
+    15d0e3b6.../15ab1713... equal to pre-w46 (single-run TTFT 2108.0 -> 2034.7 ms, load 5.1,
+    drift); DS-7B N=1024 logits/ids md5 0d338507.../15ab1713... equal; dense qwen17
+    (75-token prompt) prefill phases total 243.8 -> 234.8 ms, pre/gen logits and ids equal,
+    decode unchanged (53.33 vs 53.49 ms/tok).
+    Regressions: cpu 9 files 88 passed and llvm 5 files 18 passed (per file, TL_PRELOAD=1 via
+    tlrun); bench/test_prefill_attn_engine.py N=128 rel 1.550e-04 and N=1024 rel 1.744e-04,
+    TCM 393216.
+    Installed: libime2bridge.so <- w46 cc1b2ff229a687b1f500f9b273b92b31; libdense.so <- w46
+    53119342c41bd3f1830d746b4f328209; libds7b.so <- w46 115ddcd9d9271adee7c2b2491c0d6f47.
+    Rollbacks: libime2bridge.pre-w46.so 2adc9881 (w45), libdense.pre-w46.so 9f2a1459 (w45),
+    libds7b.pre-w46.so e42148f4 (w45).
+    Harness: /work/mahiru/tl-campaign/work/w46/{w46_packfast.cpp,w46_pack_ab.py,w46_bench.py,
+    w46_dense_smoke.py,packab1.json,old*.npy,new*.npy,ds1_*,ds7_*,q17_*}.

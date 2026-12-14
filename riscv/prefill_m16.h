@@ -100,22 +100,26 @@ static _Float16 g_c16v = (_Float16)16.0f;
 static _Float16 g_c1v[64];
 static uint8_t g_c88[128];
 
+// wave 46: nibble pack without vrgather.  The old form built even/odd byte
+// gathers (4 vrgather.vv per 128-byte block, 36 ns each on A100); viewing the
+// 128 bytes as 64 u16 lanes and doing shifts/masks plus one vnsrl narrowing
+// per output half is 2.9x faster for the whole pack group and bitwise equal
+// (bench/w46_packfast.cpp: 0/64 block mismatches, full qpack K=1024/2048 EQUAL).
 static inline void m16_pack128(const uint8_t * src, uint8_t * dlo, uint8_t * dhi) {
-    size_t vl = __riscv_vsetvl_e8m1(128);
-    vuint8m1_t v  = __riscv_vle8_v_u8m1(src, vl);
-    vuint8m1_t vh = __riscv_vsrl_vx_u8m1(v, 4, vl);
-    vuint8m1_t vid = __riscv_vid_v_u8m1(vl);
-    vuint8m1_t ie = __riscv_vsll_vx_u8m1(vid, 1, vl);
-    vuint8m1_t io = __riscv_vadd_vx_u8m1(ie, 1, vl);
-    vl = __riscv_vsetvl_e8m1(64);
-    vuint8m1_t e = __riscv_vrgather_vv_u8m1(v, ie, vl);
-    vuint8m1_t o = __riscv_vrgather_vv_u8m1(v, io, vl);
-    vuint8m1_t lo = __riscv_vor_vv_u8m1(__riscv_vand_vx_u8m1(e, 15, vl), __riscv_vsll_vx_u8m1(o, 4, vl), vl);
-    __riscv_vse8_v_u8m1(dlo, lo, vl);
-    e = __riscv_vrgather_vv_u8m1(vh, ie, vl);
-    o = __riscv_vrgather_vv_u8m1(vh, io, vl);
-    vuint8m1_t hi = __riscv_vor_vv_u8m1(__riscv_vand_vx_u8m1(e, 15, vl), __riscv_vsll_vx_u8m1(o, 4, vl), vl);
-    __riscv_vse8_v_u8m1(dhi, hi, vl);
+    size_t vl8 = __riscv_vsetvl_e8m1(128);
+    vuint8m1_t vb = __riscv_vle8_v_u8m1(src, vl8);
+    size_t vl16 = __riscv_vsetvl_e16m1(64);
+    vuint16m1_t u = __riscv_vreinterpret_v_u8m1_u16m1(vb);
+    vuint16m1_t lo16 = __riscv_vor_vv_u16m1(
+        __riscv_vand_vx_u16m1(u, 0x000F, vl16),
+        __riscv_vand_vx_u16m1(__riscv_vsrl_vx_u16m1(u, 4, vl16), 0x00F0, vl16), vl16);
+    vuint16m1_t hi16 = __riscv_vor_vv_u16m1(
+        __riscv_vand_vx_u16m1(__riscv_vsrl_vx_u16m1(u, 4, vl16), 0x000F, vl16),
+        __riscv_vand_vx_u16m1(__riscv_vsrl_vx_u16m1(u, 8, vl16), 0x00F0, vl16), vl16);
+    vuint8mf2_t lo8 = __riscv_vnsrl_wx_u8mf2(lo16, 0, vl16);
+    vuint8mf2_t hi8 = __riscv_vnsrl_wx_u8mf2(hi16, 0, vl16);
+    __riscv_vse8_v_u8mf2(dlo, lo8, vl16);
+    __riscv_vse8_v_u8mf2(dhi, hi8, vl16);
 }
 
 // q8[4]: four 4-row blocks, each k_blks*152 B.
