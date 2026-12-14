@@ -786,6 +786,148 @@ static int ensure_kv16(int maxT) {
 }
 #endif
 
+#ifndef TL_KV16_OFF
+using TL_DECODE_KV_T = _Float16;
+static inline vfloat32m4_t w45_ldkv(const _Float16 * p, size_t vl) {
+    return __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(p, vl), vl);
+}
+#else
+using TL_DECODE_KV_T = float;
+static inline vfloat32m4_t w45_ldkv(const float * p, size_t vl) {
+    return __riscv_vle32_v_f32m4(p, vl);
+}
+#endif
+
+// wave 45: decode attention group.  Old loop h = ith, ith+4 read the same KV
+// head from two workers and loaded K/V once per q head.  Contiguous head
+// ranges keep one worker on each KV run, and the pair function feeds two q
+// heads from one K/V load.  Every head keeps its exact per-key op order, so
+// the output is bitwise equal to the per-head loop.
+static inline float w45_softmax_inv(float * sc, float mx, int pos) {
+#ifndef TL_KV16_OFF
+    vfloat32m1_t vsum = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
+    for (int t2 = 0; t2 <= pos; t2 += 128) {
+        size_t vlx = __riscv_vsetvl_e32m4((size_t)(pos + 1 - t2));
+        vfloat32m4_t x = __riscv_vle32_v_f32m4(sc + t2, vlx);
+        vfloat32m4_t e = vexp32(__riscv_vfsub_vf_f32m4(x, mx, vlx), vlx);
+        __riscv_vse32_v_f32m4(sc + t2, e, vlx);
+        vsum = __riscv_vfredusum_vs_f32m4_f32m1(e, vsum, vlx);
+    }
+    float sum = __riscv_vfmv_f_s_f32m1_f32(vsum);
+#else
+    float sum = 0.0f;
+    for (int t2 = 0; t2 <= pos; ++t2) { sc[t2] = expf(sc[t2] - mx); sum += sc[t2]; }
+#endif
+    return 1.0f / sum;
+}
+
+static inline void decode_attn_one(const float * qbase, int h,
+                                   const TL_DECODE_KV_T * kbase, const TL_DECODE_KV_T * vbase,
+                                   float * attbase, float * sc, int pos,
+                                   size_t vla, size_t vlkv) {
+    const float * qh = qbase + (size_t)h * HD;
+    float mx = -1e30f;
+    vfloat32m4_t qv = __riscv_vle32_v_f32m4(qh, vla);
+    vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
+    int t = 0;
+    for (; t + 1 <= pos; t += 2) {
+        vfloat32m4_t k0 = w45_ldkv(kbase + (size_t)t * HD, vlkv);
+        vfloat32m4_t k1 = w45_ldkv(kbase + (size_t)(t + 1) * HD, vlkv);
+        vfloat32m4_t p0 = __riscv_vfmul_vv_f32m4(qv, k0, vla);
+        vfloat32m4_t p1 = __riscv_vfmul_vv_f32m4(qv, k1, vla);
+        float s0 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(p0, seed, vla));
+        float s1 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(p1, seed, vla));
+        sc[t] = s0 * 0.08838834764831845f;
+        sc[t + 1] = s1 * 0.08838834764831845f;
+        if (sc[t] > mx) mx = sc[t];
+        if (sc[t + 1] > mx) mx = sc[t + 1];
+    }
+    for (; t <= pos; ++t) {
+        vfloat32m4_t kv = w45_ldkv(kbase + (size_t)t * HD, vlkv);
+        vfloat32m4_t pr = __riscv_vfmul_vv_f32m4(qv, kv, vla);
+        float s = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(pr, seed, vla));
+        sc[t] = s * 0.08838834764831845f;
+        if (sc[t] > mx) mx = sc[t];
+    }
+    float inv = w45_softmax_inv(sc, mx, pos);
+    vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vla);
+    int u = 0;
+    for (; u + 1 <= pos; u += 2) {
+        float w0 = sc[u] * inv, w1 = sc[u + 1] * inv;
+        acc = __riscv_vfmacc_vf_f32m4(acc, w0, w45_ldkv(vbase + (size_t)u * HD, vlkv), vla);
+        acc = __riscv_vfmacc_vf_f32m4(acc, w1, w45_ldkv(vbase + (size_t)(u + 1) * HD, vlkv), vla);
+    }
+    for (; u <= pos; ++u) {
+        float w = sc[u] * inv;
+        acc = __riscv_vfmacc_vf_f32m4(acc, w, w45_ldkv(vbase + (size_t)u * HD, vlkv), vla);
+    }
+    __riscv_vse32_v_f32m4(attbase + (size_t)h * HD, acc, vla);
+}
+
+static inline void decode_attn_pair(const float * qbase, int h0, int h1,
+                                    const TL_DECODE_KV_T * kbase, const TL_DECODE_KV_T * vbase,
+                                    float * attbase, float * sc0, float * sc1, int pos,
+                                    size_t vla, size_t vlkv) {
+    vfloat32m4_t qv0 = __riscv_vle32_v_f32m4(qbase + (size_t)h0 * HD, vla);
+    vfloat32m4_t qv1 = __riscv_vle32_v_f32m4(qbase + (size_t)h1 * HD, vla);
+    float mx0 = -1e30f, mx1 = -1e30f;
+    vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
+    int t = 0;
+    for (; t + 1 <= pos; t += 2) {
+        vfloat32m4_t k0 = w45_ldkv(kbase + (size_t)t * HD, vlkv);
+        vfloat32m4_t k1 = w45_ldkv(kbase + (size_t)(t + 1) * HD, vlkv);
+        vfloat32m4_t p0 = __riscv_vfmul_vv_f32m4(qv0, k0, vla);
+        vfloat32m4_t p1 = __riscv_vfmul_vv_f32m4(qv0, k1, vla);
+        float s0 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(p0, seed, vla));
+        float s1 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(p1, seed, vla));
+        sc0[t] = s0 * 0.08838834764831845f;
+        sc0[t + 1] = s1 * 0.08838834764831845f;
+        if (sc0[t] > mx0) mx0 = sc0[t];
+        if (sc0[t + 1] > mx0) mx0 = sc0[t + 1];
+        vfloat32m4_t p2 = __riscv_vfmul_vv_f32m4(qv1, k0, vla);
+        vfloat32m4_t p3 = __riscv_vfmul_vv_f32m4(qv1, k1, vla);
+        float s2 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(p2, seed, vla));
+        float s3 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(p3, seed, vla));
+        sc1[t] = s2 * 0.08838834764831845f;
+        sc1[t + 1] = s3 * 0.08838834764831845f;
+        if (sc1[t] > mx1) mx1 = sc1[t];
+        if (sc1[t + 1] > mx1) mx1 = sc1[t + 1];
+    }
+    for (; t <= pos; ++t) {
+        vfloat32m4_t kv = w45_ldkv(kbase + (size_t)t * HD, vlkv);
+        vfloat32m4_t pr0 = __riscv_vfmul_vv_f32m4(qv0, kv, vla);
+        float s0 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(pr0, seed, vla));
+        sc0[t] = s0 * 0.08838834764831845f;
+        if (sc0[t] > mx0) mx0 = sc0[t];
+        vfloat32m4_t pr1 = __riscv_vfmul_vv_f32m4(qv1, kv, vla);
+        float s1 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(pr1, seed, vla));
+        sc1[t] = s1 * 0.08838834764831845f;
+        if (sc1[t] > mx1) mx1 = sc1[t];
+    }
+    float inv0 = w45_softmax_inv(sc0, mx0, pos);
+    float inv1 = w45_softmax_inv(sc1, mx1, pos);
+    vfloat32m4_t acc0 = __riscv_vfmv_v_f_f32m4(0.0f, vla);
+    vfloat32m4_t acc1 = __riscv_vfmv_v_f_f32m4(0.0f, vla);
+    int u = 0;
+    for (; u + 1 <= pos; u += 2) {
+        vfloat32m4_t v0 = w45_ldkv(vbase + (size_t)u * HD, vlkv);
+        vfloat32m4_t v1 = w45_ldkv(vbase + (size_t)(u + 1) * HD, vlkv);
+        float w00 = sc0[u] * inv0, w01 = sc0[u + 1] * inv0;
+        float w10 = sc1[u] * inv1, w11 = sc1[u + 1] * inv1;
+        acc0 = __riscv_vfmacc_vf_f32m4(acc0, w00, v0, vla);
+        acc0 = __riscv_vfmacc_vf_f32m4(acc0, w01, v1, vla);
+        acc1 = __riscv_vfmacc_vf_f32m4(acc1, w10, v0, vla);
+        acc1 = __riscv_vfmacc_vf_f32m4(acc1, w11, v1, vla);
+    }
+    for (; u <= pos; ++u) {
+        vfloat32m4_t v = w45_ldkv(vbase + (size_t)u * HD, vlkv);
+        float w0 = sc0[u] * inv0, w1 = sc1[u] * inv1;
+        acc0 = __riscv_vfmacc_vf_f32m4(acc0, w0, v, vla);
+        acc1 = __riscv_vfmacc_vf_f32m4(acc1, w1, v, vla);
+    }
+    __riscv_vse32_v_f32m4(attbase + (size_t)h0 * HD, acc0, vla);
+    __riscv_vse32_v_f32m4(attbase + (size_t)h1 * HD, acc1, vla);
+}
 }  // namespace qg
 
 extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
@@ -868,74 +1010,38 @@ extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
                 ctx->sync();
                 // 3. attention, 4 heads per worker (wave 31: RVV m4 over HD=128)
                 const size_t vla = __riscv_vsetvl_e32m4((size_t)HD);
-                for (int h = ith; h < NH; h += 4) {
-                    const float * qh = g_q + h * HD;
-                    const int kvh = h * NKV / NH;
+                const int nkvg = NH / NKV;
+                const int hper = NH / 4;
+                const int hbeg = (int)ith * hper;
+                const int hend = hbeg + hper;
 #ifndef TL_KV16_OFF
-                    const _Float16 * kh16 = a->KC16 + ((size_t)l * NKV + kvh) * a->maxT * HD;
-                    const _Float16 * vh16 = a->VC16 + ((size_t)l * NKV + kvh) * a->maxT * HD;
-                    const size_t vl16 = __riscv_vsetvl_e16m2((size_t)HD);
-#define LOADK(t) __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(kh16 + (size_t)(t) * HD, vl16), vl16)
-#define LOADV(t) __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(vh16 + (size_t)(t) * HD, vl16), vl16)
+                const size_t vlkv = __riscv_vsetvl_e16m2((size_t)HD);
 #else
-                    const float * kh = a->KC + ((size_t)l * NKV + kvh) * a->maxT * HD;
-                    const float * vh = a->VC + ((size_t)l * NKV + kvh) * a->maxT * HD;
-#define LOADK(t) __riscv_vle32_v_f32m4(kh + (size_t)(t) * HD, vla)
-#define LOADV(t) __riscv_vle32_v_f32m4(vh + (size_t)(t) * HD, vla)
+                const size_t vlkv = vla;
 #endif
-                    float * sc = g_sc[ith];
-                    float mx = -1e30f;
-                    vfloat32m4_t qv = __riscv_vle32_v_f32m4(qh, vla);
-                    vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
-                    int t = 0;
-                    for (; t + 1 <= a->pos; t += 2) {
-                        vfloat32m4_t k0 = LOADK(t);
-                        vfloat32m4_t k1 = LOADK(t + 1);
-                        vfloat32m4_t p0 = __riscv_vfmul_vv_f32m4(qv, k0, vla);
-                        vfloat32m4_t p1 = __riscv_vfmul_vv_f32m4(qv, k1, vla);
-                        float s0 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(p0, seed, vla));
-                        float s1 = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(p1, seed, vla));
-                        sc[t] = s0 * 0.08838834764831845f;
-                        sc[t + 1] = s1 * 0.08838834764831845f;
-                        if (sc[t] > mx) mx = sc[t];
-                        if (sc[t + 1] > mx) mx = sc[t + 1];
-                    }
-                    for (; t <= a->pos; ++t) {
-                        vfloat32m4_t kv = LOADK(t);
-                        vfloat32m4_t pr = __riscv_vfmul_vv_f32m4(qv, kv, vla);
-                        float s = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(pr, seed, vla));
-                        sc[t] = s * 0.08838834764831845f;
-                        if (sc[t] > mx) mx = sc[t];
-                    }
+                for (int h = hbeg; h < hend; ) {
+                    const int kvh = h / nkvg;
+                    const int lim = std::min(hend, (kvh + 1) * nkvg);
+                    const TL_DECODE_KV_T * kbase;
+                    const TL_DECODE_KV_T * vbase;
 #ifndef TL_KV16_OFF
-                    vfloat32m1_t vsum = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
-                    for (int t2 = 0; t2 <= a->pos; t2 += 128) {
-                        size_t vlx = __riscv_vsetvl_e32m4((size_t)(a->pos + 1 - t2));
-                        vfloat32m4_t x = __riscv_vle32_v_f32m4(sc + t2, vlx);
-                        vfloat32m4_t e = vexp32(__riscv_vfsub_vf_f32m4(x, mx, vlx), vlx);
-                        __riscv_vse32_v_f32m4(sc + t2, e, vlx);
-                        vsum = __riscv_vfredusum_vs_f32m4_f32m1(e, vsum, vlx);
-                    }
-                    float sum = __riscv_vfmv_f_s_f32m1_f32(vsum);
+                    kbase = a->KC16 + ((size_t)l * NKV + kvh) * a->maxT * HD;
+                    vbase = a->VC16 + ((size_t)l * NKV + kvh) * a->maxT * HD;
 #else
-                    float sum = 0.0f;
-                    for (int t2 = 0; t2 <= a->pos; ++t2) { sc[t2] = expf(sc[t2] - mx); sum += sc[t2]; }
+                    kbase = a->KC + ((size_t)l * NKV + kvh) * a->maxT * HD;
+                    vbase = a->VC + ((size_t)l * NKV + kvh) * a->maxT * HD;
 #endif
-                    float inv = 1.0f / sum;
-                    vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vla);
-                    int u = 0;
-                    for (; u + 1 <= a->pos; u += 2) {
-                        float w0 = sc[u] * inv, w1 = sc[u + 1] * inv;
-                        acc = __riscv_vfmacc_vf_f32m4(acc, w0, LOADV(u), vla);
-                        acc = __riscv_vfmacc_vf_f32m4(acc, w1, LOADV(u + 1), vla);
+                    if (h + 1 < lim) {
+                        float * sc0 = g_sc[ith];
+                        float * sc1 = g_sc[ith] + a->maxT;
+                        decode_attn_pair(g_q, h, h + 1, kbase, vbase, g_att,
+                                         sc0, sc1, a->pos, vla, vlkv);
+                        h += 2;
+                    } else {
+                        decode_attn_one(g_q, h, kbase, vbase, g_att,
+                                        g_sc[ith], a->pos, vla, vlkv);
+                        h += 1;
                     }
-                    for (; u <= a->pos; ++u) {
-                        float w = sc[u] * inv;
-                        acc = __riscv_vfmacc_vf_f32m4(acc, w, LOADV(u), vla);
-                    }
-                    __riscv_vse32_v_f32m4(g_att + h * HD, acc, vla);
-#undef LOADK
-#undef LOADV
                 }
                 ctx->sync();
                 // 4. o_proj + residual
