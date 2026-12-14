@@ -338,8 +338,39 @@ static inline void pv_block_m32(const f16 *p, const f16 *v, float *o0, float *o1
     }
 }
 
+static int g_packmode = 2;   // wave 43: 0 = kk-outer (baseline), 1 = row-outer, 2 = row-outer vector loads (default)
+extern "C" void tl_prefill_attn_set_packmode(int m) { g_packmode = m; }
+
 // Pack 64 query rows: layout [kk][row][8], kk = dim/8, 16 KB for HD=128.
 static void pack_q64_e(const f16 *Q, int N, int h, int q0, f16 *qp) {
+    if (g_packmode == 1) {
+        const size_t vl8 = __riscv_vsetvl_e16m1(8);
+        for (int r = 0; r < BM64E; r++) {
+            const f16 *row = Q + ((size_t)h * N + q0 + r) * HD;
+            f16 *dst = qp + r * 8;
+            for (int kk = 0; kk < 16; kk++)
+                __riscv_vse16_v_f16m1(dst + kk * 512,
+                                      __riscv_vle16_v_f16m1(row + kk * 8, vl8), vl8);
+        }
+        return;
+    }
+    if (g_packmode == 2) {
+        const size_t vl64 = __riscv_vsetvl_e16m1(64);
+        for (int r = 0; r < BM64E; r++) {
+            const f16 *row = Q + ((size_t)h * N + q0 + r) * HD;
+            vfloat16m1_t va = __riscv_vle16_v_f16m1(row, vl64);
+            vfloat16m1_t vb = __riscv_vle16_v_f16m1(row + 64, vl64);
+            f16 *dst = qp + r * 8;
+            for (int k = 0; k < 8; k++) {
+                size_t vl8 = __riscv_vsetvl_e16m1(8);
+                __riscv_vse16_v_f16m1(dst + k * 512,
+                    __riscv_vslidedown_vx_f16m1(va, (size_t)(k * 8), vl64), vl8);
+                __riscv_vse16_v_f16m1(dst + (8 + k) * 512,
+                    __riscv_vslidedown_vx_f16m1(vb, (size_t)(k * 8), vl64), vl8);
+            }
+        }
+        return;
+    }
     // Scale Q by 1/8 here: multiplication by a power of two is exact in fp16, and
     // the smaller QK accumulator keeps the 8x8x8 dot in its accurate range (wave 5:
     // with unscaled Q the score magnitude of real Qwen3 K activations, k up to 475,
@@ -353,13 +384,16 @@ static void pack_q64_e(const f16 *Q, int N, int h, int q0, f16 *qp) {
         }
 }
 
-static void pack_k_e(const f16 *K, int N, int kh, f16 *kp) {
+// wave 43: hs is the element stride between KV heads (N*HD for the dense
+// prefill buffers, maxT*HD when reading the decode fp16 mirror in place).
+static void pack_k_e(const f16 *K, int N, long hs, int kh, f16 *kp) {
     const int nkt = N / 8;
     size_t vl8 = __riscv_vsetvl_e16m1(8);
     for (int kt = 0; kt < nkt; kt++)
         for (int kk = 0; kk < 16; kk++)
             for (int r = 0; r < 8; r++) {
-                const f16 *src = K + ((size_t)kh * N + kt * 8 + r) * HD + kk * 8;
+                const f16 *src = K + (size_t)kh * (size_t)hs
+                    + (size_t)(kt * 8 + r) * HD + kk * 8;
                 __riscv_vse16_v_f16m1(kp + ((size_t)kk * nkt + kt) * 64 + r * 8,
                                       __riscv_vle16_v_f16m1(src, vl8), vl8);
             }
@@ -368,19 +402,20 @@ static void pack_k_e(const f16 *K, int N, int kh, f16 *kp) {
 // Scalar 8x8 transpose: an 8-element strided vector load costs about 145 ns on
 // this core, so vectorizing this loop is 26x slower (wave-4 measurement).
 __attribute__((optimize("no-tree-vectorize")))
-static void pack_v_e(const f16 *V, int N, int kh, f16 *vt) {
+// wave 43: hs = KV head stride in elements, same convention as pack_k_e.
+static void pack_v_e(const f16 *V, int N, long hs, int kh, f16 *vt) {
     const int nkg = N / 8;
     for (int kg = 0; kg < nkg; kg++)
         for (int ds = 0; ds < 16; ds++) {
             f16 *dst = vt + ((size_t)kg * 16 + ds) * 64;
-            const f16 *src = V + ((size_t)kh * N + kg * 8) * HD + ds * 8;
+            const f16 *src = V + (size_t)kh * (size_t)hs + (size_t)(kg * 8) * HD + ds * 8;
             for (int r = 0; r < 8; r++)
                 for (int k = 0; k < 8; k++)
                     dst[r * 8 + k] = src[(size_t)k * HD + r];
         }
 }
 
-struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead; int qs; };
+struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead; int qs; long khs, vhs; };
 
 struct WkE {
     f16 *kp; f16 *vt; f16 *qp; float *s; f16 *pt; f16 *vtcm;
@@ -556,8 +591,8 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                 const int kh = t / qs, sub = t - kh * qs;
                 const int qb = sub * qc0 + (sub < qrem ? sub : qrem);
                 const int qc = qc0 + (sub < qrem ? 1 : 0);
-                pack_k_e(a.K, a.N, kh, w.kp);
-                pack_v_e(a.V, a.N, kh, w.vt);
+                pack_k_e(a.K, a.N, a.khs, kh, w.kp);
+                pack_v_e(a.V, a.N, a.vhs, kh, w.vt);
                 for (int hh = qb; hh < qb + qc; hh++)
                     attn_head_e(w, a, kh * a.nkvg + hh);
             }
@@ -574,8 +609,13 @@ static int attn_args_ok(const void * Q, const void * K, const void * V, const fl
 
 // Engine entry. Q/K/V fp16 (layouts above), O fp32 with row stride orow and head
 // stride ohead. N must be a multiple of 64 (qwen_prefill pads to that).
-extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K, const void * V,
-                                   float * O, int N, int NH, int nkvg, long orow, long ohead) {
+// wave 43: variant with explicit K/V head strides (elements). khs = vhs =
+// N*HD is the dense [NKV][N][HD] prefill buffer; maxT*HD reads the fp16
+// decode mirror of one layer directly, so the qkv pass no longer writes the
+// second prefill K/V copy.
+extern "C" int tl_prefill_attn_smt_hs(void * stream, const void * Q, const void * K, const void * V,
+                                      float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                      long khs, long vhs) {
     if (!stream) return -1;
     if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
     static bool inited = false;
@@ -583,10 +623,16 @@ extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K
                    for (int i = 0; i < 64; i++) g_ixbc[i] = (uint32_t)((i / 8) * 8);
                    inited = true; }
     ensure_kbufs(0, (size_t)(N / 8) * 16 * 64 * 2);
-    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, 1};
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, 1, khs, vhs};
     auto fut = launch_attn((spert::Stream *)stream, a, 0, 0, 4);
     fut.sync();
     return 0;
+}
+
+extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K, const void * V,
+                                   float * O, int N, int NH, int nkvg, long orow, long ohead) {
+    return tl_prefill_attn_smt_hs(stream, Q, K, V, O, N, NH, nkvg, orow, ohead,
+                                  (long)N * HD, (long)N * HD);
 }
 
 // wave 22: q-head split. A model whose KV heads do not fill the worker slots
@@ -606,7 +652,8 @@ extern "C" int tl_prefill_attn_smt_qs(void * stream, const void * Q, const void 
                    for (int i = 0; i < 64; i++) g_ixbc[i] = (uint32_t)((i / 8) * 8);
                    inited = true; }
     ensure_kbufs(0, (size_t)(N / 8) * 16 * 64 * 2);
-    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, qs};
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, qs,
+            (long)N * HD, (long)N * HD};
     auto fut = launch_attn((spert::Stream *)stream, a, 0, 0, 4);
     fut.sync();
     return 0;
@@ -629,7 +676,8 @@ extern "C" int tl_prefill_attn_smt2_qs(void * sA, void * sB, const void * Q, con
     const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
     ensure_kbufs(0, need);
     ensure_kbufs(4, need);
-    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, qs};
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, qs,
+            (long)N * HD, (long)N * HD};
     // Task t goes to global worker t (stream A 0-3, stream B 4-7), step 8.
     // A per-stream stride of 2 would re-run every task on two workers of the
     // same stream (bitwise identical output, ~2x the work; wave 22 measured it).
@@ -643,8 +691,9 @@ extern "C" int tl_prefill_attn_smt2_qs(void * sA, void * sB, const void * Q, con
 // wave 18: eight A100 workers on two 4-core streams, one KV head per worker.
 // Stream A takes KV heads 0..3 (pid), stream B 4..7 (pid+4); the head space is
 // walked with step 8 so a model with more than eight KV heads still covers all.
-extern "C" int tl_prefill_attn_smt2(void * sA, void * sB, const void * Q, const void * K, const void * V,
-                                    float * O, int N, int NH, int nkvg, long orow, long ohead) {
+extern "C" int tl_prefill_attn_smt2_hs(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                       float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                       long khs, long vhs) {
     if (!sA || !sB) return -1;
     if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
     static bool inited = false;
@@ -654,12 +703,18 @@ extern "C" int tl_prefill_attn_smt2(void * sA, void * sB, const void * Q, const 
     const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
     ensure_kbufs(0, need);
     ensure_kbufs(4, need);
-    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, 1};
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, 1, khs, vhs};
     auto fa = launch_attn((spert::Stream *)sA, a, 0, 0, 8);
     auto fb = launch_attn((spert::Stream *)sB, a, 4, 4, 8);
     fa.sync();
     fb.sync();
     return 0;
+}
+
+extern "C" int tl_prefill_attn_smt2(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                    float * O, int N, int NH, int nkvg, long orow, long ohead) {
+    return tl_prefill_attn_smt2_hs(sA, sB, Q, K, V, O, N, NH, nkvg, orow, ohead,
+                                   (long)N * HD, (long)N * HD);
 }
 
 extern "C" unsigned long long tl_prefill_attn_tcm() { return (unsigned long long)g_tcm_seen[0]; }

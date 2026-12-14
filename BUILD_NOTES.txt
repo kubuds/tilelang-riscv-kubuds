@@ -1416,3 +1416,54 @@ variant is the only lever left for the near-tie flips.
     (md5 4389257d, the wave-41 install) and libime2bridge.w41base.so (md5 67344445, wave 39).  A rebuild
     with the final header comment is byte-identical to the installed .so.
     Bench: bench/w42_silu.cpp, bench/w42_silu_main.cpp.
+
+73. wave 43 (2026-12-14): 0.6B prefill staging cleanup - vector Q pack, direct K/V mirror read, 8-way lm_head (bitwise, TTFT -1.5 to -3.0 percent).
+    Goal: wave 42 left the prefill at 846-863 ms (N=1024) with attention 170-182 ms and qkv 209-216 ms.  This wave
+    attacked the remaining staging copies; all changes are bitwise (logits maxdiff 0.0).
+    (a) Q pack loop reorder (riscv/prefill_attn_smt.cpp): pack_q64_e now loads each Q row with two 64-half
+    vector loads and emits the 16 8-half chunks with vfslide-down into the [kk][64][8] TCM block
+    (g_packmode default 2; 1 = row-outer scalar, 0 = old kk-outer baseline; knob
+    tl_prefill_attn_set_packmode).  Isolated arm (directkv=1, lm8=1): N=1024 median 849.3 -> 837.4 ms
+    (-11.9 ms), attention 174.9 -> 162.8 (-12.1); N=512 402.1 -> 397.1 ms (attention 61.3 -> 56.3);
+    logits maxdiff 0.0.
+    (b) Direct K/V mirror read: tl_prefill_attn_smt_hs / tl_prefill_attn_smt2_hs take explicit K/V head
+    strides (khs, vhs in elements; old entries wrap N*HD).  In the default SMT path (mode 1, no capture,
+    npad <= maxT) qwen_prefill_fwd passes the layer slice of KC16/VC16 (head stride maxT*HD); the qkv head
+    stage writes only the fp16 mirror (qk_head_2pass out16 = k16, f32_to_f16_v(v16)), dropping the second
+    pkh/pvh copy.  Knob TL_PREFILL_DIRECTKV / qwen_prefill_set_directkv/get (default 1).  Same-process
+    N=1024: kv-head 25.6 -> 18.5 ms, attention 170.1 -> 175.3 (+5.2, strided mirror read), net -4.0 ms
+    (843.3 -> 839.3 min); N=512 -1.1, N=256 -0.3, N=128 -1.0.
+    (c) lm_head 8-way (qwen_graph.cpp): block mode on two streams splits VOCAB into eight 32-aligned
+    chunks (151936 = 32*4748 -> four 594 + four 593 tiles), host argmax after both streams sync; four-way
+    path unchanged.  Knob TL_PREFILL_LM8 / qwen_prefill_set_lm8/get (default 1).  N=1024 ffn 458.2 ->
+    457.7 ms, total -0.4 ms: the lm_head was already small; kept for completeness.
+    Final same-process alternating A/B (5 prefill reps per arm, arm 0 = directkv0/lm80/packmode0 equals
+    wave 42, arm 1 = all defaults; loads 3.5-5.9): TTFT med N=128/256/512/1024 = 103.2/200.8/409.0/863.6
+    -> 101.3/197.8/397.3/837.8 ms (-1.8/-1.5/-2.9/-3.0 percent); N=1024 min 862.5 -> 836.3 ms; phases at
+    1024 qkv 215.0 -> 208.8, attention 181.5 -> 162.9, ffn 465.8 -> 464.5, kv-head 19.2 -> 13.3.
+    Correctness: prefill logits bitwise equal to wave 42 at all four lengths (maxdiff 0.0, npy cmp), first
+    tokens 6551/6777/2613/311, greedy 16 ids equal; tails N=8/32/130/1000 logits maxdiff 0.0 (column mode
+    included).  Knobs off (d0 l0 pack0) is byte-identical to wave 42.
+    Negative results (all reverted / not enabled):
+    - pack_q fusion into the qkv head stage (packed Q written straight from qk_head_2pass, attention reads
+      it from main memory instead of the TCM block): bitwise, but N=1024 TTFT +30 ms (q-head 23 -> 37 ms,
+      attention 174 -> 190 ms; qk_block reloads Q from main memory per key block).
+    - residual add_row_v vectorization: bitwise, ffn total +18 ms while the instrumented residual span
+      saved only ~2 ms.
+    - silu entirely in f16 arithmetic (wave-42 probe variant B, engine silu 58.0 -> 56.0 ms, TTFT
+      845.1 -> 842.0 ms = -0.4 percent; logits maxdiff 0.53-0.78, ids equal): numeric change not worth
+      <0.5 percent; header not kept.
+    - dynamic 16-token block queue (atomic fetch_add shared across the two streams): bitwise, N=1024
+      843.4 -> 843.2 ms, no gain; block-mode workers are balanced (the ffn total minus worker-0 split is
+      launch/sync overhead, not imbalance).
+    Regressions: full per-file matrix before the final loop reorder cpu 9 files 88 passed / llvm 5 files 18
+    passed (TL_PRELOAD=1 via tlrun); final build re-ran cpu/llvm atomic 25/3 passed, attn engine N=128
+    rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393216, smt vs smt2 N=256 bitwise; ds1b smoke N=128 286.8 ms
+    (qkv 23.8 attn 8.8 ffn 219.6), dense smoke qwen17 14 tok prefill 125.8 ms, decode 53.22 ms/tok,
+    output "The first computers were built in the".
+    Installed: libime2bridge.so <- w43 (md5 4c8203d3), libdense.so <- w43 (md5 dd605a7e); rollbacks
+    libime2bridge.w42.so (md5 0dc53c0f), libdense.w43base.so (md5 0d24e534).  libds7b.so stays at the
+    wave-36 install (md5 3002831b); libds7b.w43.so built (md5 0aefb195) but not installed (DS-7B not
+    revalidated this wave; the shared kernel change is bitwise).
+    Harness/scratch: /work/mahiru/tl-campaign/work/w43/{w43_final.py,w43_knob.py,w43_packmode.py,
+    w43_dyn.py,w43_silu16.py,final_ab_sameproc.json}.

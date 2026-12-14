@@ -997,6 +997,12 @@ extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K
                                    float * O, int N, int NH, int nkvg, long orow, long ohead);
 extern "C" int tl_prefill_attn_smt2(void * sA, void * sB, const void * Q, const void * K, const void * V,
                                     float * O, int N, int NH, int nkvg, long orow, long ohead);
+extern "C" int tl_prefill_attn_smt_hs(void * stream, const void * Q, const void * K, const void * V,
+                                      float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                      long khs, long vhs);
+extern "C" int tl_prefill_attn_smt2_hs(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                       float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                       long khs, long vhs);
 extern "C" unsigned long long tl_prefill_attn_tcm();
 
 namespace qg {
@@ -1015,6 +1021,8 @@ static int     g_nw = 0;            // wave 26: 0 auto, 4 or 8 = block-mode work
 static int     g_siluf = 1;          // wave 28: 1 = fused silu + A16 pack in block mode (no f32 silu staging write)
 static int     g_silur = 1;         // wave 42: 1 = sigmoid reciprocal via vfrec7 + 2 Newton (bitwise)
 static int     g_gf16 = 1;           // wave 41: 1 = f16 gate/up staging (f16 GEMM epilogue + f16 silu read)
+static int     g_directkv = 1;       // wave 43: 1 = attention reads K/V from the decode fp16 mirror directly
+static int     g_lm8 = 1;            // wave 43: 1 = lm_head split over 8 workers (two streams)
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
 static double  g_qkv_ms = 0.0;
@@ -1087,6 +1095,12 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_REC7")) {
         g_silur = atoi(e) ? 1 : 0;
     }
+    if (const char * e = getenv("TL_PREFILL_DIRECTKV")) {
+        g_directkv = atoi(e) ? 1 : 0;
+    }
+    if (const char * e = getenv("TL_PREFILL_LM8")) {
+        g_lm8 = atoi(e) ? 1 : 0;
+    }
     m16_init_consts();
     struct timespec tt0;
     clock_gettime(CLOCK_MONOTONIC, &tt0);
@@ -1123,6 +1137,15 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         g_xor_want = 0;
     }
     const int npad = (n + 63) & ~63;
+    // wave 43: the SMT attention can read K/V straight from the decode fp16
+    // mirror (layer slice, head stride maxT*HD), so the qkv pass writes each
+    // K/V row once instead of twice.  Capture and the OpenBLAS path keep the
+    // dense prefill K/V buffers; npad must stay inside the mirror allocation.
+#ifndef TL_KV16_OFF
+    const int direct_kv = (g_directkv && g_attn_mode == 1 && g_cap_layer < 0 && npad <= maxT) ? 1 : 0;
+#else
+    const int direct_kv = 0;
+#endif
     const size_t need = (size_t)n * NH * HD;
     if (need > g_pq_cap) {
         free(g_pq);
@@ -1179,7 +1202,8 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         // short prompts where there are fewer blocks than workers.
         auto qkv_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
                              float * xb, float * pq, _Float16 * pqh, _Float16 * pkh, _Float16 * pvh,
-                             int n, int npad, int l, int need_pq, int wbase, int nw, int blk) {
+                             int n, int npad, int l, int need_pq, int direct_kv,
+                             int wbase, int nw, int blk) {
             const uint32_t wid = (uint32_t)wbase + ctx->program_id(0);
             const int si = blk ? (int)wid : 0;   // staging slot: private or shared
             const size_t a_row16 = a_row * 16;
@@ -1247,11 +1271,17 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                             ? a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD : nullptr;
                         _Float16 * k16 = a->KC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD;
                         _Float16 * v16 = a->VC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD;
-                        qk_head_2pass(kv, a->kn[l], a->cosT, a->sinT, i,
-                                      pkh + ((size_t)h * npad + i) * HD, kc32, k16);
-                        if (g_attn_mode == 0)
-                            memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD, vv, HD * sizeof(float));
-                        f32_to_f16_v(pvh + ((size_t)h * npad + i) * HD, vv, HD, v16);
+                        if (direct_kv) {
+                            // wave 43: write the fp16 mirror only; attention reads it.
+                            qk_head_2pass(kv, a->kn[l], a->cosT, a->sinT, i, k16, nullptr);
+                            f32_to_f16_v(v16, vv, HD);
+                        } else {
+                            qk_head_2pass(kv, a->kn[l], a->cosT, a->sinT, i,
+                                          pkh + ((size_t)h * npad + i) * HD, kc32, k16);
+                            if (g_attn_mode == 0)
+                                memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD, vv, HD * sizeof(float));
+                            f32_to_f16_v(pvh + ((size_t)h * npad + i) * HD, vv, HD, v16);
+                        }
 #endif
                     }
                 }
@@ -1268,10 +1298,10 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         const int blk = (g_blk >= 0) ? g_blk : (nblk >= 4 ? 1 : 0);
         const int nw = (blk && st2 && g_nw != 4) ? 8 : 4;
         auto fa = st->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq, g_qh, g_kh, g_vh,
-                             n, npad, l, need_pq, 0, nw, blk);
+                             n, npad, l, need_pq, direct_kv, 0, nw, blk);
         if (blk && st2 && nw == 8) {
             auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq, g_qh,
-                                   g_kh, g_vh, n, npad, l, need_pq, 4, 8, 1);
+                                   g_kh, g_vh, n, npad, l, need_pq, direct_kv, 4, 8, 1);
             if (!fa2.valid()) fprintf(stderr, "wave19: qkv stream2 launch not admitted\n");
             fa.sync();
             fa2.sync();
@@ -1289,12 +1319,22 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         int arc = -1;
         if (g_attn_mode == 1) {
             spert::Stream * st2 = qg::get_stream2();
+            const void * ak = g_kh;
+            const void * av = g_vh;
+            long khs = (long)npad * HD, vhs = khs;
+#ifndef TL_KV16_OFF
+            if (direct_kv) {
+                ak = a.KC16 + (size_t)l * NKV * maxT * HD;
+                av = a.VC16 + (size_t)l * NKV * maxT * HD;
+                khs = vhs = (long)maxT * HD;
+            }
+#endif
             if (st2)
-                arc = tl_prefill_attn_smt2(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
-                                           (long)NH * HD, (long)HD);
+                arc = tl_prefill_attn_smt2_hs(st, st2, g_qh, ak, av, g_pa, npad, NH, NH / NKV,
+                                              (long)NH * HD, (long)HD, khs, vhs);
             if (arc != 0)
-                arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
-                                          (long)NH * HD, (long)HD);
+                arc = tl_prefill_attn_smt_hs(st, g_qh, ak, av, g_pa, npad, NH, NH / NKV,
+                                             (long)NH * HD, (long)HD, khs, vhs);
         }
         if (arc != 0) {
             if (g_attn_mode == 1)
@@ -1479,20 +1519,27 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         // layer, so the last xb row is final; splitting VOCAB four ways on
         // stream 1 is ~4x faster than the single-worker GEMV (~40 ms at N=1024).
         if (blk && l == NL - 1) {
-            auto fh = st->launch(
-                spert::Grid{4u},
-                [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row, float * xb, int n) {
-                    const uint32_t wid = ctx->program_id(0);
-                    uint8_t * qai = qa + (size_t)wid * a_row * 16;
-                    const float * xl = xb + (size_t)(n - 1) * HID;
-                    rmsnorm(xl, a->nf, g_xn[wid], HID, 1e-6f);
-                    spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[wid], HID, qai);
-                    const int per = (VOCAB + 3) / 4, n0 = (int)wid * per;
-                    const int n1 = std::min((int)VOCAB, n0 + per);
+            // wave 43: split the VOCAB tiles over eight workers on two streams
+            // when block mode already runs eight (tile boundaries stay 32-aligned).
+            const int nw_lm = (g_lm8 && st2 && nw == 8 && (VOCAB % 32) == 0 && (VOCAB / 32) >= 8) ? 8 : 4;
+            auto lm_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
+                                float * xb, int n, int wbase, int nw_lm) {
+                const uint32_t wid = (uint32_t)wbase + ctx->program_id(0);
+                uint8_t * qai = qa + (size_t)wid * a_row * 16;
+                const float * xl = xb + (size_t)(n - 1) * HID;
+                rmsnorm(xl, a->nf, g_xn[wid], HID, 1e-6f);
+                spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[wid], HID, qai);
+                const int nt = VOCAB / 32, base = nt / nw_lm, rem = nt % nw_lm;
+                const int t0 = (int)wid * base + std::min((int)wid, rem);
+                const int tc = base + ((int)wid < rem ? 1 : 0);
+                const int n0 = t0 * 32, n1 = std::min((int)VOCAB, (t0 + tc) * 32);
+                if (n0 < n1) {
                     const size_t g = (size_t)(HID / 32) * 576;
                     const uint8_t * b = (const uint8_t *)a->lm + (size_t)(n0 / 32) * g;
                     spacemit_kernels::ime2::gemm_kernel_i8i4(32, qai, b, nullptr, a->logits + n0, 1,
                                                              (size_t)(n1 - n0), HID / 32, VOCAB);
+                }
+                if (nw_lm == 4) {
                     ctx->sync();
                     if (wid == 0) {
                         int best = 0;
@@ -1500,10 +1547,24 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         for (int i = 1; i < VOCAB; ++i) if (a->logits[i] > bv) { bv = a->logits[i]; best = i; }
                         a->logits[VOCAB] = (float)best;
                     }
-                },
-                &a, g_qa, a_row, xb, n);
-            if (!fh.valid()) fprintf(stderr, "wave19: lm_head launch not admitted\n");
-            fh.sync();
+                }
+            };
+            if (nw_lm == 8) {
+                auto f1 = st->launch(spert::Grid{4u}, lm_kernel, &a, g_qa, a_row, xb, n, 0, 8);
+                auto f2 = st2->launch(spert::Grid{4u}, lm_kernel, &a, g_qa, a_row, xb, n, 4, 8);
+                if (!f1.valid()) fprintf(stderr, "wave43: lm_head launch1 not admitted\n");
+                if (!f2.valid()) fprintf(stderr, "wave43: lm_head launch2 not admitted\n");
+                f1.sync();
+                f2.sync();
+                int best = 0;
+                float bv = a.logits[0];
+                for (int i = 1; i < VOCAB; ++i) if (a.logits[i] > bv) { bv = a.logits[i]; best = i; }
+                a.logits[VOCAB] = (float)best;
+            } else {
+                auto fh = st->launch(spert::Grid{4u}, lm_kernel, &a, g_qa, a_row, xb, n, 0, 4);
+                if (!fh.valid()) fprintf(stderr, "wave19: lm_head launch not admitted\n");
+                fh.sync();
+            }
         }
         clock_gettime(CLOCK_MONOTONIC, &tf1);
         g_ffn_ms += (tf1.tv_sec - tf0.tv_sec) * 1e3 + (tf1.tv_nsec - tf0.tv_nsec) * 1e-6;
@@ -1522,6 +1583,10 @@ extern "C" void qwen_prefill_set_nw(int n) { qg::g_nw = (n == 4 || n == 8) ? n :
 extern "C" void qwen_prefill_set_siluf(int m) { qg::g_siluf = m ? 1 : 0; }
 extern "C" void qwen_prefill_set_gf16(int m) { qg::g_gf16 = m ? 1 : 0; }
 extern "C" void qwen_prefill_set_rec7(int m) { qg::g_silur = m ? 1 : 0; }
+extern "C" void qwen_prefill_set_directkv(int m) { qg::g_directkv = m ? 1 : 0; }
+extern "C" int qwen_prefill_get_directkv() { return qg::g_directkv; }
+extern "C" void qwen_prefill_set_lm8(int m) { qg::g_lm8 = m ? 1 : 0; }
+extern "C" int qwen_prefill_get_lm8() { return qg::g_lm8; }
 extern "C" int qwen_prefill_get_rec7() { return qg::g_silur; }
 extern "C" int qwen_prefill_get_gf16() { return qg::g_gf16; }
 extern "C" int qwen_prefill_get_siluf() { return qg::g_siluf; }
