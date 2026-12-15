@@ -1632,3 +1632,45 @@ variant is the only lever left for the near-tie flips.
     Rollbacks: .pre-w47.so cc1b2ff2 / 53119342 / 115ddcd9 (wave 46).
     Harness: /work/mahiru/tl-campaign/work/w47/{w47_xor_ab.py,w47_ds1b_ab.py,w47_ds7b_ab.py,
     w47_dense_ab.py,w47_dense2_ab.py,build_w47.sh}.
+
+78. wave 48 (2026-12-15): prefill attention softmax/epilogue trees without extra vrgather rounds (bitwise).
+    Motivation: after wave 39 the row max still cost ~0.9 ms/layer (seven chained vfslide1down +
+    seven masked vfmax + one vrgather broadcast per 8-row group per key block) and rowsum8 in the
+    epilogue still used three vrgather rounds (wave 39 measured ~165 ns per vrgather.vv).  A tree
+    with vslidedown.vx by 1/2/4 and lane masks needs no extra gathers:
+      rowmax8_s: shift 1,2,4 with g_rm_mask[0/1/3] -> max in lane 0 of each 8-lane row, one vrgather
+        broadcast (same single gather as wave 39; three slides instead of seven).
+      rowsum8_t: shift 1,2,4 with g_rs_mask[0..2] (even lanes / %4==0 / %8==0) + one vrgather
+        broadcast; computes ((x0+x1)+(x2+x3))+((x4+x5)+(x6+x7)) in the same order as the three
+        XOR-shuffle rounds, so the sum is bitwise equal.
+    Change: riscv/prefill_attn_smt.cpp only (shared by libime2bridge, libdense and libds7b); the
+    now-unused ix1/ix2/ix4 vector loads in attn_head_e were removed.
+    Kernel probe (bench/w39_main.cpp, N=1024, two 4-core streams, 12 reps x2 interleaved, min/mean):
+      wave-47 kernel 5.75-5.76/5.83-5.84 ms/layer -> row max tree 5.56-5.58/5.61-5.62 -> plus row sum
+      tree 5.50-5.51/5.55-5.60 ms/layer (-0.25 ms/layer, -4.3 percent); O dumps bitwise equal.
+    Negative probes (no functional change; harness sources in work/w48): pack_q/pack_k/pack_v are at
+      the vector issue floor.  vluxei16 gathered 8x8 tiles (one load + one store per tile) was 2.0x
+      slower (11.23 ms/layer) though bitwise; 8x16-byte loads + masked vslideup assembly was slower
+      by 0.16 (pack_q), 0.33 (pack_k) and 0.48 (pack_v) ms/layer; masked-store pack_q, batched-load
+      pack_v and 8-way unrolled pack_k were neutral (-0.02..0.05 ms/layer).  Also tried and rejected:
+      f16 O staging (wave-45 candidate) gave logits maxdiff 0.5-0.75, flipped N=256 greedy ids and
+      only -1.7 ms TTFT at N=1024 (0.2 percent) because the o_proj pack is compute-bound, matching
+      wave 40; not kept.
+    Engine (Qwen3-0.6B all-Q4_0, MAXT 2048, warm, independent processes via tlrun, load 3.3-4.9):
+      attention phase N=128/512/1024 = 10.1 -> 9.6, 56.9 -> 54.8, 163.5 -> 155.9 ms (second pair;
+      first pair 9.8 -> 9.8, 56.3 -> 54.4, 163.7 -> 157.3); total TTFT within load drift
+      (new 763.4-775.7 vs old 767.5-794.8 min); logits npy md5 identical at 128/256/512/1024
+      (e61d1f0f, d2f3cdf8, e15b9e0d, e58e62b6) and greedy 16 ids identical.
+    Cross-model bitwise (old vs new library, independent processes, N=1024): DS-1.5B prefill
+      logits/ids md5 equal (15d0e3b6/15ab1713), attention phase 157.3 -> 149.5 ms; DS-7B equal
+      (0d338507/15ab1713), attention 303.0 -> 290.9 ms; dense qwen17 prompt prefill/gen logits md5
+      equal (662d1f62/381ab340).
+    Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 via tlrun);
+      bench/test_prefill_attn_engine.py N=128 rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393216;
+      test_prefill_attn_smt2.py N=256 bitwise_equal True rel 1.654e-04.
+    Installed: libime2bridge.so <- w48 a03ac441cb4c65ac9563c5c3fd73995e; libdense.so <- w48
+      9c4d40fb9ae78f50ccdebddcdac5a804; libds7b.so <- w48 3aac3940018be5fca7ce326f40878b05.
+      Rollbacks: .pre-w48.so cd1ce299 / 83238b1b / 7c59d8b7 (wave 47).  Installed-lib smoke N=1024
+      prefill logits md5 e58e62b6.
+    Harness: /work/mahiru/tl-campaign/work/w48/ (w48_one.py, w48_ab.py, build_w48.sh, probe sources
+      w48_tree.cpp/w48_rs.cpp/w48_*.cpp and the O bins).

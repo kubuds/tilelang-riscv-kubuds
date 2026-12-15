@@ -35,6 +35,7 @@ static inline vfloat32m2_t rowmax8_e(vfloat32m2_t v, vuint32m2_t x1, vuint32m2_t
 // of every row. Max over the same eight finite values, so bitwise equal to the
 // XOR-shuffle tree.
 static uint64_t g_rm_mask[7];
+static uint64_t g_rs_mask[3];
 static void init_rm_masks() {
     for (int k = 0; k < 7; k++) {
         uint64_t m = 0;
@@ -42,13 +43,44 @@ static void init_rm_masks() {
             if ((i % 8) <= 6 - k) m |= (uint64_t)1 << i;
         g_rm_mask[k] = m;
     }
-}
-static inline vfloat32m2_t rowmax8_s(vfloat32m2_t v, vuint32m2_t xbc, size_t vl) {
-    for (int k = 0; k < 7; k++) {
-        vbool16_t mk = __riscv_vlm_v_b16((const uint8_t *)&g_rm_mask[k], vl);
-        vfloat32m2_t s = __riscv_vfslide1down_vf_f32m2(v, 0.0f, vl);
-        v = __riscv_vfmax_vv_f32m2_m(mk, v, s, vl);
+    for (int st = 0; st < 3; st++) {
+        int mod = 1 << (st + 1);
+        uint64_t m = 0;
+        for (int i = 0; i < 64; i++)
+            if ((i % mod) == 0) m |= (uint64_t)1 << i;
+        g_rs_mask[st] = m;
     }
+}
+// wave 48: 3-stage slide tree (shift 1, 2, 4) instead of seven shift-1 steps.
+// The masks reuse g_rm_mask[0/1/3]; lane 0 of each 8-lane row holds the full
+// max, then one vrgather broadcasts it.  Max over the same finite values, so
+// bitwise equal.  Kernel probe: 5.75 -> 5.56 ms/layer.
+static inline vfloat32m2_t rowmax8_s(vfloat32m2_t v, vuint32m2_t xbc, size_t vl) {
+    vbool16_t m1 = __riscv_vlm_v_b16((const uint8_t *)&g_rm_mask[0], vl);
+    vbool16_t m2 = __riscv_vlm_v_b16((const uint8_t *)&g_rm_mask[1], vl);
+    vbool16_t m4 = __riscv_vlm_v_b16((const uint8_t *)&g_rm_mask[3], vl);
+    vfloat32m2_t s = __riscv_vslidedown_vx_f32m2(v, 1, vl);
+    v = __riscv_vfmax_vv_f32m2_m(m1, v, s, vl);
+    s = __riscv_vslidedown_vx_f32m2(v, 2, vl);
+    v = __riscv_vfmax_vv_f32m2_m(m2, v, s, vl);
+    s = __riscv_vslidedown_vx_f32m2(v, 4, vl);
+    v = __riscv_vfmax_vv_f32m2_m(m4, v, s, vl);
+    return __riscv_vrgather_vv_f32m2(v, xbc, vl);
+}
+// wave 48: row sum tree with 3 masked slidedowns + one broadcast gather.  It
+// computes ((x0+x1)+(x2+x3))+((x4+x5)+(x6+x7)) in the same order as the three
+// gather rounds, so the result is bitwise equal.  Epilogue probe: 5.58 -> 5.50
+// ms/layer.
+static inline vfloat32m2_t rowsum8_t(vfloat32m2_t v, vuint32m2_t xbc, size_t vl) {
+    vbool16_t m2 = __riscv_vlm_v_b16((const uint8_t *)&g_rs_mask[0], vl);
+    vbool16_t m4 = __riscv_vlm_v_b16((const uint8_t *)&g_rs_mask[1], vl);
+    vbool16_t m8 = __riscv_vlm_v_b16((const uint8_t *)&g_rs_mask[2], vl);
+    vfloat32m2_t s1 = __riscv_vslidedown_vx_f32m2(v, 1, vl);
+    v = __riscv_vfadd_vv_f32m2_m(m2, v, s1, vl);
+    vfloat32m2_t s2 = __riscv_vslidedown_vx_f32m2(v, 2, vl);
+    v = __riscv_vfadd_vv_f32m2_m(m4, v, s2, vl);
+    vfloat32m2_t s4 = __riscv_vslidedown_vx_f32m2(v, 4, vl);
+    v = __riscv_vfadd_vv_f32m2_m(m8, v, s4, vl);
     return __riscv_vrgather_vv_f32m2(v, xbc, vl);
 }
 
@@ -435,9 +467,6 @@ static unsigned long g_base_seen[8];
 static void attn_head_e(WkE &w, const WArgs &a, int h) {
     const size_t vl = 64;
     const vuint32m2_t ixbc = __riscv_vle32_v_u32m2(g_ixbc, vl);
-    const vuint32m2_t ix1 = __riscv_vle32_v_u32m2(g_ix1, vl);
-    const vuint32m2_t ix2 = __riscv_vle32_v_u32m2(g_ix2, vl);
-    const vuint32m2_t ix4 = __riscv_vle32_v_u32m2(g_ix4, vl);
     const int N = a.N, nkt = N / 8;
 const int nqb = N / BM64E;
     for (int i = 0; i < nqb; i++) {
@@ -527,7 +556,7 @@ const int nqb = N / BM64E;
         float invl[8];
         for (int g = 0; g < BM64E / 8; g++) {
             const float *acc = w.ot + g * 1024;
-            vfloat32m2_t lvv = rowsum8(__riscv_vle32_v_f32m2(w.lv[g], vl), ix1, ix2, ix4, vl);
+            vfloat32m2_t lvv = rowsum8_t(__riscv_vle32_v_f32m2(w.lv[g], vl), ixbc, vl);
             float lt[64];
             st32(lt, lvv, vl);
             for (int q = 0; q < 8; q++) invl[q] = 1.0f / lt[q * 8];
