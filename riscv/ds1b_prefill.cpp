@@ -60,6 +60,44 @@ static inline void rmsnorm(const float * x, const float * w, float * y, int n, f
 
 #include "prefill_m16.h"
 
+// wave 47: pre-XOR'd copy of the packed prefill weights (same 576 B k-block
+// layout as ime2_repack_q4). The m16 GEMM inner loop drops its four vxor
+// nibble-bias instructions; output is bitwise equal. Built once per process
+// (one copy per weight tensor; TL_PREFILL_XOR=0 disables).
+static uint8_t * g_xor_blob = nullptr;
+static int g_xor_want = 1;
+static int g_xor_built = 0;
+static const uint8_t * g_xw[NL][7];
+static const int g_wn[7] = {NH * HD, NKV * HD, NKV * HD, HID, FF, FF, HID};
+static const int g_wk[7] = {HID, HID, HID, NH * HD, HID, HID, FF};
+static inline bool g_xor_on() { return g_xor_want && g_xor_built; }
+static inline const void * Bp(const void * orig, int l, int m) {
+    return g_xor_on() ? (const void *)g_xw[l][m] : orig;
+}
+static int ensure_xor(const Args & a) {
+    if (g_xor_built) return 0;
+    size_t layer_bytes = 0;
+    for (int m = 0; m < 7; ++m) layer_bytes += (size_t)g_wn[m] * g_wk[m] * 9 / 16;
+    const size_t need = layer_bytes * NL;
+    uint8_t * blob = (uint8_t *)aligned_alloc(64, need);
+    if (!blob) return -1;
+#pragma omp parallel for schedule(static)
+    for (int l = 0; l < NL; ++l) {
+        const void * p7[7] = {a.wq[l], a.wk[l], a.wv[l], a.wo[l], a.wg[l], a.wu[l], a.wd[l]};
+        uint8_t * dst = blob + (size_t)l * layer_bytes;
+        for (int m = 0; m < 7; ++m) {
+            const size_t nblk = (size_t)(g_wn[m] / 32) * (g_wk[m] / 32);
+            xor_copy_blocks(dst, (const uint8_t *)p7[m], nblk);
+            g_xw[l][m] = dst;
+            dst += nblk * 576;
+        }
+    }
+    g_xor_blob = blob;
+    g_xor_built = 1;
+    return 0;
+}
+
+
 // 16-token staging, one private slot per worker (block round-robin)
 static float g_xn[8][HID];
 static float g_xs[8][16][HID];
@@ -171,6 +209,11 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
 
     spert::Stream * st = (spert::Stream *)ds1b_stream();
     if (!st) return -1;
+    if (const char * e = getenv("TL_PREFILL_XOR")) g_xor_want = atoi(e) ? 1 : 0;
+    if (g_xor_want && ensure_xor(a) != 0 && !g_xor_built) {
+        fprintf(stderr, "ds1b_prefill: pre-XOR weights unavailable, in-kernel XOR kept\n");
+        g_xor_want = 0;
+    }
 
     const size_t paneed = (size_t)npad * NH * HD;
     if (paneed > g_pa_cap) {
@@ -231,7 +274,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (n0 >= n1) return;
                 const size_t g = (size_t)(K / 32) * 576;
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
-                m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, false);
+                m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
             for (int i0 = blk ? 16 * (int)wid : 0; i0 < n; i0 += (blk ? 16 * nw : 16)) {
                 const int m = std::min(16, n - i0);
@@ -245,9 +288,9 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_qb[0] += t1 - t0;
                 t0 = now_ms();
                 uint8_t * a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
-                gemm16_slice(a->wq[l], a16, g_q4[si], NH * HD, HID);
-                gemm16_slice(a->wk[l], a16, g_k4[si], NKV * HD, HID);
-                gemm16_slice(a->wv[l], a16, g_v4[si], NKV * HD, HID);
+                gemm16_slice(Bp(a->wq[l], l, 0), a16, g_q4[si], NH * HD, HID);
+                gemm16_slice(Bp(a->wk[l], l, 1), a16, g_k4[si], NKV * HD, HID);
+                gemm16_slice(Bp(a->wv[l], l, 2), a16, g_v4[si], NKV * HD, HID);
                 t1 = now_ms();
                 if (wid == 0) g_qb[1] += t1 - t0;
                 t0 = now_ms();
@@ -357,7 +400,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (n0 >= n1) return;
                 const size_t g = (size_t)(K / 32) * 576;
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
-                m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, false);
+                m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
             const int per_o = blk ? HID : (HID + 3) / 4, o0 = blk ? 0 : (int)wid * per_o;
             const int o1 = blk ? HID : std::min((int)HID, o0 + per_o);
@@ -379,7 +422,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
                 double t0 = now_ms();
                 uint8_t * a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
-                gemm16_slice(a->wo[l], a16, g_o4[si], HID, NH * HD);
+                gemm16_slice(Bp(a->wo[l], l, 3), a16, g_o4[si], HID, NH * HD);
                 double t1 = now_ms();
                 if (wid == 0) g_fb[0] += t1 - t0;
                 if (!blk) ctx->sync();
@@ -400,8 +443,8 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_fb[2] += t1 - t0;
                 t0 = now_ms();
                 uint8_t * a16p = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
-                gemm16_slice(a->wg[l], a16p, g_g4[si], FF, HID);
-                gemm16_slice(a->wu[l], a16p, g_u4[si], FF, HID);
+                gemm16_slice(Bp(a->wg[l], l, 4), a16p, g_g4[si], FF, HID);
+                gemm16_slice(Bp(a->wu[l], l, 5), a16p, g_u4[si], FF, HID);
                 t1 = now_ms();
                 if (wid == 0) g_fb[3] += t1 - t0;
                 t0 = now_ms();
@@ -427,7 +470,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_fb[6] += t1 - t0;
                 t0 = now_ms();
                 if (!siluf) quantize_pack16(g_g4[si], FF, nullptr, a16p);
-                gemm16_slice(a->wd[l], a16p, g_d4[si], HID, FF);
+                gemm16_slice(Bp(a->wd[l], l, 6), a16p, g_d4[si], HID, FF);
                 t1 = now_ms();
                 if (wid == 0) g_fb[5] += t1 - t0;
                 if (!blk) ctx->sync();
@@ -500,6 +543,8 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
 
 extern "C" void ds1b_prefill_set_blk(int mode) { dsp::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
 extern "C" void ds1b_prefill_set_attn_qs(int qs) { dsp::g_attn_qs = qs > 0 ? qs : -1; }
+extern "C" void ds1b_prefill_set_xor(int m) { dsp::g_xor_want = m ? 1 : 0; }
+extern "C" int ds1b_prefill_get_xor() { return dsp::g_xor_on() ? 1 : 0; }
 extern "C" void ds1b_prefill_set_siluf(int m) { dsp::g_siluf = m ? 1 : 0; }
 extern "C" int ds1b_prefill_get_siluf() { return dsp::g_siluf; }
 extern "C" int ds1b_prefill_get_attn_qs() { return dsp::g_attn_qs_used; }

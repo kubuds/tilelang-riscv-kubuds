@@ -160,7 +160,7 @@ def main():
     ap.add_argument("--diag", action="store_true")
     ap.add_argument("--new-only", action="store_true")
     ap.add_argument("--attn", default="smt", choices=["smt", "blas", "both"])
-    ap.add_argument("--xor", type=int, default=0, help="1 = pre-XOR weights + nox kernel (wave 13; measured 0.95x, default off)")
+    ap.add_argument("--xor", type=int, default=None, help="1 = pre-XOR weights + nox kernel, 0 = in-kernel XOR, unset = engine default (wave 47: on)")
     ap.add_argument("--xor-ab", action="store_true", help="A/B the pre-XOR GEMM path at each N")
     ap.add_argument("--repeat", type=int, default=0, help="run prefill_new k times, print pairwise logit maxdiff")
     ap.add_argument("--time-decode", type=int, default=0, help="after prefill_new, time this many decode steps")
@@ -176,10 +176,13 @@ def main():
 
     warm = all_ids[:8]
     set_attn(0 if args.attn == "blas" else 1)
-    print("xor state", set_xor(args.xor))
+    if args.xor is not None:
+        print("xor state", set_xor(args.xor))
     prefill_old(warm)
     prefill_new(warm)
-    print("attn modes", args.attn, "xor", set_xor(args.xor))
+    if args.xor is not None:
+        set_xor(args.xor)
+    print("attn modes", args.attn, "xor", lib.qwen_prefill_get_xor() if hasattr(lib, "qwen_prefill_get_xor") else -1)
 
     if args.repeat:
         for n in [int(x) for x in args.ns.split(",")]:

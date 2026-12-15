@@ -1592,3 +1592,43 @@ variant is the only lever left for the near-tie flips.
     libds7b.pre-w46.so e42148f4 (w45).
     Harness: /work/mahiru/tl-campaign/work/w46/{w46_packfast.cpp,w46_pack_ab.py,w46_bench.py,
     w46_dense_smoke.py,packab1.json,old*.npy,new*.npy,ds1_*,ds7_*,q17_*}.
+
+77. wave 47 (2026-12-15): pre-XOR packed prefill weights enabled by default in all four prefill engines, bitwise.
+    Motivation: the m16 GEMM inner loop (VGM in riscv/qwen_graph.cpp and riscv/prefill_m16.h) spends four
+    vxor.vx per k-block removing the Q4_0 +8 nibble bias; wave 13 had measured pre-XOR slower and left it off.
+    Re-measured on the wave-46 tree it is a clean win everywhere: 4 vxor out of ~38 instructions per k-block
+    per 32-column tile, and the output is bitwise equal (maxdiff 0.0 in every A/B).
+    Change: default g_xor_want = 1 in qwen_graph.cpp (0.6B), ds1b_prefill.cpp, ds7b_prefill.cpp and
+    dense_prefill.cpp (runtime dims; blob rebuilt when dims or first weight pointer changes).
+    TL_PREFILL_XOR=0 or the per-engine set_xor(0) disables; qwen_prefill_cli.py --xor now defaults to the
+    engine default (unset; 0/1 still force). ensure_xor builds the copy in parallel over layers with
+    OpenMP and copies/XORs the 576 B blocks with a vector loop (xor_copy_blocks in prefill_m16.h, shared by
+    DS/dense; same helper in qwen_graph.cpp): portable e8m1/e8m4 vsetvl loop, X100 VLEN 256 / A100 1024.
+    One-time copy size = 9/16 B per weight: 0.6B 215 MB, DS-1.5B 737 MB, DS-7B 3.67 GB, dense qwen17
+    793 MB, qwen8 3.91 GB. Build time ~0.2 s for 737-793 MB (DS-1.5B N=8 first call 277.5 vs 110.4 steady;
+    dense qwen17 prefill total 407 vs 236 ms phases) and ~1.0 s for 3.67 GB (DS-7B N=8 1153.6 ms); the
+    scalar loop before vectorization+OpenMP cost ~0.65 s on DS-1.5B.
+    Measurements (warm, same-process alternating A/B via TL_PREFILL_XOR=0/1, tlrun, load 3-6):
+    Qwen3-0.6B (4 reps, min/med): N=128 95.5/96.3 -> 91.6/91.7 ms; N=512 377.6/377.9 -> 361.3/362.2;
+    N=1024 795.2/796.6 -> 762.1/763.3 (-4.1/-4.3/-4.2 percent). N=1024 phases: qkv gemm 146.4 -> 137.2,
+    o_proj 63.0 -> 58.4, gate+up 187.6 -> 174.3, down 88.3 -> 81.6 ms; logits maxdiff 0.0, greedy 16 ids
+    equal; CLI old-vs-new 128/512/1024 ids equal (N=256 near-tie flip unchanged since wave 41), logits md5
+    equal to the wave-46 library at 128/1024 and on/off equal at 128/256/512/1024.
+    DS-1.5B (3 reps): N=128 211.7 -> 198.9 ms; N=1024 1763.0 -> 1656.4 med (1748.3 -> 1655.0 min,
+    -5.3..-6.0 percent); qkv gemm 87.9 -> 80.2, gate+up 759.1 -> 705.2; maxdiff 0.0; prefill logits/ids md5
+    equal wave 46 (15d0e3b6.../15ab1713...).
+    DS-7B (2-3 reps): N=128 882.5/886.0 -> 790.7/796.0 (-10 percent); N=1024 7938.6/7995.4 -> 7698.9/7849.0
+    (min/med -3.0/-1.8 percent; weights are DRAM-bound at large N so the issue-side gain shrinks);
+    qkv 570.6 -> 533.3, gate+up 4158.8 -> 4055.6, down 2098.6 -> 2064.2; maxdiff 0.0; logits/ids md5 equal
+    wave 46 (0d338507.../15ab1713...).
+    Dense (2-3 reps, ~74-token prompt, maxdiff 0.0 each): qwen17 235.0 -> 222.0 ms (-5.5 percent);
+    qwen4 515.8 -> 482.4 (-6.5); qwen8 960.2 -> 870.4 (-9.3); qwen25_3b 398.5 -> 372.6 (-6.5);
+    llama3b 416.5 -> 389.0 (-6.6). Dense qwen17 prefill logits md5 equal libdense.pre-w47.
+    Regressions: cpu 9 files 88 passed and llvm 5 files 18 passed (per file, TL_PRELOAD=1 via tlrun);
+    bench/test_prefill_attn_engine.py N=128 rel 1.550e-04 and N=1024 rel 1.744e-04, TCM 393216;
+    test_prefill_attn_smt2.py N=256 bitwise_equal True rel 1.654e-04.
+    Installed: libime2bridge.so <- w47 cd1ce2994a51e88f6a83ea32b0071664; libdense.so <- w47
+    83238b1bad8e494d9c8a7d1ced5f81b2; libds7b.so <- w47 7c59d8b7d012a730ba00886196fb00e7.
+    Rollbacks: .pre-w47.so cc1b2ff2 / 53119342 / 115ddcd9 (wave 46).
+    Harness: /work/mahiru/tl-campaign/work/w47/{w47_xor_ab.py,w47_ds1b_ab.py,w47_ds7b_ab.py,
+    w47_dense_ab.py,w47_dense2_ab.py,build_w47.sh}.

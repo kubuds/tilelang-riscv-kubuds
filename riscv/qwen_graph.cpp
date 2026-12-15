@@ -725,7 +725,7 @@ static inline void quantize_pack16(const float * a, int K, uint8_t * qa, uint8_t
 // the nox kernel variant (same arithmetic, bitwise equal results). Decode keeps
 // reading the original blob, so both copies live side by side (~248 MB).
 static uint8_t * g_xor_blob = nullptr;
-static int g_xor_want = 0;      // qwen_prefill_set_xor(); wave-13 A/B: pre-XOR ran 4.7% slower
+static int g_xor_want = 1;      // wave 47: pre-XOR default on; bitwise equal, -4.2% TTFT at N=1024 (wave-13 negative was stale)
 static int g_xor_built = 0;
 static const uint8_t * g_xw[NL][7];
 static const int g_wn[7] = {NH * HD, NKV * HD, NKV * HD, HID, FF, FF, HID};
@@ -736,30 +736,54 @@ static inline const void * Bp(const void * orig, int l, int m) {
     return g_xor_on() ? (const void *)g_xw[l][m] : orig;
 }
 
+// wave 47: copy + nibble-bias XOR for the 576 B packed-weight blocks (64 B
+// scale header unchanged, 512 B nibbles ^ 0x88). Vectorized; portable across
+// X100 (VLEN 256) and A100 (VLEN 1024) via vsetvl.
+static void xor_copy_blocks(uint8_t * dst, const uint8_t * src, size_t nblk) {
+    const uint8_t xb = 0x88;
+    for (size_t i = 0; i < nblk; ++i) {
+        const uint8_t * s = src + i * 576;
+        uint8_t * d = dst + i * 576;
+        size_t j = 0;
+        while (j < 64) {
+            size_t vl = __riscv_vsetvl_e8m1((size_t)(64 - j));
+            __riscv_vse8_v_u8m1(d + j, __riscv_vle8_v_u8m1(s + j, vl), vl);
+            j += vl;
+        }
+        j = 0;
+        while (j < 512) {
+            size_t vl = __riscv_vsetvl_e8m4((size_t)(512 - j));
+            vuint8m4_t v = __riscv_vle8_v_u8m4(s + 64 + j, vl);
+            v = __riscv_vxor_vx_u8m4(v, xb, vl);
+            __riscv_vse8_v_u8m4(d + 64 + j, v, vl);
+            j += vl;
+        }
+    }
+}
+
 static int ensure_xor(const Args & a) {
     if (g_xor_built) return 0;
-    size_t need = 0;
-    for (int m = 0; m < 7; ++m) need += (size_t)g_wn[m] * g_wk[m] * 9 / 16;
-    need *= NL;
-    g_xor_blob = (uint8_t *)aligned_alloc(64, need);
-    if (!g_xor_blob) return -1;
-    uint8_t * dst = g_xor_blob;
+    size_t layer_bytes = 0;
+    for (int m = 0; m < 7; ++m) layer_bytes += (size_t)g_wn[m] * g_wk[m] * 9 / 16;
+    const size_t need = layer_bytes * NL;
+    uint8_t * blob = (uint8_t *)aligned_alloc(64, need);
+    if (!blob) return -1;
+#pragma omp parallel for schedule(static)
     for (int l = 0; l < NL; ++l) {
         const void * p7[7] = {a.wq[l], a.wk[l], a.wv[l], a.wo[l], a.wg[l], a.wu[l], a.wd[l]};
+        uint8_t * dst = blob + (size_t)l * layer_bytes;
         for (int m = 0; m < 7; ++m) {
             const size_t nblk = (size_t)(g_wn[m] / 32) * (g_wk[m] / 32);
-            memcpy(dst, p7[m], nblk * 576);
-            for (size_t i = 0; i < nblk; ++i) {
-                uint64_t * q = (uint64_t *)(dst + i * 576 + 64);
-                for (int j = 0; j < 64; ++j) q[j] ^= 0x8888888888888888ull;
-            }
+            xor_copy_blocks(dst, (const uint8_t *)p7[m], nblk);
             g_xw[l][m] = dst;
             dst += nblk * 576;
         }
     }
+    g_xor_blob = blob;
     g_xor_built = 1;
     return 0;
 }
+
 
 static spert::Stream * get_stream() {
     // Main stream: qkv, FFN and decode all run here. The backend grants at most
@@ -1233,6 +1257,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     }
     if (const char * e = getenv("TL_PREFILL_PACKOLD")) {
         g_packold = atoi(e) ? 1 : 0;
+    }
+    if (const char * e = getenv("TL_PREFILL_XOR")) {
+        g_xor_want = atoi(e) ? 1 : 0;
     }
     m16_init_consts();
     struct timespec tt0;

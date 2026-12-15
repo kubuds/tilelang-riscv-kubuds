@@ -9,6 +9,31 @@
 //
 // The A16 packed-activation buffer is declared here with the model's FF in the
 // fallback size (FF/32 k-blocks worth of 32-column tiles plus slack).
+// wave 47: copy + nibble-bias XOR for the 576 B packed-weight blocks (64 B
+// scale header unchanged, 512 B nibbles ^ 0x88). Vectorized; portable across
+// X100 (VLEN 256) and A100 (VLEN 1024) via vsetvl.
+static void xor_copy_blocks(uint8_t * dst, const uint8_t * src, size_t nblk) {
+    const uint8_t xb = 0x88;
+    for (size_t i = 0; i < nblk; ++i) {
+        const uint8_t * s = src + i * 576;
+        uint8_t * d = dst + i * 576;
+        size_t j = 0;
+        while (j < 64) {
+            size_t vl = __riscv_vsetvl_e8m1((size_t)(64 - j));
+            __riscv_vse8_v_u8m1(d + j, __riscv_vle8_v_u8m1(s + j, vl), vl);
+            j += vl;
+        }
+        j = 0;
+        while (j < 512) {
+            size_t vl = __riscv_vsetvl_e8m4((size_t)(512 - j));
+            vuint8m4_t v = __riscv_vle8_v_u8m4(s + 64 + j, vl);
+            v = __riscv_vxor_vx_u8m4(v, xb, vl);
+            __riscv_vse8_v_u8m4(d + 64 + j, v, vl);
+            j += vl;
+        }
+    }
+}
+
 static void silu_mul_v(float * __restrict g, const float * __restrict u, int n) {
     const float L2E = 1.4426950408889634f, LN2 = 0.6931471805599453f;
     int i = 0;
