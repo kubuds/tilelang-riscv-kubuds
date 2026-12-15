@@ -114,6 +114,66 @@ static inline void f32_to_f16_v(_Float16 * __restrict d, const float * __restric
     }
 }
 
+
+// wave 51: single-pass per-head Qwen2 bias + rope + fp16/fp32 store.  The
+// element ops and the rope vsetvl e32m2 chunking are identical to
+// add_bias1 + rope_v + f32_to_f16_v (the bias add is elementwise, so doing it
+// in two 64-lane halves instead of one 128-lane chunk is bitwise equal).
+// out16b is the fp16 KV mirror, out32 the fp32 cache (either may be null).
+static inline void bias_rope_head(const float * __restrict x, const float * __restrict bias,
+                                  const float * __restrict cosT, const float * __restrict sinT,
+                                  int pos, int hd, _Float16 * __restrict out16,
+                                  _Float16 * __restrict out16b = nullptr,
+                                  float * __restrict out32 = nullptr) {
+    const int half = hd / 2;
+    const float * cs = cosT + (size_t)pos * half;
+    const float * sn = sinT + (size_t)pos * half;
+    int d = 0;
+    while (d < half) {
+        size_t vl = __riscv_vsetvl_e32m2((size_t)(half - d));
+        vfloat32m2_t a = __riscv_vfadd_vv_f32m2(__riscv_vle32_v_f32m2(x + d, vl),
+                                                __riscv_vle32_v_f32m2(bias + d, vl), vl);
+        vfloat32m2_t b = __riscv_vfadd_vv_f32m2(__riscv_vle32_v_f32m2(x + half + d, vl),
+                                                __riscv_vle32_v_f32m2(bias + half + d, vl), vl);
+        vfloat32m2_t c = __riscv_vle32_v_f32m2(cs + d, vl);
+        vfloat32m2_t s = __riscv_vle32_v_f32m2(sn + d, vl);
+        vfloat32m2_t oa = __riscv_vfsub_vv_f32m2(__riscv_vfmul_vv_f32m2(a, c, vl),
+                                                 __riscv_vfmul_vv_f32m2(b, s, vl), vl);
+        vfloat32m2_t ob = __riscv_vfadd_vv_f32m2(__riscv_vfmul_vv_f32m2(a, s, vl),
+                                                 __riscv_vfmul_vv_f32m2(b, c, vl), vl);
+        if (out32) {
+            __riscv_vse32_v_f32m2(out32 + d, oa, vl);
+            __riscv_vse32_v_f32m2(out32 + half + d, ob, vl);
+        }
+        vfloat16m1_t ha = __riscv_vfncvt_f_f_w_f16m1(oa, vl);
+        vfloat16m1_t hb = __riscv_vfncvt_f_f_w_f16m1(ob, vl);
+        __riscv_vse16_v_f16m1(out16 + d, ha, vl);
+        __riscv_vse16_v_f16m1(out16 + half + d, hb, vl);
+        if (out16b) {
+            __riscv_vse16_v_f16m1(out16b + d, ha, vl);
+            __riscv_vse16_v_f16m1(out16b + half + d, hb, vl);
+        }
+        d += (int)vl;
+    }
+}
+// Bias add + fp16 (and optional fp32 / second fp16) store for V, one pass.
+static inline void bias_head_f16(const float * __restrict x, const float * __restrict bias,
+                                 int hd, _Float16 * __restrict out16,
+                                 _Float16 * __restrict out16b = nullptr,
+                                 float * __restrict out32 = nullptr) {
+    int i = 0;
+    while (i < hd) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(hd - i));
+        vfloat32m4_t v = __riscv_vfadd_vv_f32m4(__riscv_vle32_v_f32m4(x + i, vl),
+                                                __riscv_vle32_v_f32m4(bias + i, vl), vl);
+        if (out32) __riscv_vse32_v_f32m4(out32 + i, v, vl);
+        vfloat16m2_t h = __riscv_vfncvt_f_f_w_f16m2(v, vl);
+        __riscv_vse16_v_f16m2(out16 + i, h, vl);
+        if (out16b) __riscv_vse16_v_f16m2(out16b + i, h, vl);
+        i += (int)vl;
+    }
+}
+
 static inline double now_ms() {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1e3 + t.tv_nsec * 1e-6;

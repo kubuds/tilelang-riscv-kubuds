@@ -148,6 +148,7 @@ static int g_flags = 0;    // bit0 qk-norm layout, bit1 bias
 static int g_blk = -1;
 static int g_attn_qs = -1;
 static int g_attn_qs_used = 1;
+static int g_hfuse = 1;   // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
 static double g_attn_ms = 0.0, g_total_ms = 0.0, g_qkv_ms = 0.0, g_ffn_ms = 0.0;
 static double g_fb[8] = {0};
 static double g_qb[8] = {0};
@@ -242,6 +243,8 @@ extern "C" void dense_prefill_set_xor(int m) { dpf::g_xor_want = m ? 1 : 0; }
 extern "C" int dense_prefill_get_xor() { return dpf::g_xor_on() ? 1 : 0; }
 extern "C" void dense_prefill_set_blk(int mode) { dpf::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
 extern "C" void dense_prefill_set_attn_qs(int qs) { dpf::g_attn_qs = qs > 0 ? qs : -1; }
+extern "C" void dense_prefill_set_hfuse(int m) { dpf::g_hfuse = m ? 1 : 0; }
+extern "C" int dense_prefill_get_hfuse() { return dpf::g_hfuse; }
 extern "C" int dense_prefill_get_attn_qs() { return dpf::g_attn_qs_used; }
 extern "C" int dense_prefill_get_blk() { return dpf::g_blk; }
 extern "C" void dense_prefill_get_times(double * attn_ms, double * total_ms) {
@@ -316,6 +319,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
 
     spert::Stream * st = (spert::Stream *)st_main;
     if (const char * e = getenv("TL_PREFILL_XOR")) g_xor_want = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_HFUSE")) g_hfuse = atoi(e) ? 1 : 0;
     if (g_xor_want && ensure_xor(a) != 0 && !g_xor_built) {
         fprintf(stderr, "dense_prefill: pre-XOR weights unavailable, in-kernel XOR kept\n");
         g_xor_want = 0;
@@ -408,9 +412,13 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                         float * qv = q4 + (size_t)mi * (nh * hd) + h * hd;
                         _Float16 * qo = pqh + ((size_t)h * npad + i) * hd;
                         if (a->bias) {
-                            add_bias1(qv, a->bq[l] + (size_t)h * hd, hd);
-                            rope_v(qv, hd, i, a->cosT, a->sinT);
-                            f32_to_f16_v(qo, qv, hd);
+                            if (g_hfuse) {
+                                bias_rope_head(qv, a->bq[l] + (size_t)h * hd, a->cosT, a->sinT, i, hd, qo);
+                            } else {
+                                add_bias1(qv, a->bq[l] + (size_t)h * hd, hd);
+                                rope_v(qv, hd, i, a->cosT, a->sinT);
+                                f32_to_f16_v(qo, qv, hd);
+                            }
                         } else {
                             qk_head_hd(qv, a->qn[l], a->cosT, a->sinT, i, hd, qo, nullptr);
                         }
@@ -431,24 +439,37 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                         _Float16 * kc16 = a->KC16 ? a->KC16 + (((size_t)l * nkv + h) * a->maxT + i) * hd : nullptr;
                         _Float16 * vc16 = a->VC16 ? a->VC16 + (((size_t)l * nkv + h) * a->maxT + i) * hd : nullptr;
                         if (a->bias) {
-                            add_bias1(kv, a->bk[l] + (size_t)h * hd, hd);
-                            add_bias1(vv, a->bv[l] + (size_t)h * hd, hd);
-                            rope_v(kv, hd, i, a->cosT, a->sinT);
-                            if (kc16) {
-                                f32_to_f16_v(ko, kv, hd, kc16);
+                            if (g_hfuse) {
+                                bias_rope_head(kv, a->bk[l] + (size_t)h * hd, a->cosT, a->sinT, i, hd,
+                                               ko, kc16, kc16 ? nullptr : kc);
+                                bias_head_f16(vv, a->bv[l] + (size_t)h * hd, hd, vo, vc16,
+                                              vc16 ? nullptr : vc);
                             } else {
-                                memcpy(kc, kv, hd * sizeof(float));
-                                f32_to_f16_v(ko, kv, hd);
+                                add_bias1(kv, a->bk[l] + (size_t)h * hd, hd);
+                                add_bias1(vv, a->bv[l] + (size_t)h * hd, hd);
+                                rope_v(kv, hd, i, a->cosT, a->sinT);
+                                if (kc16) {
+                                    f32_to_f16_v(ko, kv, hd, kc16);
+                                } else {
+                                    memcpy(kc, kv, hd * sizeof(float));
+                                    f32_to_f16_v(ko, kv, hd);
+                                }
+                                if (vc16) {
+                                    f32_to_f16_v(vo, vv, hd, vc16);
+                                } else {
+                                    memcpy(vc, vv, hd * sizeof(float));
+                                    f32_to_f16_v(vo, vv, hd);
+                                }
                             }
                         } else {
                             qk_head_hd(kv, a->kn[l], a->cosT, a->sinT, i, hd, ko, kc16 ? nullptr : kc);
                             if (kc16) memcpy(kc16, ko, hd * sizeof(_Float16));
-                        }
-                        if (vc16) {
-                            f32_to_f16_v(vo, vv, hd, vc16);
-                        } else {
-                            memcpy(vc, vv, hd * sizeof(float));
-                            f32_to_f16_v(vo, vv, hd);
+                            if (vc16) {
+                                f32_to_f16_v(vo, vv, hd, vc16);
+                            } else {
+                                memcpy(vc, vv, hd * sizeof(float));
+                                f32_to_f16_v(vo, vv, hd);
+                            }
                         }
                     }
                 }

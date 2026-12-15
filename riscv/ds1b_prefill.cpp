@@ -124,6 +124,7 @@ static int g_attn_qs_used = 1;
 static int g_attn_qbs = -1;        // wave 50: -1 auto, 0 off, >1 q-block pair split factor
 static int g_attn_qbs_used = 1;
 static int g_siluf = 0;            // wave 29: 1 = fused silu + A16 pack in block mode (measured neutral on 1.5B, slower on 7B; default off)
+static int g_hfuse = 1;            // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
 // q workers per KV head: fill the slots, then reduce until nkvg divides.
 static int pick_attn_qs(int workers, int nkvh, int nkvg) {
     int qs = nkvh > 0 ? workers / nkvh : 1;
@@ -181,6 +182,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (n <= 0 || n > maxT) return -2;
     if (const char * e = getenv("TL_PREFILL_SILUF")) g_siluf = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_ATTN_QBS")) g_attn_qbs = atoi(e);
+    if (const char * e = getenv("TL_PREFILL_HFUSE")) g_hfuse = atoi(e) ? 1 : 0;
     const int npad = (n + 63) & ~63;
     if (npad > maxT) return -2;
     m16_init_consts();
@@ -325,9 +327,14 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
                         float * qv = g_q4[si] + (size_t)mi * (NH * HD) + h * HD;
-                        add_bias1(qv, a->bq[l] + (size_t)h * HD, HD);
-                        rope_v(qv, HD, i, a->cosT, a->sinT);
-                        f32_to_f16_v(pqh + ((size_t)h * npad + i) * HD, qv, HD);
+                        _Float16 * qo = pqh + ((size_t)h * npad + i) * HD;
+                        if (g_hfuse) {
+                            bias_rope_head(qv, a->bq[l] + (size_t)h * HD, a->cosT, a->sinT, i, HD, qo);
+                        } else {
+                            add_bias1(qv, a->bq[l] + (size_t)h * HD, HD);
+                            rope_v(qv, HD, i, a->cosT, a->sinT);
+                            f32_to_f16_v(qo, qv, HD);
+                        }
                     }
                 }
                 t1 = now_ms();
@@ -338,19 +345,36 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         const int i = i0 + mi;
                         float * kv = g_k4[si] + (size_t)mi * (NKV * HD) + h * HD;
                         float * vv = g_v4[si] + (size_t)mi * (NKV * HD) + h * HD;
-                        add_bias1(kv, a->bk[l] + (size_t)h * HD, HD);
-                        add_bias1(vv, a->bv[l] + (size_t)h * HD, HD);
-                        rope_v(kv, HD, i, a->cosT, a->sinT);
+                        _Float16 * ko = pkh + ((size_t)h * npad + i) * HD;
+                        _Float16 * vo = pvh + ((size_t)h * npad + i) * HD;
 #ifdef TL_KV16_OFF
-                        memcpy(a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD, kv, HD * sizeof(float));
-                        memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD, vv, HD * sizeof(float));
-                        f32_to_f16_v(pkh + ((size_t)h * npad + i) * HD, kv, HD);
-                        f32_to_f16_v(pvh + ((size_t)h * npad + i) * HD, vv, HD);
+                        if (g_hfuse) {
+                            bias_rope_head(kv, a->bk[l] + (size_t)h * HD, a->cosT, a->sinT, i, HD,
+                                           ko, nullptr, a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD);
+                            bias_head_f16(vv, a->bv[l] + (size_t)h * HD, HD, vo, nullptr,
+                                          a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD);
+                        } else {
+                            add_bias1(kv, a->bk[l] + (size_t)h * HD, HD);
+                            add_bias1(vv, a->bv[l] + (size_t)h * HD, HD);
+                            rope_v(kv, HD, i, a->cosT, a->sinT);
+                            memcpy(a->KC + (((size_t)l * NKV + h) * a->maxT + i) * HD, kv, HD * sizeof(float));
+                            memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + i) * HD, vv, HD * sizeof(float));
+                            f32_to_f16_v(ko, kv, HD);
+                            f32_to_f16_v(vo, vv, HD);
+                        }
 #else
-                        f32_to_f16_v(pkh + ((size_t)h * npad + i) * HD, kv, HD,
-                                     a->KC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD);
-                        f32_to_f16_v(pvh + ((size_t)h * npad + i) * HD, vv, HD,
-                                     a->VC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD);
+                        _Float16 * kc16 = a->KC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD;
+                        _Float16 * vc16 = a->VC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD;
+                        if (g_hfuse) {
+                            bias_rope_head(kv, a->bk[l] + (size_t)h * HD, a->cosT, a->sinT, i, HD, ko, kc16);
+                            bias_head_f16(vv, a->bv[l] + (size_t)h * HD, HD, vo, vc16);
+                        } else {
+                            add_bias1(kv, a->bk[l] + (size_t)h * HD, HD);
+                            add_bias1(vv, a->bv[l] + (size_t)h * HD, HD);
+                            rope_v(kv, HD, i, a->cosT, a->sinT);
+                            f32_to_f16_v(ko, kv, HD, kc16);
+                            f32_to_f16_v(vo, vv, HD, vc16);
+                        }
 #endif
                     }
                 }
@@ -572,6 +596,8 @@ extern "C" void ds1b_prefill_set_attn_qs(int qs) { dsp::g_attn_qs = qs > 0 ? qs 
 extern "C" void ds1b_prefill_set_xor(int m) { dsp::g_xor_want = m ? 1 : 0; }
 extern "C" int ds1b_prefill_get_xor() { return dsp::g_xor_on() ? 1 : 0; }
 extern "C" void ds1b_prefill_set_siluf(int m) { dsp::g_siluf = m ? 1 : 0; }
+extern "C" void ds1b_prefill_set_hfuse(int m) { dsp::g_hfuse = m ? 1 : 0; }
+extern "C" int ds1b_prefill_get_hfuse() { return dsp::g_hfuse; }
 extern "C" int ds1b_prefill_get_siluf() { return dsp::g_siluf; }
 extern "C" void ds1b_prefill_set_attn_qbs(int b) { dsp::g_attn_qbs = b; }
 extern "C" int ds1b_prefill_get_attn_qbs() { return dsp::g_attn_qbs_used; }
