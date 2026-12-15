@@ -1674,3 +1674,43 @@ variant is the only lever left for the near-tie flips.
       prefill logits md5 e58e62b6.
     Harness: /work/mahiru/tl-campaign/work/w48/ (w48_one.py, w48_ab.py, build_w48.sh, probe sources
       w48_tree.cpp/w48_rs.cpp/w48_*.cpp and the O bins).
+
+79. wave 49 (2026-12-15): prefill attention row-max/sum broadcast without vrgather (masked slide-up trees), bitwise.
+    Motivation: wave 48's rowmax8_s still ended with one vrgather.vv f32m2 to broadcast the col-0
+    row max across each 8-lane row (~165 ns on this core; 2176 calls per worker per layer at N=1024,
+    about 0.36 ms/layer), and rowsum8_t ended with the same broadcast gather in the epilogue.
+    Change: riscv/prefill_attn_smt.cpp only (shared by libime2bridge, libdense, libds7b).  After the
+    3-stage slidedown max tree, rowmax8_s replicates lane 0 of each 8-lane row with three masked
+    vslideup.vx 1/2/4 stages + vfmax (masks g_rm_up[0..2]); rowsum8_t replicates its col-0 sum with
+    three masked vslideup.vx + vmerge stages (masks g_rs_up[0..2], no arithmetic).  Both operate on
+    the same finite values and vmerge/vfmax copy values exactly, so results are bitwise equal.
+    Kernel probe (bench/w39_main.cpp, N=1024, two 4-core streams, 12 reps per process): base
+    5.49-5.51 ms/layer min (5.54-5.57 mean) -> 5.32-5.34 ms/layer min (5.37-5.40 mean), -3.1..-3.4
+    percent; O dump byte-equal (cmp) to the wave-48 kernel.
+    Engine (Qwen3-0.6B all-Q4_0, MAXT 2048, warm, independent processes via tlrun, 4 reps per
+    length, two old/new process pairs at loads 4.0-5.4): attention phase N=128/256/512/1024 =
+      9.8/21.5/53.8/156.0 -> 9.5/21.0/52.2/150.6 ms (pair 1) and
+      9.9/21.6/54.0/155.9 -> 9.5/21.0/52.1/150.8 ms (pair 2), -0.3/-0.5/-1.6/-5.2 ms.
+      TTFT pair 2 min/med: 91.5/92.0, 179.2/179.5, 359.4/360.5, 754.9/755.3 ->
+      91.1/92.0, 180.3/181.0, 358.1/359.1, 752.2/754.4 ms (total within load drift; N=256 +1.1).
+      Prefill logits npy md5 identical at all four lengths (e61d1f0f, d2f3cdf8, e15b9e0d, e58e62b6),
+      greedy 16 ids identical.
+    Cross-model bitwise (old vs new library, independent processes, N=1024): DS-1.5B prefill
+      logits/ids md5 equal (15d0e3b6/15ab1713), attention phase 154.8 -> 149.1 ms; DS-7B equal
+      (0d338507/15ab1713), attention 288.2 -> 272.1 ms; dense qwen17 (74-token prompt) prefill/gen
+      logits md5 equal (f0b3fcdc/2dd6c73d), prefill 487.7 -> 479.0 ms, ids identical.
+    Tested and rejected in this wave (not committed): an epilogue rewrite that loads 64-lane m2
+      tiles, multiplies once by a vfrdiv inv vector and stores rows via 8 vslidedown.vx was bitwise
+      equal but slower (5.80-5.86 vs 5.49 ms/layer); caching the 8 score vectors across the tmax and
+      exp passes was slower (6.52 ms/layer) and one balanced-max-tree build produced NaN in the O
+      dump (no speed gain either); skipping the avec/lv multiply when need_scale is false was
+      neutral (5.33 vs 5.34 ms/layer).  Only the rowmax/rowsum slide-up broadcast is kept.
+    Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, LD_PRELOAD=libtvm_ffi_testing
+      via tlrun); bench/test_prefill_attn_engine.py N=128 rel 1.550e-04, N=1024 rel 1.744e-04,
+      TCM 393216; test_prefill_attn_smt2.py N=256 bitwise_equal True rel 1.654e-04; ds1b smoke ok.
+    Installed: libime2bridge.so <- w49 52a8f112a473428e3b738b32071fb4fc; libdense.so <- w49
+      3b7c3b28b5957d9abd8cc8f0d1a6ecfa; libds7b.so <- w49 1b5f43193db6fd0cee7f777f6809f6ed.
+      Rollbacks: .pre-w49.so a03ac441 / 9c4d40fb / 3aac3940 (wave 48).
+    Harness: /work/mahiru/tl-campaign/work/w49/ (w49_base/v1/v3/v3b/v5/v6.cpp, run_probes.sh,
+      run_ab.sh, w49_one.py, run_ab_engine.sh, run_ds1.sh, run_ds7.sh, run_dense.sh,
+      run_regress.sh, engine_ab*.log, ds1.log, ds7.log, dense.log, regress.log, *_o.bin, *_old/new*.npy).
