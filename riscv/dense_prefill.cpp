@@ -146,6 +146,7 @@ static size_t g_cap_pa = 0, g_cap_qh = 0, g_cap_kh = 0, g_cap_vh = 0;
 static int g_hid = -1, g_nh = -1, g_nkv = -1, g_ff = -1, g_nl = -1, g_vocab = -1;
 static int g_flags = 0;    // bit0 qk-norm layout, bit1 bias
 static int g_blk = -1;
+static int g_col2 = 1;             // wave 52: two-stream column mode for 2..4 token blocks (bitwise)
 static int g_attn_qs = -1;
 static int g_attn_qs_used = 1;
 static int g_hfuse = 1;   // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
@@ -242,6 +243,8 @@ extern "C" void dense_prefill_set_kv16(void * k, void * v) { dpf::g_kc16 = (_Flo
 extern "C" void dense_prefill_set_xor(int m) { dpf::g_xor_want = m ? 1 : 0; }
 extern "C" int dense_prefill_get_xor() { return dpf::g_xor_on() ? 1 : 0; }
 extern "C" void dense_prefill_set_blk(int mode) { dpf::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
+extern "C" void dense_prefill_set_col2(int m) { dpf::g_col2 = m ? 1 : 0; }
+extern "C" int dense_prefill_get_col2() { return dpf::g_col2; }
 extern "C" void dense_prefill_set_attn_qs(int qs) { dpf::g_attn_qs = qs > 0 ? qs : -1; }
 extern "C" void dense_prefill_set_hfuse(int m) { dpf::g_hfuse = m ? 1 : 0; }
 extern "C" int dense_prefill_get_hfuse() { return dpf::g_hfuse; }
@@ -320,6 +323,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     spert::Stream * st = (spert::Stream *)st_main;
     if (const char * e = getenv("TL_PREFILL_XOR")) g_xor_want = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_HFUSE")) g_hfuse = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_COL2")) g_col2 = atoi(e) ? 1 : 0;
     if (g_xor_want && ensure_xor(a) != 0 && !g_xor_built) {
         fprintf(stderr, "dense_prefill: pre-XOR weights unavailable, in-kernel XOR kept\n");
         g_xor_want = 0;
@@ -366,20 +370,23 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         clock_gettime(CLOCK_MONOTONIC, &tq0);
         auto qkv_kernel = [](spert::Context * ctx, Args * a, float * xb,
                              _Float16 * pqh, _Float16 * pkh, _Float16 * pvh,
-                             int n, int npad, int l, int wbase, int nw, int blk) {
-            const uint32_t wid = (uint32_t)wbase + ctx->program_id(0);
-            const int si = blk ? (int)wid : 0;
+                             int n, int npad, int l, int wbase, int nw, int blk,
+                             int sid, int col2) {
+            const uint32_t pid = ctx->program_id(0);
+            const uint32_t wid = (uint32_t)wbase + pid;
+            const int si = blk ? (int)wid : sid;
             const int hid = a->hid, nh = a->nh, nkv = a->nkv, hd = a->hd, ff = a->ff;
             auto gemm16_slice = [&](const void * w, const uint8_t * a16, float * y, int N, int K) {
                 int per = blk ? N : (N + 3) / 4;
-                int n0 = blk ? 0 : (int)wid * per;
+                int n0 = blk ? 0 : (int)pid * per;
                 int n1 = std::min(N, n0 + per);
                 if (n0 >= n1) return;
                 const size_t g = (size_t)(K / 32) * 576;
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
                 m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
-            for (int i0 = blk ? 16 * (int)wid : 0; i0 < n; i0 += (blk ? 16 * nw : 16)) {
+            for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
+                 i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
                 double t0 = now_ms();
                 for (int mi = 0; mi < 16; ++mi) {
@@ -406,7 +413,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 t1 = now_ms();
                 if (wid == 0) g_qb[2] += t1 - t0;
                 t0 = now_ms();
-                for (int h = blk ? 0 : (int)wid; h < nh; h += blk ? 1 : 4) {
+                for (int h = blk ? 0 : (int)pid; h < nh; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
                         float * qv = q4 + (size_t)mi * (nh * hd) + h * hd;
@@ -427,7 +434,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 t1 = now_ms();
                 if (wid == 0) g_qb[3] += t1 - t0;
                 t0 = now_ms();
-                for (int h = blk ? 0 : (int)wid; h < nkv; h += blk ? 1 : 4) {
+                for (int h = blk ? 0 : (int)pid; h < nkv; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
                         float * kv = k4 + (size_t)mi * (nkv * hd) + h * hd;
@@ -482,14 +489,25 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
             }
         };
         const int nblk = (n + 15) / 16;
-        const int blk = (g_blk >= 0) ? g_blk : (nblk >= 4 ? 1 : 0);
+        int blk = (g_blk >= 0) ? g_blk : (nblk >= 4 ? 1 : 0);
+        int col2 = 0;
+        if (g_blk < 0 && g_col2 && st2) {
+            if (nblk == 4) blk = 0;
+            if (nblk >= 2 && nblk <= 4) col2 = 1;
+        }
         const int nw = (blk && st2) ? 8 : 4;
         auto fa = st->launch(spert::Grid{4u}, qkv_kernel, &a, xb, g_qh, g_kh, g_vh,
-                             n, npad, l, 0, nw, blk);
+                             n, npad, l, 0, nw, blk, 0, col2);
         if (blk && st2) {
             auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, xb, g_qh, g_kh, g_vh,
-                                   n, npad, l, 4, 8, 1);
+                                   n, npad, l, 4, 8, 1, 0, 0);
             if (!fa2.valid()) fprintf(stderr, "dense_prefill: qkv stream2 launch not admitted\n");
+            fa.sync();
+            fa2.sync();
+        } else if (col2) {
+            auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, xb, g_qh, g_kh, g_vh,
+                                   n, npad, l, 4, 4, 0, 1, 1);
+            if (!fa2.valid()) fprintf(stderr, "dense_prefill col2: qkv stream2 launch not admitted\n");
             fa.sync();
             fa2.sync();
         } else {
@@ -529,14 +547,16 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         struct timespec tf0, tf1;
         clock_gettime(CLOCK_MONOTONIC, &tf0);
         auto ffn_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
-                             float * xb, float * pa, int n, int l, int wbase, int nw, int blk) {
-            const uint32_t wid = (uint32_t)wbase + ctx->program_id(0);
-            const int si = blk ? (int)wid : 0;
+                             float * xb, float * pa, int n, int l, int wbase, int nw, int blk,
+                             int sid, int col2) {
+            const uint32_t pid = ctx->program_id(0);
+            const uint32_t wid = (uint32_t)wbase + pid;
+            const int si = blk ? (int)wid : sid;
             const int hid = a->hid, nh = a->nh, hd = a->hd, ff = a->ff, vocab = a->vocab;
             const size_t a_row16 = a_row * 16;
             uint8_t * qai = qa + (size_t)wid * a_row16;
             auto gemv_slice1 = [&](const void * w, const float * xs, float * y, int N, int K) {
-                int per = (N + 3) / 4, n0 = (int)wid * per, n1 = std::min(N, n0 + per);
+                int per = (N + 3) / 4, n0 = (int)pid * per, n1 = std::min(N, n0 + per);
                 if (n0 >= n1) return;
                 const size_t g = (size_t)(K / 32) * 576;
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
@@ -545,18 +565,19 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
             };
             auto gemm16_slice = [&](const void * w, const uint8_t * a16, float * y, int N, int K) {
                 int per = blk ? N : (N + 3) / 4;
-                int n0 = blk ? 0 : (int)wid * per;
+                int n0 = blk ? 0 : (int)pid * per;
                 int n1 = std::min(N, n0 + per);
                 if (n0 >= n1) return;
                 const size_t g = (size_t)(K / 32) * 576;
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
                 m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
-            const int per_o = blk ? hid : (hid + 3) / 4, o0 = blk ? 0 : (int)wid * per_o;
+            const int per_o = blk ? hid : (hid + 3) / 4, o0 = blk ? 0 : (int)pid * per_o;
             const int o1 = blk ? hid : std::min(hid, o0 + per_o);
-            const int per_f = blk ? ff : (ff + 3) / 4, f0 = blk ? 0 : (int)wid * per_f;
+            const int per_f = blk ? ff : (ff + 3) / 4, f0 = blk ? 0 : (int)pid * per_f;
             const int f1 = blk ? ff : std::min(ff, f0 + per_f);
-            for (int i0 = blk ? 16 * (int)wid : 0; i0 < n; i0 += (blk ? 16 * nw : 16)) {
+            for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
+                 i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
                 if (m == 16) {
                     quantize_pack16(pa + (size_t)i0 * (nh * hd), nh * hd, nullptr,
@@ -630,13 +651,13 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
             }
-            if (l == a->nl - 1 && !blk) {
+            if (l == a->nl - 1 && !blk && (!col2 || (((n - 1) / 16) & 1) == sid)) {
                 const float * xl = xb + (size_t)(n - 1) * hid;
                 rmsnorm(xl, a->nf, g_xn + wid * hid, hid, 1e-6f);
                 spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn + wid * hid, hid, qai);
                 gemv_slice1(a->lm, g_xn + wid * hid, a->logits, vocab, hid);
                 ctx->sync();
-                if (wid == 0) {
+                if (pid == 0) {
                     int best = 0;
                     float bv = a->logits[0];
                     for (int i = 1; i < vocab; ++i) if (a->logits[i] > bv) { bv = a->logits[i]; best = i; }
@@ -644,10 +665,15 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 }
             }
         };
-        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk);
+        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2);
         if (blk && st2) {
-            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1);
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1, 0, 0);
             if (!fc2.valid()) fprintf(stderr, "dense_prefill: ffn stream2 launch not admitted\n");
+            fc.sync();
+            fc2.sync();
+        } else if (col2) {
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 4, 0, 1, 1);
+            if (!fc2.valid()) fprintf(stderr, "dense_prefill col2: ffn stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();
         } else {

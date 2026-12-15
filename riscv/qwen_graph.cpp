@@ -1177,6 +1177,7 @@ static int     g_silur = 1;         // wave 42: 1 = sigmoid reciprocal via vfrec
 static int     g_gf16 = 1;           // wave 41: 1 = f16 gate/up staging (f16 GEMM epilogue + f16 silu read)
 static int     g_directkv = 1;       // wave 43: 1 = attention reads K/V from the decode fp16 mirror directly
 static int     g_lm8 = 1;            // wave 43: 1 = lm_head split over 8 workers (two streams)
+static int     g_col2 = 1;           // wave 52: two-stream column mode for 2..4 token blocks (bitwise)
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
 static double  g_qkv_ms = 0.0;
@@ -1254,6 +1255,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     }
     if (const char * e = getenv("TL_PREFILL_LM8")) {
         g_lm8 = atoi(e) ? 1 : 0;
+    }
+    if (const char * e = getenv("TL_PREFILL_COL2")) {
+        g_col2 = atoi(e) ? 1 : 0;
     }
     if (const char * e = getenv("TL_PREFILL_PACKOLD")) {
         g_packold = atoi(e) ? 1 : 0;
@@ -1363,21 +1367,24 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         auto qkv_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
                              float * xb, float * pq, _Float16 * pqh, _Float16 * pkh, _Float16 * pvh,
                              int n, int npad, int l, int need_pq, int direct_kv,
-                             int wbase, int nw, int blk) {
-            const uint32_t wid = (uint32_t)wbase + ctx->program_id(0);
-            const int si = blk ? (int)wid : 0;   // staging slot: private or shared
+                             int wbase, int nw, int blk, int sid, int col2) {
+            const uint32_t pid = ctx->program_id(0);
+            const uint32_t wid = (uint32_t)wbase + pid;
+            // wave 52: in col2 each stream has its own shared staging slot (sid).
+            const int si = blk ? (int)wid : sid;   // staging slot: private or shared
             const size_t a_row16 = a_row * 16;
             uint8_t * qai = qa + (size_t)wid * a_row16;
             auto gemm16_slice = [&](const void * w, const uint8_t * a16, float * y, int N, int K) {
                 int per = blk ? N : (N + 3) / 4;
-                int n0 = blk ? 0 : (int)wid * per;
+                int n0 = blk ? 0 : (int)pid * per;
                 int n1 = std::min(N, n0 + per);
                 if (n0 >= n1) return;
                 const size_t g = (size_t)(K / 32) * 576;
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
                 m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
-            for (int i0 = blk ? 16 * (int)wid : 0; i0 < n; i0 += (blk ? 16 * nw : 16)) {
+            for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
+                 i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
                 double t0 = now_ms();
                 for (int mi = 0; mi < 16; ++mi) {
@@ -1398,7 +1405,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_qb[2] += t1 - t0;
                 t0 = now_ms();
-                for (int h = blk ? 0 : (int)wid; h < NH; h += blk ? 1 : 4) {
+                for (int h = blk ? 0 : (int)pid; h < NH; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
                         const float * qv = g_q4[si] + (size_t)mi * (NH * HD) + h * HD;
@@ -1412,7 +1419,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_qb[3] += t1 - t0;
                 t0 = now_ms();
-                for (int h = blk ? 0 : (int)wid; h < NKV; h += blk ? 1 : 4) {
+                for (int h = blk ? 0 : (int)pid; h < NKV; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
                         const float * kv = g_k4[si] + (size_t)mi * (NKV * HD) + h * HD;
@@ -1455,14 +1462,29 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         };
         spert::Stream * st2 = get_stream2();
         const int nblk = (n + 15) / 16;
-        const int blk = (g_blk >= 0) ? g_blk : (nblk >= 4 ? 1 : 0);
+        int blk = (g_blk >= 0) ? g_blk : (nblk >= 4 ? 1 : 0);
+        // wave 52: for 2..4 token blocks the column split leaves workers idle
+        // (col1 uses 4, block mode uses nblk of 8). Run two independent 4-worker
+        // column streams, each taking alternate blocks: bitwise equal, blocks
+        // of 16 tokens are independent until the attention phase.
+        int col2 = 0;
+        if (g_blk < 0 && g_col2 && st2) {
+            if (nblk == 4) blk = 0;
+            if (nblk >= 2 && nblk <= 4) col2 = 1;
+        }
         const int nw = (blk && st2 && g_nw != 4) ? 8 : 4;
         auto fa = st->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq, g_qh, g_kh, g_vh,
-                             n, npad, l, need_pq, direct_kv, 0, nw, blk);
+                             n, npad, l, need_pq, direct_kv, 0, nw, blk, 0, col2);
         if (blk && st2 && nw == 8) {
             auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq, g_qh,
-                                   g_kh, g_vh, n, npad, l, need_pq, direct_kv, 4, 8, 1);
+                                   g_kh, g_vh, n, npad, l, need_pq, direct_kv, 4, 8, 1, 0, 0);
             if (!fa2.valid()) fprintf(stderr, "wave19: qkv stream2 launch not admitted\n");
+            fa.sync();
+            fa2.sync();
+        } else if (col2) {
+            auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq, g_qh,
+                                   g_kh, g_vh, n, npad, l, need_pq, direct_kv, 4, 4, 0, 1, 1);
+            if (!fa2.valid()) fprintf(stderr, "wave52: qkv col2 stream2 launch not admitted\n");
             fa.sync();
             fa2.sync();
         } else {
@@ -1533,13 +1555,15 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         // block (a single-core GEMV, measured in the phase probe); column mode
         // keeps the four-way VOCAB split.
         auto ffn_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
-                             float * xb, float * pa, int n, int l, int wbase, int nw, int blk) {
-            const uint32_t wid = (uint32_t)wbase + ctx->program_id(0);
-            const int si = blk ? (int)wid : 0;
+                             float * xb, float * pa, int n, int l, int wbase, int nw, int blk,
+                             int sid, int col2) {
+            const uint32_t pid = ctx->program_id(0);
+            const uint32_t wid = (uint32_t)wbase + pid;
+            const int si = blk ? (int)wid : sid;
             const size_t a_row16 = a_row * 16;
             uint8_t * qai = qa + (size_t)wid * a_row16;
             auto gemv_slice1 = [&](const void * w, const float * xs, float * y, int N, int K) {
-                int per = (N + 3) / 4, n0 = (int)wid * per, n1 = std::min(N, n0 + per);
+                int per = (N + 3) / 4, n0 = (int)pid * per, n1 = std::min(N, n0 + per);
                 if (n0 >= n1) return;
                 const size_t g = (size_t)(K / 32) * 576;
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
@@ -1548,7 +1572,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             };
             auto gemm16_slice = [&](const void * w, const uint8_t * a16, float * y, int N, int K) {
                 int per = blk ? N : (N + 3) / 4;
-                int n0 = blk ? 0 : (int)wid * per;
+                int n0 = blk ? 0 : (int)pid * per;
                 int n1 = std::min(N, n0 + per);
                 if (n0 >= n1) return;
                 const size_t g = (size_t)(K / 32) * 576;
@@ -1557,18 +1581,19 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             };
             auto gemm16_slice16 = [&](const void * w, const uint8_t * a16, _Float16 * y, int N, int K) {
                 int per = blk ? N : (N + 3) / 4;
-                int n0 = blk ? 0 : (int)wid * per;
+                int n0 = blk ? 0 : (int)pid * per;
                 int n1 = std::min(N, n0 + per);
                 if (n0 >= n1) return;
                 const size_t g = (size_t)(K / 32) * 576;
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
                 m16_gemm_x16(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
-            const int per_o = blk ? HID : (HID + 3) / 4, o0 = blk ? 0 : (int)wid * per_o;
+            const int per_o = blk ? HID : (HID + 3) / 4, o0 = blk ? 0 : (int)pid * per_o;
             const int o1 = blk ? HID : std::min((int)HID, o0 + per_o);
-            const int per_f = blk ? FF : (FF + 3) / 4, f0 = blk ? 0 : (int)wid * per_f;
+            const int per_f = blk ? FF : (FF + 3) / 4, f0 = blk ? 0 : (int)pid * per_f;
             const int f1 = blk ? FF : std::min((int)FF, f0 + per_f);
-            for (int i0 = blk ? 16 * (int)wid : 0; i0 < n; i0 += (blk ? 16 * nw : 16)) {
+            for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
+                 i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
                 if (m == 16) {
                     quantize_pack16(pa + (size_t)i0 * (NH * HD), NH * HD, qai, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
@@ -1652,13 +1677,13 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             // wave 19: block mode runs the last token norm + lm_head in a
             // separate four-way split launch after both streams finish (below);
             // the column path keeps the inline version.
-            if (l == NL - 1 && !blk) {
+            if (l == NL - 1 && !blk && (!col2 || (((n - 1) / 16) & 1) == sid)) {
                 const float * xl = xb + (size_t)(n - 1) * HID;
                 rmsnorm(xl, a->nf, g_xn[wid], HID, 1e-6f);
                 spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[wid], HID, qai);
                 gemv_slice1(a->lm, g_xn[wid], a->logits, VOCAB, HID);
                 ctx->sync();
-                if (wid == 0) {
+                if (pid == 0) {
                     int best = 0;
                     float bv = a->logits[0];
                     for (int i = 1; i < VOCAB; ++i) if (a->logits[i] > bv) { bv = a->logits[i]; best = i; }
@@ -1666,10 +1691,15 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
             }
         };
-        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk);
+        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2);
         if (blk && st2 && nw == 8) {
-            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1);
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1, 0, 0);
             if (!fc2.valid()) fprintf(stderr, "wave19: ffn stream2 launch not admitted\n");
+            fc.sync();
+            fc2.sync();
+        } else if (col2) {
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 4, 0, 1, 1);
+            if (!fc2.valid()) fprintf(stderr, "wave52: ffn col2 stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();
         } else {
@@ -1747,6 +1777,8 @@ extern "C" void qwen_prefill_set_directkv(int m) { qg::g_directkv = m ? 1 : 0; }
 extern "C" int qwen_prefill_get_directkv() { return qg::g_directkv; }
 extern "C" void qwen_prefill_set_lm8(int m) { qg::g_lm8 = m ? 1 : 0; }
 extern "C" int qwen_prefill_get_lm8() { return qg::g_lm8; }
+extern "C" void qwen_prefill_set_col2(int m) { qg::g_col2 = m ? 1 : 0; }
+extern "C" int qwen_prefill_get_col2() { return qg::g_col2; }
 extern "C" void qwen_prefill_set_packold(int m) { qg::g_packold = m ? 1 : 0; }
 extern "C" int qwen_prefill_get_packold() { return qg::g_packold; }
 extern "C" int qwen_prefill_get_rec7() { return qg::g_silur; }

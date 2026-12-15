@@ -1825,3 +1825,51 @@ variant is the only lever left for the near-tie flips.
       Rollbacks: .pre-w51.so 67cce3ea/849fec2f/ca47a377 (wave 50).
     Harness: /work/mahiru/tl-campaign/work/w51/ (w51_ds1.py, w51_ds7.py, w51_dense_ab.py,
       build_libs.sh, run_regress.sh, regress.log, orig/).
+
+82. wave 52 (2026-12-16): two-stream column split for 2..4 token blocks in all four prefill engines (bitwise).
+    Motivation: for n < 64 the prefill uses the 4-worker column split (each worker N/4 columns, shared
+    staging slot 0), and for n=64..79 block mode ran 4 round-robin blocks on only 4 of the 8 A100
+    workers.  Every 16-token block is independent through qkv and ffn, so two independent 4-worker
+    column streams can take alternate blocks: both streams split columns over their own 4 workers,
+    share no staging (si = stream id 0/1 instead of 0, the 8 slots already exist for block mode),
+    and synchronise only within their own Grid{4} launch.  Column splits and head loops now use
+    program_id (pid) instead of the global worker id; qai/TCM slots keep the unique wid.  The inline
+    column-mode lm_head runs only on the stream owning block (n-1)/16 and its argmax uses pid==0.
+    Auto rule: nblk 2..4 -> col2, nblk=4 replaces the old block launch (which left 4 workers idle),
+    nblk>=5 stays block mode, nblk=1 stays single-stream column; forced qwen_prefill_set_blk() still
+    disables col2.  Knob TL_PREFILL_COL2 / <engine>_prefill_set_col2, default on.  Files:
+    riscv/qwen_graph.cpp, riscv/ds1b_prefill.cpp, riscv/ds7b_prefill.cpp, riscv/dense_prefill.cpp.
+    Bitwise: logits npy cmp identical col2=0 vs 1 at N=16/32/48/64/96/128 (DS-1.5B, DS-7B, dense
+    Qwen3-1.7B and Qwen2.5-3B) and N=8/16/32/48/96/128/256/512/1024 for Qwen3-0.6B (N=64 differs
+    from the old block path only because block mode uses f16 gate/up staging + rec7 while col2 keeps
+    the f32 column path; greedy 16 ids match the old path at N=48/64, N=32 has the pre-existing
+    near-tie flip).  N=1024 md5: 0.6B e58e62b6, DS-1.5B 3ab5300b, DS-7B 04469615 (wave 51 values).
+    Timings (independent processes, alternating arms, min/median):
+      Qwen3-0.6B, 3 rounds col2=0 vs 1 (load 3.5-3.7), median ms: N=8 39.1/39.1, N=16 40.2/39.6,
+        N=32 65.0 -> 45.9 (1.42x), N=48 91.2 -> 70.5 (1.29x), N=64 84.4 -> 79.7 (1.06x),
+        N=96 92.2/91.2, N=128 93.4/91.7 (block path, same arithmetic).
+      DS-1.5B (3 rounds, alternating, load ~4): N=16 271-276 both; N=32 127.6-131.9 -> 97.2-101.5
+        (1.30x), N=48 182.9-186.8 -> 151.5-153.8 (1.21x), N=64 184-187 -> 181-187 (1.01x);
+        N=96/128 unchanged, greedy ids identical.
+      DS-7B: N=32 468.5 -> 392.8 (1.19x), N=48 684.9 -> 607.4 (1.13x), N=64 768.2 -> 758.5 (1.01x).
+      dense Qwen3-1.7B (3 reps): N=32 141.7 -> 102.3 (1.39x), N=48 203.3 -> 163.7 (1.24x),
+        N=64 216.5 -> 187.3 (1.16x), N=16/96 unchanged.
+      dense Qwen2.5-3B (3 reps, bias flags=2): N=32 236.0 -> 186.9 (1.26x), N=48 343.9 -> 294.7
+        (1.17x), N=64 366.6 -> 357.2 (1.03x), N=16 unchanged.
+    Probes (bench/w52_am2.cpp, bitwise-checked): (a) A16 layout with lo/hi pairs contiguous per
+      k-block (one e8m2 256 B load per 8-row group, 4 loads/k-block vs 6) is bitwise equal but
+      neutral: 4w 0.979-1.020x, 8w 0.972-1.022x across K/N 1024/3072, 3072/1024, 1024/4096,
+      2048/1024, 1536/8960; rejected.  (b) vmadot reorder (4 vmadotus then 4 vmadot per group,
+      pair/wavefront variants) is bitwise equal and 4-worker K=1024/N=3072 0.1153 -> 0.1010 ms
+      (1.14x), but 8-worker full-N same-B (engine block-mode shape) 0.96-1.03x -> not adopted.
+    Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 via tlrun);
+      bench/test_prefill_attn_engine.py N=128 rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393216;
+      test_prefill_attn_smt2.py N=256 bitwise_equal True rel 1.654e-04; test_attn_qsplit.py N=128
+      bitwise; test_attn_qbs.py N=1024 DS1/DS7 bitwise; ds1b smoke N=128 ok; TL_KV16_OFF compiled
+      for ds1b/ds7b.
+    Installed: libime2bridge.so <- w52 3a2e2f6a9e0a2ff9f4c2fee7253c0125; libdense.so <- w52
+      6b1451d8348d22b492e66156203ffa85; libds7b.so <- w52 f7c59a2c535e95cdaf582e4e37b2049d.  Rollbacks: .pre-w52.so (wave 51) 62ffbca3 / 1a43bf9e /
+      eb812f90.
+    Harness: /work/mahiru/tl-campaign/work/w52/ (w52_am2.cpp, w52_dense_col2.py, ab_col2.sh,
+      ab_col2.log, patch_col2.py, patch_ds_col2.py, patch_dense_col2.py, run_regress.sh,
+      regress.log, orig/, base*/new*/*.npy).
