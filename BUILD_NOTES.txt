@@ -1714,3 +1714,62 @@ variant is the only lever left for the near-tie flips.
     Harness: /work/mahiru/tl-campaign/work/w49/ (w49_base/v1/v3/v3b/v5/v6.cpp, run_probes.sh,
       run_ab.sh, w49_one.py, run_ab_engine.sh, run_ds1.sh, run_ds7.sh, run_dense.sh,
       run_regress.sh, engine_ab*.log, ds1.log, ds7.log, dense.log, regress.log, *_o.bin, *_old/new*.npy).
+80. wave 50 (2026-12-15): prefill attention q-block pair split for the DS models whose q heads do not fill 8 A100 workers (bitwise).
+    Motivation: attention tasks are (KV head, q slice).  DS-1.5B (NH=12, NKV=2, nkvg=6)
+    runs qs=3 -> 6 tasks, so two of the eight A100 workers are idle and the rest carry 2
+    q heads each; DS-7B (NH=28, NKV=4, nkvg=7 odd) runs qs=2 -> slices of 4 and 3 heads,
+    so its eight workers carry 4 heads vs a 3.5 average.  The q-block loop is independent
+    per block, so q blocks can be distributed too.
+    Change (riscv/prefill_attn_smt.cpp): WArgs gains qbs.  attn_head_e takes (bs, qbs) and
+    skips q blocks outside its subset; the front/back order pairs i=2k and i=2k+1, i.e.
+    q blocks {k, nqb-1-k}, whose causal key-block work (k+1)+(nqb-k)=nqb+1 is the same for
+    every k, and pairs are distributed by k % qbs.  launch_attn maps tasks with sub-major
+    order when qbs>1 so worker w takes sub0 at t=w and sub1 at t=w+8 on the same (KV head,
+    pair subset), and packs K/V only when the KV head changes (last_kh).  New entry
+    tl_prefill_attn_smt2_qs_bs(sA,sB,...,qs,qbs), caps ntask at 16 for qbs=2, and falls
+    back to qbs=1 when N/64 < 2*qbs.  All existing qbs=1 paths keep the old task mapping
+    (pack K/V are identical bytes when skipped), so they stay bitwise equal.
+    Dispatch: ds1b_prefill.cpp auto qs=2,qbs=2 (8 tasks, 3 q heads x half the q blocks =
+    1.5 head-equivalents/worker) when st2 and npad/64>=4 and NKV*attn_qs<8 and nkvg even;
+    ds7b_prefill.cpp auto qbs=2 when st2 and npad/64>=4 and NKV*attn_qs==8 and nkvg odd
+    (16 tasks, every worker gets one 4-head and one 3-head half on the same KV head = 3.5).
+    Knobs TL_ATTN_QBS / <model>_prefill_set_attn_qbs(0|2), get_attn_qbs() reports 1 or 2.
+    Kernel probe (two 4-core streams, same process, 8 reps interleaved, O bitwise equal):
+      DS-1.5B shape N=256/512/1024 qs3 6-task 0.69/1.84/5.46 ms -> qs2_qbs2 8-task
+        0.58/1.49/4.34 ms (1.19/1.24/1.26x).
+      DS-7B shape N=256/1024 qs2 8-task 1.19/9.86 ms -> qs2_qbs2 16-task 1.10/8.82 ms
+        (1.08/1.12x).
+    Engine DS-1.5B (all-Q4_0, MAXT 2048, warm, same process, interleaved A/B base vs auto,
+    4 reps per length, two independent pairs, loads 4.1-8.4; second pair quoted):
+      TTFT min/med N=128 195.8/195.9 -> 195.5/195.7 (no split below 256);
+        N=256 385.4/386.4 -> 382.9/383.3; N=512 771.2/772.6 -> 761.3/761.9;
+        N=1024 1592.7/1598.5 -> 1557.9/1565.1 ms (-34.8 min, -2.2 percent);
+        attention phase N=1024 149.1 -> 119.4 ms (-29.7, -19.9 percent), qkv 131.2/131.3
+        and ffn 1314.7/1314.0 flat.  Prefill logits npy md5 identical at 128/256/512/1024
+        (b8ab9c1f, c1183fd1, a7908c5f, 3ab5300b), greedy 16 ids identical, and base logits
+        bitwise equal to the wave-49 library at N=1024 (3ab5300b).
+    Engine DS-7B (all-Q4_0, MAXT 1280, warm, independent processes old wave-49 vs new
+    wave-50, N=1024): attention phase 272.7 -> 240.9 ms (-31.8, -11.7 percent; earlier pair
+    272.7 -> 236.8); prefill logits md5 04469615 bitwise equal, greedy 8 ids equal.  Total
+    and FFN times drifted with board load (9.43 vs 8.34-8.37 s) and are not compared.
+    Tested and rejected in this wave (not committed): silu_mul_v_rec7 (vfrec7 + two Newton
+    reciprocal, same as wave 42) for the DS engines' separate row-major silu path.
+    DS-1.5B N=1024 same-process alternating 6 pairs: silu 133.5 -> 109.3 ms (-24) but
+    gate+up 681.5 -> 693.5 (+12) and down 378.5 -> 395.5 (+17), total 1638 -> 1639 ms
+    (flat).  DS-7B: silu 323 -> 237-258 ms but o/gu/down inflate and total is mixed under
+    load; same phase-absorption as the dense rec7 measurement in wave 44.  Not enabled.
+    Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 via
+      tlrun); bench/test_prefill_attn_engine.py N=128 rel 1.550e-04, N=1024 rel 1.744e-04,
+      TCM 393216; test_prefill_attn_smt2.py N=256 bitwise_equal True rel 1.654e-04;
+      test_attn_qsplit.py N=128 bitwise; new bench/test_attn_qbs.py N=256/1024 both shapes
+      bitwise_equal True rel 1.61-1.76e-04; Qwen3-0.6B prefill N=128/512/1024 logits md5
+      e61d1f0f/e15b9e0d/e58e62b6 (identical to wave 49), ids equal; dense qwen17 74-token
+      prompt pre/gen logits md5 d41009e2/97e10d4f bitwise equal, ids equal, prefill
+      474-479 ms; ds1b N=128 smoke qs 3 (auto does not split below 256).
+    Installed: libime2bridge.so <- w50 67cce3eaba59d95549a30b5032605273; libdense.so <- w50
+      849fec2fcbb73f1ace845a90149ca96a; libds7b.so <- w50 ca47a3777f11f18fd76b8a5622462880.
+      Rollbacks: .pre-w50.so 52a8f112 / 3b7c3b28 / 1b5f4319 (wave 49).
+    Harness: /work/mahiru/tl-campaign/work/w50/ (w50_final_ds1.py + final_ds1_v2.log,
+      w50_attn_check_any.py + test_attn_qbs.py source, w50_silur_probe.py + silur_probe.log,
+      w50_silur_ds7.py + silur_ds7.log, ds7_old/new2 + cmp scripts, w50_one_qwen.py,
+      run_dense_chk.sh + dense_final.log, run_regress.sh + regress.log, build_libs.sh).

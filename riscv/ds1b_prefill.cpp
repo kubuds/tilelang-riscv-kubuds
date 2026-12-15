@@ -37,6 +37,9 @@ extern "C" int tl_prefill_attn_smt_qs(void * stream, const void * Q, const void 
 extern "C" int tl_prefill_attn_smt2_qs(void * sA, void * sB, const void * Q, const void * K, const void * V,
                                        float * O, int N, int NH, int nkvg, long orow, long ohead,
                                        int qs);
+extern "C" int tl_prefill_attn_smt2_qs_bs(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                          float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                          int qs, int qbs);
 
 namespace dsp {
 enum { NL = 28, HID = 1536, NH = 12, NKV = 2, HD = 128, FF = 8960, VOCAB = 151936 };
@@ -118,6 +121,8 @@ static size_t g_qh_cap = 0, g_kvh_cap = 0;
 static int g_blk = -1;             // -1 auto, 0 column split, 1 block round-robin
 static int g_attn_qs = -1;         // -1 auto; >0 forces the worker split
 static int g_attn_qs_used = 1;
+static int g_attn_qbs = -1;        // wave 50: -1 auto, 0 off, >1 q-block pair split factor
+static int g_attn_qbs_used = 1;
 static int g_siluf = 0;            // wave 29: 1 = fused silu + A16 pack in block mode (measured neutral on 1.5B, slower on 7B; default off)
 // q workers per KV head: fill the slots, then reduce until nkvg divides.
 static int pick_attn_qs(int workers, int nkvh, int nkvg) {
@@ -175,6 +180,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     using namespace dsp;
     if (n <= 0 || n > maxT) return -2;
     if (const char * e = getenv("TL_PREFILL_SILUF")) g_siluf = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_ATTN_QBS")) g_attn_qbs = atoi(e);
     const int npad = (n + 63) & ~63;
     if (npad > maxT) return -2;
     m16_init_consts();
@@ -255,7 +261,24 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     spert::Stream * st2 = get_stream2();
     int attn_qs = pick_attn_qs(st2 ? 8 : 4, NKV, NH / NKV);
     if (g_attn_qs > 0) attn_qs = g_attn_qs;
+    // wave 50: when the qs split leaves A100 slots idle (DS-1.5B: qs=3 -> 6 of
+    // 8 tasks) split each q slice's q blocks in pairs instead: qs=2, qbs=2 -> 8
+    // tasks, 3 q heads x half the q blocks each = 1.5 head-equivalents/worker.
+    int attn_qbs = 1;
+    if (g_attn_qbs > 1) {
+        attn_qbs = g_attn_qbs;
+        while (attn_qs > 1 && (NKV * attn_qs * attn_qbs > 8 || (NH / NKV) % attn_qs != 0))
+            attn_qs--;
+    } else if (g_attn_qbs < 0 && st2 && g_attn_qs <= 0 && (npad / 64) >= 4 &&
+               NKV * attn_qs < 8 && (NH / NKV) % 2 == 0 && NKV * 2 * 2 <= 8) {
+        attn_qs = 2;
+        attn_qbs = 2;
+    }
+    if (attn_qbs > 1 && ((NH / NKV) % attn_qs != 0 || NKV * attn_qs * attn_qbs > 8 ||
+                         (npad / 64) < 4 || !st2))
+        attn_qbs = 1;
     g_attn_qs_used = attn_qs;
+    g_attn_qbs_used = attn_qbs;
 
     for (int l = 0; l < NL; ++l) {
         // A. qkv, rope, KV append for all tokens
@@ -360,7 +383,10 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         struct timespec ta0, ta1;
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc;
-        if (attn_qs > 1 && st2)
+        if (attn_qbs > 1 && st2)
+            arc = tl_prefill_attn_smt2_qs_bs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+                                             (long)NH * HD, (long)HD, attn_qs, attn_qbs);
+        else if (attn_qs > 1 && st2)
             arc = tl_prefill_attn_smt2_qs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
                                           (long)NH * HD, (long)HD, attn_qs);
         else if (attn_qs > 1)
@@ -547,6 +573,8 @@ extern "C" void ds1b_prefill_set_xor(int m) { dsp::g_xor_want = m ? 1 : 0; }
 extern "C" int ds1b_prefill_get_xor() { return dsp::g_xor_on() ? 1 : 0; }
 extern "C" void ds1b_prefill_set_siluf(int m) { dsp::g_siluf = m ? 1 : 0; }
 extern "C" int ds1b_prefill_get_siluf() { return dsp::g_siluf; }
+extern "C" void ds1b_prefill_set_attn_qbs(int b) { dsp::g_attn_qbs = b; }
+extern "C" int ds1b_prefill_get_attn_qbs() { return dsp::g_attn_qbs_used; }
 extern "C" int ds1b_prefill_get_attn_qs() { return dsp::g_attn_qs_used; }
 extern "C" int ds1b_prefill_get_blk() { return dsp::g_blk; }
 extern "C" void ds1b_prefill_get_times(double * attn_ms, double * total_ms) {

@@ -492,7 +492,7 @@ static void pack_v_e(const f16 *V, int N, long hs, int kh, f16 *vt) {
         }
 }
 
-struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead; int qs; long khs, vhs; };
+struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead; int qs; long khs, vhs; int qbs; };
 
 struct WkE {
     f16 *kp; f16 *vt; f16 *qp; float *s; f16 *pt; f16 *vtcm;
@@ -509,12 +509,16 @@ static unsigned long g_base_seen[8];
 
 // One query head over all key blocks; the 64-row Q pack and the 8x8 subgroup
 // accumulators follow wave 4 exactly. Output is token-major fp32.
-static void attn_head_e(WkE &w, const WArgs &a, int h) {
+static void attn_head_e(WkE &w, const WArgs &a, int h, int bs, int qbs) {
     const size_t vl = 64;
     const vuint32m2_t ixbc = __riscv_vle32_v_u32m2(g_ixbc, vl);
     const int N = a.N, nkt = N / 8;
 const int nqb = N / BM64E;
     for (int i = 0; i < nqb; i++) {
+        // wave 50: q-block pair split.  The front/back order pairs i=2k with
+        // i=2k+1, i.e. qblocks {k, nqb-1-k}, whose causal work (k+1)+(nqb-k)
+        // is the same nqb+1 for every k; distribute the pairs by k % qbs.
+        if (qbs > 1 && (((i >> 1) % qbs) != bs)) continue;
         const int qb = (i & 1) ? (nqb - 1 - i / 2) : (i / 2);
         const int q0 = qb * BM64E;
         const int nkb = (q0 + BM64E - 1 + BN) / BN;
@@ -659,16 +663,37 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
             // wave 24: uneven q split allowed (nkvg=7, qs=2 -> 4+3 heads);
             // the low slices take the remainder. With nkvg % qs == 0 this is
             // the wave-22 even split, so those paths stay bitwise identical.
+            const int qbs = a.qbs > 0 ? a.qbs : 1;
             const int qc0 = a.nkvg / qs, qrem = a.nkvg % qs;
-            const int ntask = nkvh * qs;
+            const int ntask = nkvh * qs * qbs;
+            // wave 50: with qbs=2 the tasks are ordered sub-major so worker w
+            // takes its sub0 task at t=w and its sub1 task at t=w+8 with the
+            // same (KV head, pair subset): one KV pack serves both and the
+            // per-worker work is a balanced slice sum (DS-7B: 4+3 heads over two
+            // qblock halves = 3.5 head-equivalents instead of 4).
+            const int subblock = nkvh * qbs;
+            int last_kh = -1;
             for (int t = tbase + (int)pid; t < ntask; t += tstep) {
-                const int kh = t / qs, sub = t - kh * qs;
+                int kh, sub, bs;
+                if (qbs > 1) {
+                    sub = t / subblock;
+                    const int r = t - sub * subblock;
+                    kh = r / qbs;
+                    bs = r - kh * qbs;
+                } else {
+                    kh = t / qs;
+                    sub = t - kh * qs;
+                    bs = 0;
+                }
                 const int qb = sub * qc0 + (sub < qrem ? sub : qrem);
                 const int qc = qc0 + (sub < qrem ? 1 : 0);
-                pack_k_e(a.K, a.N, a.khs, kh, w.kp);
-                pack_v_e(a.V, a.N, a.vhs, kh, w.vt);
+                if (kh != last_kh) {
+                    pack_k_e(a.K, a.N, a.khs, kh, w.kp);
+                    pack_v_e(a.V, a.N, a.vhs, kh, w.vt);
+                    last_kh = kh;
+                }
                 for (int hh = qb; hh < qb + qc; hh++)
-                    attn_head_e(w, a, kh * a.nkvg + hh);
+                    attn_head_e(w, a, kh * a.nkvg + hh, bs, qbs);
             }
         }, a, wbase, tbase, tstep);
 }
@@ -697,7 +722,7 @@ extern "C" int tl_prefill_attn_smt_hs(void * stream, const void * Q, const void 
                    for (int i = 0; i < 64; i++) g_ixbc[i] = (uint32_t)((i / 8) * 8);
                    inited = true; }
     ensure_kbufs(0, (size_t)(N / 8) * 16 * 64 * 2);
-    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, 1, khs, vhs};
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, 1, khs, vhs, 1};
     auto fut = launch_attn((spert::Stream *)stream, a, 0, 0, 4);
     fut.sync();
     return 0;
@@ -727,7 +752,7 @@ extern "C" int tl_prefill_attn_smt_qs(void * stream, const void * Q, const void 
                    inited = true; }
     ensure_kbufs(0, (size_t)(N / 8) * 16 * 64 * 2);
     WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, qs,
-            (long)N * HD, (long)N * HD};
+            (long)N * HD, (long)N * HD, 1};
     auto fut = launch_attn((spert::Stream *)stream, a, 0, 0, 4);
     fut.sync();
     return 0;
@@ -751,10 +776,45 @@ extern "C" int tl_prefill_attn_smt2_qs(void * sA, void * sB, const void * Q, con
     ensure_kbufs(0, need);
     ensure_kbufs(4, need);
     WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, qs,
-            (long)N * HD, (long)N * HD};
+            (long)N * HD, (long)N * HD, 1};
     // Task t goes to global worker t (stream A 0-3, stream B 4-7), step 8.
     // A per-stream stride of 2 would re-run every task on two workers of the
     // same stream (bitwise identical output, ~2x the work; wave 22 measured it).
+    auto fa = launch_attn((spert::Stream *)sA, a, 0, 0, 8);
+    auto fb = launch_attn((spert::Stream *)sB, a, 4, 4, 8);
+    fa.sync();
+    fb.sync();
+    return 0;
+}
+
+// wave 50: q-block pair split over two streams.  Tasks are (KV head, q slice,
+// pair subset); pair k = qblocks {k, nqb-1-k} has causal work nqb+1 for every
+// k, and each task takes pairs with k % qbs == bs.  A model whose head count
+// does not fill all eight workers (DS-1.5B: NH=12, NKV=2, qs=3 -> 6 tasks,
+// two A100 idle) can use qs=2,qbs=2 -> 8 tasks, 3 q heads x half the qblocks
+// each = 1.5 head-equivalents per worker.  Every qblock is computed by the
+// same code on the same packed K/V, so the output is bitwise equal to the
+// unsplit path.
+extern "C" int tl_prefill_attn_smt2_qs_bs(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                          float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                          int qs, int qbs) {
+    if (!sA || !sB) return -1;
+    if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
+    if (qs < 1) qs = 1;
+    if (qbs < 1) qbs = 1;
+    if (qs > nkvg) qs = nkvg;
+    while (qs > 1 && (NH / nkvg) * qs > 8) qs--;        // <= 8 q-slice tasks across the KV heads
+    while (qbs > 1 && (NH / nkvg) * qs * qbs > 16) qbs--;
+    if ((N / BM64E) < 2 * qbs) qbs = 1;   // need at least qbs full qblock pairs
+    static bool inited = false;
+    if (!inited) { init_idx(); init_idxE(); init_rm_masks();
+                   for (int i = 0; i < 64; i++) g_ixbc[i] = (uint32_t)((i / 8) * 8);
+                   inited = true; }
+    const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
+    ensure_kbufs(0, need);
+    ensure_kbufs(4, need);
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, qs,
+            (long)N * HD, (long)N * HD, qbs};
     auto fa = launch_attn((spert::Stream *)sA, a, 0, 0, 8);
     auto fb = launch_attn((spert::Stream *)sB, a, 4, 4, 8);
     fa.sync();
@@ -777,7 +837,7 @@ extern "C" int tl_prefill_attn_smt2_hs(void * sA, void * sB, const void * Q, con
     const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
     ensure_kbufs(0, need);
     ensure_kbufs(4, need);
-    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, 1, khs, vhs};
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, 1, khs, vhs, 1};
     auto fa = launch_attn((spert::Stream *)sA, a, 0, 0, 8);
     auto fb = launch_attn((spert::Stream *)sB, a, 4, 4, 8);
     fa.sync();

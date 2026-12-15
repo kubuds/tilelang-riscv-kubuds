@@ -36,6 +36,9 @@ extern "C" int tl_prefill_attn_smt_qs(void * stream, const void * Q, const void 
 extern "C" int tl_prefill_attn_smt2_qs(void * sA, void * sB, const void * Q, const void * K, const void * V,
                                        float * O, int N, int NH, int nkvg, long orow, long ohead,
                                        int qs);
+extern "C" int tl_prefill_attn_smt2_qs_bs(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                          float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                          int qs, int qbs);
 
 namespace ds7 {
 enum { NL = 28, HID = 3584, NH = 28, NKV = 4, HD = 128, FF = 18944, VOCAB = 152064 };
@@ -117,6 +120,8 @@ static size_t g_qh_cap = 0, g_kvh_cap = 0;
 static int g_blk = -1;             // -1 auto, 0 column split, 1 block round-robin
 static int g_attn_qs = -1;         // -1 auto; >0 forces the worker split
 static int g_attn_qs_used = 1;     // value actually used by the last prefill
+static int g_attn_qbs = -1;        // wave 50: -1 auto, 0 off, >1 q-block pair split factor
+static int g_attn_qbs_used = 1;
 static int g_siluf = 0;            // wave 29: 1 = fused silu + A16 pack in block mode (measured neutral on 1.5B, slower on 7B; default off)
 // q workers per KV head: fill the worker slots. nkvg need not divide qs
 // (wave 24: nkvg=7, qs=2 -> 4+3 q heads per KV head, all 8 slots busy).
@@ -174,6 +179,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     using namespace ds7;
     if (n <= 0 || n > maxT) return -2;
     if (const char * e = getenv("TL_PREFILL_SILUF")) g_siluf = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_ATTN_QBS")) g_attn_qbs = atoi(e);
     const int npad = (n + 63) & ~63;
     if (npad > maxT) return -2;
     m16_init_consts();
@@ -254,7 +260,22 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     spert::Stream * st2 = get_stream2();
     int attn_qs = pick_attn_qs(st2 ? 8 : 4, NKV, NH / NKV);
     if (g_attn_qs > 0) attn_qs = g_attn_qs;
+    // wave 50: DS-7B has 28 q heads over 4 KV heads (nkvg=7 is odd), so the
+    // even q-slice split (qs=2) leaves workers at 4 heads vs 3. A q-block pair
+    // split (qbs=2) gives every worker one sub0 task (4 heads x half) and one
+    // sub1 task (3 heads x half) on the same KV head = 3.5 head-equivalents.
+    int attn_qbs = 1;
+    if (g_attn_qbs > 1) {
+        attn_qbs = g_attn_qbs;
+        while (attn_qs > 1 && NKV * attn_qs > 8) attn_qs--;
+    } else if (g_attn_qbs < 0 && st2 && g_attn_qs <= 0 && (npad / 64) >= 4 &&
+               NKV * attn_qs == 8 && ((NH / NKV) & 1)) {
+        attn_qbs = 2;
+    }
+    if (attn_qbs > 1 && ((npad / 64) < 4 || !st2 || ((NH / NKV) & 1) == 0))
+        attn_qbs = 1;
     g_attn_qs_used = attn_qs;
+    g_attn_qbs_used = attn_qbs;
 
     for (int l = 0; l < NL; ++l) {
         // A. qkv, rope, KV append for all tokens
@@ -359,7 +380,10 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         struct timespec ta0, ta1;
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc;
-        if (attn_qs > 1 && st2)
+        if (attn_qbs > 1 && st2)
+            arc = tl_prefill_attn_smt2_qs_bs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+                                             (long)NH * HD, (long)HD, attn_qs, attn_qbs);
+        else if (attn_qs > 1 && st2)
             arc = tl_prefill_attn_smt2_qs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
                                           (long)NH * HD, (long)HD, attn_qs);
         else if (attn_qs > 1)
@@ -542,6 +566,8 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
 
 extern "C" void ds7b_prefill_set_blk(int mode) { ds7::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
 extern "C" void ds7b_prefill_set_attn_qs(int qs) { ds7::g_attn_qs = qs > 0 ? qs : -1; }
+extern "C" void ds7b_prefill_set_attn_qbs(int b) { ds7::g_attn_qbs = b; }
+extern "C" int ds7b_prefill_get_attn_qbs() { return ds7::g_attn_qbs_used; }
 extern "C" void ds7b_prefill_set_xor(int m) { ds7::g_xor_want = m ? 1 : 0; }
 extern "C" int ds7b_prefill_get_xor() { return ds7::g_xor_on() ? 1 : 0; }
 extern "C" void ds7b_prefill_set_siluf(int m) { ds7::g_siluf = m ? 1 : 0; }
