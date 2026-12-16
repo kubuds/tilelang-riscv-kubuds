@@ -131,6 +131,7 @@ static int g_attn_qbs = -1;        // wave 50: -1 auto, 0 off, >1 q-block pair s
 static int g_attn_qbs_used = 1;
 static int g_siluf = 0;            // wave 29: 1 = fused silu + A16 pack in block mode (measured neutral on 1.5B, slower on 7B; default off)
 static int g_hfuse = 1;            // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
+static int g_qf16 = 1;             // wave 58: 1 = per-head f16 QKV GEMM direct into head-major homes (block mode)
 // q workers per KV head: fill the worker slots. nkvg need not divide qs
 // (wave 24: nkvg=7, qs=2 -> 4+3 q heads per KV head, all 8 slots busy).
 static int pick_attn_qs(int workers, int nkvh, int nkvg) {
@@ -189,6 +190,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_SILUF")) g_siluf = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_ATTN_QBS")) g_attn_qbs = atoi(e);
     if (const char * e = getenv("TL_PREFILL_HFUSE")) g_hfuse = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_QF16")) g_qf16 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_COL2")) g_col2 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_OA16")) g_oa16 = atoi(e) ? 1 : 0;
     const int npad = (n + 63) & ~63;
@@ -315,6 +317,14 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
                 m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
+            // wave 58: one 128-column head per GEMM call, f16 output, row stride
+            // HD so the 16 token rows land contiguously in the head-major home.
+            auto gemm16_head = [&](const void * w, int h, const uint8_t * a16, _Float16 * dst, int K) {
+                const size_t g = (size_t)(K / 32) * 576;
+                const uint8_t * b = (const uint8_t *)w + (size_t)(h * (HD / 32)) * g;
+                m16_gemm_x16(a16, b, dst, HD, K / 32, HD, g_xor_on());
+            };
+            const int qf16 = (blk && g_qf16 && g_hfuse && a->KC16 && a->VC16) ? 1 : 0;
             for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
@@ -328,9 +338,21 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_qb[0] += t1 - t0;
                 t0 = now_ms();
                 uint8_t * a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
-                gemm16_slice(Bp(a->wq[l], l, 0), a16, g_q4[si], NH * HD, HID);
-                gemm16_slice(Bp(a->wk[l], l, 1), a16, g_k4[si], NKV * HD, HID);
-                gemm16_slice(Bp(a->wv[l], l, 2), a16, g_v4[si], NKV * HD, HID);
+                if (qf16) {
+                    for (int h = 0; h < NH; ++h)
+                        gemm16_head(Bp(a->wq[l], l, 0), h, a16,
+                                    pqh + ((size_t)h * npad + i0) * HD, HID);
+                    for (int h = 0; h < NKV; ++h)
+                        gemm16_head(Bp(a->wk[l], l, 1), h, a16,
+                                    a->KC16 + (((size_t)l * NKV + h) * a->maxT + i0) * HD, HID);
+                    for (int h = 0; h < NKV; ++h)
+                        gemm16_head(Bp(a->wv[l], l, 2), h, a16,
+                                    a->VC16 + (((size_t)l * NKV + h) * a->maxT + i0) * HD, HID);
+                } else {
+                    gemm16_slice(Bp(a->wq[l], l, 0), a16, g_q4[si], NH * HD, HID);
+                    gemm16_slice(Bp(a->wk[l], l, 1), a16, g_k4[si], NKV * HD, HID);
+                    gemm16_slice(Bp(a->wv[l], l, 2), a16, g_v4[si], NKV * HD, HID);
+                }
                 t1 = now_ms();
                 if (wid == 0) g_qb[1] += t1 - t0;
                 t0 = now_ms();
@@ -338,7 +360,16 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_qb[2] += t1 - t0;
                 t0 = now_ms();
-                for (int h = blk ? 0 : (int)pid; h < NH; h += blk ? 1 : 4) {
+                if (qf16) {
+                    for (int h = 0; h < NH; ++h) {
+                        for (int mi = 0; mi < m; ++mi) {
+                            const int i = i0 + mi;
+                            _Float16 * qp = pqh + ((size_t)h * npad + i) * HD;
+                            bias_rope_head16(qp, a->bq[l] + (size_t)h * HD, a->cosT, a->sinT, i, HD,
+                                             qp, nullptr);
+                        }
+                    }
+                } else for (int h = blk ? 0 : (int)pid; h < NH; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
                         float * qv = g_q4[si] + (size_t)mi * (NH * HD) + h * HD;
@@ -355,7 +386,20 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_qb[3] += t1 - t0;
                 t0 = now_ms();
-                for (int h = blk ? 0 : (int)pid; h < NKV; h += blk ? 1 : 4) {
+                if (qf16) {
+                    for (int h = 0; h < NKV; ++h) {
+                        for (int mi = 0; mi < m; ++mi) {
+                            const int i = i0 + mi;
+                            _Float16 * kc16 = a->KC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD;
+                            _Float16 * ko = pkh + ((size_t)h * npad + i) * HD;
+                            bias_rope_head16(kc16, a->bk[l] + (size_t)h * HD, a->cosT, a->sinT, i, HD,
+                                             ko, kc16);
+                            _Float16 * vc16 = a->VC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD;
+                            _Float16 * vo = pvh + ((size_t)h * npad + i) * HD;
+                            bias_head_f16_16(vc16, a->bv[l] + (size_t)h * HD, HD, vo, vc16);
+                        }
+                    }
+                } else for (int h = blk ? 0 : (int)pid; h < NKV; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
                         float * kv = g_k4[si] + (size_t)mi * (NKV * HD) + h * HD;
@@ -648,6 +692,8 @@ extern "C" void ds7b_prefill_set_xor(int m) { ds7::g_xor_want = m ? 1 : 0; }
 extern "C" int ds7b_prefill_get_xor() { return ds7::g_xor_on() ? 1 : 0; }
 extern "C" void ds7b_prefill_set_siluf(int m) { ds7::g_siluf = m ? 1 : 0; }
 extern "C" void ds7b_prefill_set_hfuse(int m) { ds7::g_hfuse = m ? 1 : 0; }
+extern "C" void ds7b_prefill_set_qf16(int m) { ds7::g_qf16 = m ? 1 : 0; }
+extern "C" int ds7b_prefill_get_qf16() { return ds7::g_qf16; }
 extern "C" int ds7b_prefill_get_hfuse() { return ds7::g_hfuse; }
 extern "C" int ds7b_prefill_get_siluf() { return ds7::g_siluf; }
 extern "C" int ds7b_prefill_get_attn_qs() { return ds7::g_attn_qs_used; }

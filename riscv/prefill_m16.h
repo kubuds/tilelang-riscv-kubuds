@@ -174,6 +174,104 @@ static inline void bias_head_f16(const float * __restrict x, const float * __res
     }
 }
 
+// wave 58: same bias+rope / bias head stages for a GEMM output that was
+// narrowed to fp16 straight into its head-major home (the 0.6B engine's wave-57
+// per-head direct write ported to the DS/dense prefill engines).  The f16 row
+// is widened back to f32 (exact) and then runs the exact bias_rope_head /
+// bias_head_f16 arithmetic; only the GEMM output is rounded to fp16 one step
+// earlier.  out16 may alias x (in-place head stage).
+static inline void bias_rope_head16(const _Float16 * __restrict x, const float * __restrict bias,
+                                    const float * __restrict cosT, const float * __restrict sinT,
+                                    int pos, int hd, _Float16 * __restrict out16,
+                                    _Float16 * __restrict out16b = nullptr,
+                                    float * __restrict out32 = nullptr) {
+    const int half = hd / 2;
+    const float * cs = cosT + (size_t)pos * half;
+    const float * sn = sinT + (size_t)pos * half;
+    int d = 0;
+    while (d < half) {
+        size_t vl = __riscv_vsetvl_e32m2((size_t)(half - d));
+        vfloat32m2_t a = __riscv_vfadd_vv_f32m2(
+            __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(x + d, vl), vl),
+            __riscv_vle32_v_f32m2(bias + d, vl), vl);
+        vfloat32m2_t b = __riscv_vfadd_vv_f32m2(
+            __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(x + half + d, vl), vl),
+            __riscv_vle32_v_f32m2(bias + half + d, vl), vl);
+        vfloat32m2_t c = __riscv_vle32_v_f32m2(cs + d, vl);
+        vfloat32m2_t s = __riscv_vle32_v_f32m2(sn + d, vl);
+        vfloat32m2_t oa = __riscv_vfsub_vv_f32m2(__riscv_vfmul_vv_f32m2(a, c, vl),
+                                                 __riscv_vfmul_vv_f32m2(b, s, vl), vl);
+        vfloat32m2_t ob = __riscv_vfadd_vv_f32m2(__riscv_vfmul_vv_f32m2(a, s, vl),
+                                                 __riscv_vfmul_vv_f32m2(b, c, vl), vl);
+        if (out32) {
+            __riscv_vse32_v_f32m2(out32 + d, oa, vl);
+            __riscv_vse32_v_f32m2(out32 + half + d, ob, vl);
+        }
+        vfloat16m1_t ha = __riscv_vfncvt_f_f_w_f16m1(oa, vl);
+        vfloat16m1_t hb = __riscv_vfncvt_f_f_w_f16m1(ob, vl);
+        __riscv_vse16_v_f16m1(out16 + d, ha, vl);
+        __riscv_vse16_v_f16m1(out16 + half + d, hb, vl);
+        if (out16b) {
+            __riscv_vse16_v_f16m1(out16b + d, ha, vl);
+            __riscv_vse16_v_f16m1(out16b + half + d, hb, vl);
+        }
+        d += (int)vl;
+    }
+}
+static inline void bias_head_f16_16(const _Float16 * __restrict x, const float * __restrict bias,
+                                    int hd, _Float16 * __restrict out16,
+                                    _Float16 * __restrict out16b = nullptr,
+                                    float * __restrict out32 = nullptr) {
+    int i = 0;
+    while (i < hd) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(hd - i));
+        vfloat32m4_t v = __riscv_vfadd_vv_f32m4(
+            __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x + i, vl), vl),
+            __riscv_vle32_v_f32m4(bias + i, vl), vl);
+        if (out32) __riscv_vse32_v_f32m4(out32 + i, v, vl);
+        vfloat16m2_t h = __riscv_vfncvt_f_f_w_f16m2(v, vl);
+        __riscv_vse16_v_f16m2(out16 + i, h, vl);
+        if (out16b) __riscv_vse16_v_f16m2(out16b + i, h, vl);
+        i += (int)vl;
+    }
+}
+// wave 58: runtime-hd (hd=128) clone of qwen_graph's qk_head_2pass16 for the
+// dense qk-norm prefill.  Same arithmetic: full-row widen, rmsnorm, weight
+// scale, second half slid down for the rope pair.
+static inline void qk_head_2pass16h(const _Float16 * __restrict x, const float * __restrict w,
+                                    const float * __restrict cosT, const float * __restrict sinT,
+                                    int pos, int hd, _Float16 * __restrict out16,
+                                    float * __restrict out32 = nullptr) {
+    const int half = hd / 2;
+    vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+    size_t vl = __riscv_vsetvl_e16m2((size_t)hd);
+    vfloat32m4_t row = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x, vl), vl);
+    red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(row, row, vl), red, vl);
+    const float r = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)hd + 1e-6f);
+    vfloat32m4_t nw = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(row, r, vl),
+                                             __riscv_vle32_v_f32m4(w, vl), vl);
+    const size_t vlh = __riscv_vsetvl_e32m4((size_t)half);
+    vfloat32m4_t a = nw;
+    vfloat32m4_t b = __riscv_vslidedown_vx_f32m4(nw, (size_t)half, vlh);
+    const float * cs = cosT + (size_t)pos * half;
+    const float * sn = sinT + (size_t)pos * half;
+    vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs, vlh);
+    vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn, vlh);
+    vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(a, cc, vlh),
+                                             __riscv_vfmul_vv_f32m4(b, ss, vlh), vlh);
+    vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(a, ss, vlh),
+                                             __riscv_vfmul_vv_f32m4(b, cc, vlh), vlh);
+    if (out32) {
+        __riscv_vse32_v_f32m4(out32, oa, vlh);
+        __riscv_vse32_v_f32m4(out32 + half, ob, vlh);
+    }
+    vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vlh);
+    vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vlh);
+    __riscv_vse16_v_f16m2(out16, oa16, vlh);
+    __riscv_vse16_v_f16m2(out16 + half, ob16, vlh);
+}
+
+
 static inline double now_ms() {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1e3 + t.tv_nsec * 1e-6;

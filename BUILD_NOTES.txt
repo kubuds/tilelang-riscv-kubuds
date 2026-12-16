@@ -2094,3 +2094,65 @@ variant is the only lever left for the near-tie flips.
     Next: same direct-per-head f16 write for ds1b/ds7b/dense prefill engines (qkv head stage
       there still stages f32; qkv gemm 80 ms of DS-1.5B 1656 ms), and f16 staging for o_proj/
       down outputs (residual staging 235 MB, numeric change requires 4-length evaluation).
+
+88. wave 58 (2026-12-17): direct per-head f16 Q/K/V GEMM writes in the DS-1.5B, DS-7B and dense
+    prefill engines (wave 57 ported; numeric change: Q/K/V GEMM output rounded to f16 before
+    bias/rope/norm; V bitwise in the dense qk-norm branch, bias models get one f16 rounding
+    before the bias add).
+    Motivation (wave 56/57 hand-off): wave 57 on Qwen3-0.6B cut the qkv phase 21% by calling
+    m16_gemm_x16 once per 128-column head (ldc=HD) straight into the head-major f16 homes and
+    running the q/k head stages in place; the DS and dense engines still staged f32 GEMM output
+    in g_q4/g_k4/g_v4 and copied it per head.
+    Change: riscv/prefill_m16.h gains bias_rope_head16, bias_head_f16_16 (f16-source variants of
+    bias_rope_head / bias_head_f16: widen e16m1->e32m2 / e16m2->e32m4, exact same arithmetic
+    order, out16 may alias x) and qk_head_2pass16h (runtime-hd=128 clone of qwen_graph's
+    qk_head_2pass16). riscv/ds1b_prefill.cpp and riscv/ds7b_prefill.cpp gain g_qf16 (env
+    TL_PREFILL_QF16, set_qf16/get_qf16) and a gemm16_head lambda; in block mode (blk && qf16 &&
+    hfuse && KC16 && VC16; TL_KV16_OFF builds keep qf16 off via the null KC16) the qkv GEMMs
+    write Q -> pqh, K -> KC16, V -> VC16 per head, and the head stages run in place (K helper
+    reads the f16 KC16 row and writes both pkh and KC16; V writes pvh and VC16). Column/col2
+    modes keep the old f32 staging path. riscv/dense_prefill.cpp does the same for runtime dims
+    (hd==128): qk-norm branch runs qk_head_2pass16h in place in pqh/KC16 then memcpy to pkh
+    (V GEMM writes VC16, memcpy to pvh, bitwise equal to the old f32->f16 V path); bias branch
+    uses bias_rope_head16/bias_head_f16_16.
+    Fallback bitwise (new lib qf16=0 vs installed wave-57 libs, independent processes, step0
+    logits npy md5): DS-1.5B N=128/256/512/1024 b8ab9c1f/c1183fd1/a7908c5f/3ab5300b; DS-7B N=128/
+    1024 9cea5e1b/04469615 (N=512 new lib base d4a1c126); dense N=445/457 qwen17 511f7845,
+    qwen4 efa41cf7, qwen8 f3cc54da, qwen25_3b bde2ebaf, llama3b c3461d0e.
+    qf16=1 vs qf16=0 (same process, interleaved arms): logits maxdiff DS-1.5B 0.441/0.360/0.295/
+    0.370 at N=128/256/512/1024; DS-7B 0.640/0.366/0.897 at N=128/512/1024; dense qwen17 0.552,
+    qwen4 0.511, qwen8 0.426, qwen25_3b 0.611, llama3b 0.236. Greedy ids identical everywhere:
+    DS-1.5B 16 ids md5 aeb76e05/252ab6a6/0d8343de/75bb6ab6, DS-7B 8 ids b4faa2f1/833fa91f/
+    338d253c, dense 16 ids 1b395d53 (qwen17/4/8/qwen25) and 32bbfee4 (llama3b); each arm
+    deterministic across reps.
+    Timings (warm, tlrun, same-process alternating arms; min/med ms; load 4.4-8.8 unless noted):
+      DS-1.5B N=128 199.1/199.4 -> 198.2/198.8, N=256 389.5/389.9 -> 388.3/388.6,
+        N=512 778.7/779.1 -> 774.8/775.9, N=1024 1572.6/1575.5 -> 1569.7/1570.7 (qkv 122.4 ->
+        115.6, qhead 12.7 -> 7.6, kvhead 4.2 -> 2.9; attn/ffn flat). DS TTFT gain is small
+        (-0.2%, qkv is only 8% of TTFT and its GEMM part is unchanged).
+      DS-7B (load 6.6-10.4): N=128 878.2 -> 855.5 (qkv 64.9 -> 62.2, qhead 3.1 -> 2.0); N=1024
+        qhead 33.9 -> 21.6, kvhead 10.7 -> 9.1, qkv 500.7 -> 496.7 (ffn moved 8899.6 -> 8758.2
+        with load, so total 9628.9/9672.6 -> 9419.3/9525.8 is noise-dominated; head-stage saving
+        ~14 ms per 1024 prefill).
+      Dense N=445 (llama N=457): qwen17 871.1/871.5 -> 848.1/848.5 (-23.0, -2.6%; qkv 152.7 ->
+        129.8), qwen4 1949.2/1951.2 -> 1902.6/1904.2 (-46.6, -2.4%; qkv 343.4 -> 293.0),
+        qwen8 3555.0/3567.4 -> 3496.4/3506.2 (-58.6, -1.65%; qkv 488.2 -> 441.5), qwen25_3b
+        1548.9/1549.8 -> 1532.7/1532.8 (-16.2, -1.05%; qkv 124.4 -> 109.7), llama3b 1595.9/
+        1596.1 -> 1570.1/1570.2 (-25.8, -1.6%; qkv 247.8 -> 222.3). Old-lib independent-process
+        base: qwen17 889.9, qwen4 1968.5, qwen8 3514.3/3566.1 (same-lib arm-to-arm noise 1.5%),
+        qwen25_3b 1560.2, llama3b 1602.0.
+    Regressions (TL_PRELOAD=1 via tlrun): cpu 9 files 88 passed, llvm 5 files 18 passed (per
+      file); attn engine N=128 rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393216; smt2 N=256
+      bitwise rel 1.654e-04; qsplit N=128 bitwise; qbs N=1024 DS1/DS7 bitwise; ds1b smoke
+      N=128 402.5 ms; ds7b smoke N=128 1707.3 ms; Qwen3-0.6B prefill N=1024 logits npy md5
+      identical to w57c (7db7f724/103771d1), TTFT 720.5 ms; dense qwen17 smoke prefill 295.6 ms,
+      decode 47.34 ms/tok, output coherent.
+    Installed: libime2bridge.so <- w58 0754717db5d097ebe6978c573505068e; libds7b.so <- w58
+      ee698cd15c195e3759c0623619dc0b20; libdense.so <- w58 70e53f7b9c5cf561adce2baa85a62ec7.
+      Rollbacks .pre-w58.so: ef23b629 / 1d569ba0 / 827a3209 (wave 57c).
+    Harness: /work/mahiru/tl-campaign/work/w58/ (patch_w58.py, w58_ds_ab.py, w58_dense_ab.py,
+      logs, *_old.log, *.npy).  In tree: bench/w58_qf16_ds_ab.py, bench/w58_qf16_dense_ab.py.
+    Next: Qwen3-0.6B o_proj/down outputs -> f16 residual staging (235 -> 117 MB, est -8..12 ms,
+      numeric change needs 4-length eval); decode per-worker local head stage + drop the two
+      cross-stream waits on the five NH/NKV=8 graphs (bitwise, ~-0.25 ms/0.6B token); dense
+      FFN o_proj/down staging has the same f16 lever.

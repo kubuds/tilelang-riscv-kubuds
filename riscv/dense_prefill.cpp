@@ -155,6 +155,7 @@ static int g_col2 = 1;             // wave 52: two-stream column mode for 2..4 t
 static int g_attn_qs = -1;
 static int g_attn_qs_used = 1;
 static int g_hfuse = 1;   // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
+static int g_qf16 = 1;      // wave 58: 1 = per-head f16 QKV GEMM direct into head-major homes (block mode)
 static double g_attn_ms = 0.0, g_total_ms = 0.0, g_qkv_ms = 0.0, g_ffn_ms = 0.0;
 static double g_fb[8] = {0};
 static double g_qb[8] = {0};
@@ -254,6 +255,8 @@ extern "C" void dense_prefill_set_oa16(int m) { dpf::g_oa16 = m ? 1 : 0; }
 extern "C" int dense_prefill_get_oa16() { return dpf::g_oa16; }
 extern "C" void dense_prefill_set_attn_qs(int qs) { dpf::g_attn_qs = qs > 0 ? qs : -1; }
 extern "C" void dense_prefill_set_hfuse(int m) { dpf::g_hfuse = m ? 1 : 0; }
+extern "C" void dense_prefill_set_qf16(int m) { dpf::g_qf16 = m ? 1 : 0; }
+extern "C" int dense_prefill_get_qf16() { return dpf::g_qf16; }
 extern "C" int dense_prefill_get_hfuse() { return dpf::g_hfuse; }
 extern "C" int dense_prefill_get_attn_qs() { return dpf::g_attn_qs_used; }
 extern "C" int dense_prefill_get_blk() { return dpf::g_blk; }
@@ -330,6 +333,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     spert::Stream * st = (spert::Stream *)st_main;
     if (const char * e = getenv("TL_PREFILL_XOR")) g_xor_want = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_HFUSE")) g_hfuse = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_QF16")) g_qf16 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_COL2")) g_col2 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_OA16")) g_oa16 = atoi(e) ? 1 : 0;
     if (g_xor_want && ensure_xor(a) != 0 && !g_xor_built) {
@@ -394,6 +398,14 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
                 m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
+            // wave 58: one 128-column head per GEMM call, f16 output, row stride
+            // hd so the 16 token rows land contiguously in the head-major home.
+            auto gemm16_head = [&](const void * w, int h, const uint8_t * a16, _Float16 * dst, int K) {
+                const size_t g = (size_t)(K / 32) * 576;
+                const uint8_t * b = (const uint8_t *)w + (size_t)(h * (hd / 32)) * g;
+                m16_gemm_x16(a16, b, dst, hd, K / 32, hd, g_xor_on());
+            };
+            const int qf16 = (blk && g_qf16 && g_hfuse && hd == 128 && a->KC16 && a->VC16) ? 1 : 0;
             for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
@@ -412,9 +424,21 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 float * q4 = g_q4 + (size_t)si * 16 * nh * hd;
                 float * k4 = g_k4 + (size_t)si * 16 * nkv * hd;
                 float * v4 = g_v4 + (size_t)si * 16 * nkv * hd;
-                gemm16_slice(Bp(a->wq[l], l, 0), a16, q4, nh * hd, hid);
-                gemm16_slice(Bp(a->wk[l], l, 1), a16, k4, nkv * hd, hid);
-                gemm16_slice(Bp(a->wv[l], l, 2), a16, v4, nkv * hd, hid);
+                if (qf16) {
+                    for (int h = 0; h < nh; ++h)
+                        gemm16_head(Bp(a->wq[l], l, 0), h, a16,
+                                    pqh + ((size_t)h * npad + i0) * hd, hid);
+                    for (int h = 0; h < nkv; ++h)
+                        gemm16_head(Bp(a->wk[l], l, 1), h, a16,
+                                    a->KC16 + (((size_t)l * nkv + h) * a->maxT + i0) * hd, hid);
+                    for (int h = 0; h < nkv; ++h)
+                        gemm16_head(Bp(a->wv[l], l, 2), h, a16,
+                                    a->VC16 + (((size_t)l * nkv + h) * a->maxT + i0) * hd, hid);
+                } else {
+                    gemm16_slice(Bp(a->wq[l], l, 0), a16, q4, nh * hd, hid);
+                    gemm16_slice(Bp(a->wk[l], l, 1), a16, k4, nkv * hd, hid);
+                    gemm16_slice(Bp(a->wv[l], l, 2), a16, v4, nkv * hd, hid);
+                }
                 t1 = now_ms();
                 if (wid == 0) g_qb[1] += t1 - t0;
                 t0 = now_ms();
@@ -422,7 +446,25 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 t1 = now_ms();
                 if (wid == 0) g_qb[2] += t1 - t0;
                 t0 = now_ms();
-                for (int h = blk ? 0 : (int)pid; h < nh; h += blk ? 1 : 4) {
+                if (qf16) {
+                    if (a->bias) {
+                        for (int h = 0; h < nh; ++h) {
+                            for (int mi = 0; mi < m; ++mi) {
+                                const int i = i0 + mi;
+                                _Float16 * qp = pqh + ((size_t)h * npad + i) * hd;
+                                bias_rope_head16(qp, a->bq[l] + (size_t)h * hd, a->cosT, a->sinT, i, hd, qp, nullptr);
+                            }
+                        }
+                    } else {
+                        for (int h = 0; h < nh; ++h) {
+                            for (int mi = 0; mi < m; ++mi) {
+                                const int i = i0 + mi;
+                                _Float16 * qp = pqh + ((size_t)h * npad + i) * hd;
+                                qk_head_2pass16h(qp, a->qn[l], a->cosT, a->sinT, i, hd, qp, nullptr);
+                            }
+                        }
+                    }
+                } else for (int h = blk ? 0 : (int)pid; h < nh; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
                         float * qv = q4 + (size_t)mi * (nh * hd) + h * hd;
@@ -443,7 +485,34 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 t1 = now_ms();
                 if (wid == 0) g_qb[3] += t1 - t0;
                 t0 = now_ms();
-                for (int h = blk ? 0 : (int)pid; h < nkv; h += blk ? 1 : 4) {
+                if (qf16) {
+                    if (a->bias) {
+                        for (int h = 0; h < nkv; ++h) {
+                            for (int mi = 0; mi < m; ++mi) {
+                                const int i = i0 + mi;
+                                _Float16 * kc16 = a->KC16 + (((size_t)l * nkv + h) * a->maxT + i) * hd;
+                                _Float16 * ko = pkh + ((size_t)h * npad + i) * hd;
+                                bias_rope_head16(kc16, a->bk[l] + (size_t)h * hd, a->cosT, a->sinT, i, hd, ko, kc16);
+                                _Float16 * vc16 = a->VC16 + (((size_t)l * nkv + h) * a->maxT + i) * hd;
+                                _Float16 * vo = pvh + ((size_t)h * npad + i) * hd;
+                                bias_head_f16_16(vc16, a->bv[l] + (size_t)h * hd, hd, vo, vc16);
+                            }
+                        }
+                    } else {
+                        for (int h = 0; h < nkv; ++h) {
+                            for (int mi = 0; mi < m; ++mi) {
+                                const int i = i0 + mi;
+                                _Float16 * kc16 = a->KC16 + (((size_t)l * nkv + h) * a->maxT + i) * hd;
+                                _Float16 * ko = pkh + ((size_t)h * npad + i) * hd;
+                                qk_head_2pass16h(kc16, a->kn[l], a->cosT, a->sinT, i, hd, kc16, nullptr);
+                                memcpy(ko, kc16, (size_t)hd * sizeof(_Float16));
+                                _Float16 * vc16 = a->VC16 + (((size_t)l * nkv + h) * a->maxT + i) * hd;
+                                _Float16 * vo = pvh + ((size_t)h * npad + i) * hd;
+                                memcpy(vo, vc16, (size_t)hd * sizeof(_Float16));
+                            }
+                        }
+                    }
+                } else for (int h = blk ? 0 : (int)pid; h < nkv; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
                         float * kv = k4 + (size_t)mi * (nkv * hd) + h * hd;
