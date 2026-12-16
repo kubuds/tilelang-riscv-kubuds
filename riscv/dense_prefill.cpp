@@ -735,3 +735,5 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     g_total_ms = (tt1.tv_sec - tt0.tv_sec) * 1e3 + (tt1.tv_nsec - tt0.tv_nsec) * 1e-6;
     return 0;
 }
+
+extern "C" void * dense_prefill_stream2() { return (void *)dpf::get_stream2(); }

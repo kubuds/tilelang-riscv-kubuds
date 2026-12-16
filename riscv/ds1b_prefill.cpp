@@ -669,3 +669,5 @@ extern "C" void ds1b_prefill_get_ffn_split(double * out) {
 extern "C" void ds1b_prefill_get_qkv_split(double * out) {
     for (int i = 0; i < 8; ++i) out[i] = dsp::g_qb[i];
 }
+
+extern "C" void * ds1b_prefill_stream2() { return (void *)dsp::get_stream2(); }

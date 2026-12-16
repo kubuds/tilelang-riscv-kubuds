@@ -1960,3 +1960,49 @@ variant is the only lever left for the near-tie flips.
     Next: port dual decode to the DS and dense graphs (dense decode runs at 15-18 GB/s, more headroom; keep
     the head stage on stream 0 with each model's exact single loops for bitwise; generalize attention head
     split when NH is not divisible by 8: DS-1.5B NH=12, DS-7B NH=28, llama3b NH=24).
+
+85. wave 55 (2026-12-16): dual-cluster decode ported to DS-1.5B, DS-7B and the five dense graphs (bitwise).
+    Motivation (wave 54 hand-off): 0.6B decode gained 1.07-1.13x from two 4-core streams (62/38 GEMV column
+    split, head stage on stream 0, cross-stream spin barriers); the DS and dense graphs still ran decode on
+    one 4-core stream at 15-21 GB/s.
+    Change (riscv/ds1b_graph.cpp, ds7b_graph.cpp, qwen17/4/8_graph.cpp, qwen25_3b_graph.cpp, llama3b_graph.cpp):
+    same XSync barrier + dual Grid{4} launch as qwen wave 54 (g_decode_dual default 1, TL_DECODE_DUAL=0 or
+    <model>_decode_set_dual(0) disables, launch failure aborts tiles and falls back).  GEMV columns split
+    62/38 by 32-column tiles (all model dims divisible by 32); head stage (rmsnorm where present + rope + KV
+    append, original per-model loop shape `for h=pid; h<NH; h+=4`) stays on stream 0; attention splits
+    contiguous q-head ranges [NH*gw/8, NH*(gw+1)/8) (1-4 heads per worker, all inside one KV head; DS-1.5B
+    NH=12 gives 1/2-head ranges, DS-7B NH=28 3/4-head, llama3b NH=24 3-head), pair/single as before, per-worker
+    g_sc[gw]; o_proj+residual, gate/up+silu and down+residual are 8-way on the same column slices; g_xn and
+    g_sc resized [8], qa a_row*8.  The second 4-core stream is shared with the prefill engines through new
+    exports ds1b_prefill_stream2() and dense_prefill_stream2() (ds7b already exported ds7b_prefill_stream2),
+    so a prefill+decode process still holds exactly two streams.
+    Codegen pitfall: in qwen4/qwen8 (HID 2560/4096) GCC vectorizes the inline rmsnorm reduction differently
+    inside the dual lambda than inside the single-stream lambda (logits maxdiff 1.16 / 0.49, greedy ids same);
+    always_inline did not help, __attribute__((noinline)) on rmsnorm made dual=0 vs dual=1 bitwise identical.
+    Side effect: qwen4/qwen8 single-stream logits drift vs the wave-53 libdense (16-step maxdiff 4.47 / 0.56,
+    mean 0.115 / 0.036, greedy 16 ids identical) - same class as wave 12's rmsnorm-order drift.  The other five
+    models needed no rmsnorm change.
+    Bitwise (same process, separate arms; N=16/48/128/1024, greedy ids same): all seven graphs dual=0 vs
+    dual=1 logits maxdiff 0.0 (npy md5 equal).  Qwen3-0.6B prefill logits md5 unchanged (7aff3ebd N=1024).
+    Timings (warm, tlrun, same-process alternating rounds, median ms/token arm0 -> arm1, ratio):
+      DS-1.5B  N=128 47.95 -> 45.11 (1.061x), N=1024 52.71 -> 48.23 (1.095x)   load 3.4-3.8
+      DS-7B    N=128 201.6 -> 190.1 (1.062x), N=1024 214.1 -> 197.5 (1.082x)   load 5.9-6.1
+      Qwen3-1.7B N=128 52.38 -> 49.20 (1.065x), N=1024 59.20 -> 54.19 (1.093x) load 5.1
+      Qwen3-4B   N=128 119.1 -> 112.8 (1.063x), N=1024 136.5 -> 125.1 (1.092x) load 4.0
+      Qwen3-8B   N=128 217.6 -> 199.6 (1.081x), N=1024 233.2 -> 213.0 (1.092x) load 6.8
+      Qwen2.5-3B N=128 92.74 -> 87.07 (1.062x), N=1024 100.70 -> 91.37 (1.101x) load 8.1
+      Llama-3.2-3B N=128 94.21 -> 88.61 (1.071x), N=1024 106.07 -> 98.37 (1.079x) load 6.0
+    Regressions (TL_PRELOAD=1 via tlrun): cpu 9 files 88 passed, llvm 5 files 18 passed (per file); attn engine
+      N=128 rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393216; smt2 N=256 bitwise; qsplit N=128 bitwise; qbs
+      N=1024 DS1/DS7 bitwise; ds1b smoke N=128 ok (413.4 ms); qwen06 prefill N=1024 774.9 ms; dense qwen17
+      prefill smoke 5 tokens 306.2 ms, decode 49.00 ms/tok, output coherent.
+    Installed: libime2bridge.so <- w55 5cc442e2ffb0cd9a8cedd2d35a7f9607; libdense.so <- w55
+      f4789c184ed9b63d3675716f9da4d1fa; libds7b.so <- w55 48e02865297358603fe61ade781c2a24.  Rollbacks
+      .pre-w55.so: 195c7bc8 (w54), 02eb0b27 (w53), 3ae6ab73 (w53).
+    Harness: /work/mahiru/tl-campaign/work/w55/ (patch_w55.py, w55_dual_ab.py, cmp_npy.py, entry85.txt,
+      build_w55.sh, run_regress.sh, regress.log, *.npy).
+    In tree: bench/w55_dual_ab.py.
+    Next: all eight decode graphs now run two clusters and sit near the 22.8 GB/s aggregate DDR cap (DS-1.5B
+    48 ms/token at N=1024, 4.3 GB DS-7B ~197 ms).  Remaining decode items: head stage still serial on stream 0
+    (DS-7B 42 ms/token = 21%, dense q/k norm similar) and the 62/38 split was tuned only on the 0.6B probe;
+    or turn to prefill again (DS/dense FFN is the bandwidth wall; 0.6B TTFT ~775 ms).

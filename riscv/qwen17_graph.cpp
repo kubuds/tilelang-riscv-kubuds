@@ -11,7 +11,10 @@
 #include <cmath>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
 #include <riscv_vector.h>
+
+extern "C" void * dense_prefill_stream2();
 
 namespace qg17 {
 enum { NL = 28, HID = 2048, NH = 16, NKV = 8, HD = 128, FF = 6144, VOCAB = 151936 };
@@ -24,6 +27,35 @@ struct Args {
     _Float16 * KC16, * VC16;   // wave 37: fp16 KV mirror read by the decode attention
     int pos, maxT;
 };
+
+// wave 55: cross-stream sense-reversing barrier for dual-cluster decode
+// (same structure as qwen_graph wave 54).  Each A100 cluster runs a Grid{4}
+// closure on its own 4-core spert stream; the barrier rendezvous all 8
+// workers between the stages that share g_q/g_k/g_v/g_att/g_g/a->x.
+struct XSync {
+    alignas(64) std::atomic<uint32_t> cnt{0};
+    alignas(64) std::atomic<uint32_t> gen{0};
+    std::atomic<int> abort{0};
+    void reset() {
+        cnt.store(0, std::memory_order_seq_cst);
+        gen.store(0, std::memory_order_seq_cst);
+        abort.store(0, std::memory_order_seq_cst);
+    }
+    inline bool wait(int nt) {
+        uint32_t g = gen.load(std::memory_order_acquire);
+        if (cnt.fetch_add(1, std::memory_order_acq_rel) == (uint32_t)(nt - 1)) {
+            cnt.store(0, std::memory_order_seq_cst);
+            gen.store(g + 1, std::memory_order_release);
+            return true;
+        }
+        while (gen.load(std::memory_order_acquire) == g) {
+            if (abort.load(std::memory_order_relaxed)) return false;
+        }
+        return true;
+    }
+};
+static XSync g_xsync;
+static int g_decode_dual = 1;  // wave 55: dual-cluster decode default on
 
 static inline void rmsnorm(const float * x, const float * w, float * y, int n, float eps) {
     float s = 0.0f;
@@ -76,10 +108,10 @@ static inline void f32_to_f16_v(_Float16 * __restrict d, const float * __restric
 }
 
 // per-worker scratch in global memory (4 workers)
-static float g_xn[4][HID];
+static float g_xn[8][HID];
 static float g_q[NH * HD], g_k[NKV * HD], g_v[NKV * HD], g_att[NH * HD];
 static float g_g[FF], g_u[FF], g_o[HID], g_d[HID];
-static float g_sc[4][8192];
+static float g_sc[8][8192];
 static uint8_t * g_qa = nullptr;
 static size_t g_qa_bytes = 0;
 static spert::Stream * g_stream = nullptr;
@@ -304,12 +336,170 @@ extern "C" int qwen17_graph_fwd(void * const * ptrs, int pos, int maxT) {
     spert::Stream * st = stream();
     if (!st) return -1;
     const size_t a_row = (size_t)(FF / 32) * spacemit_kernels::q8_blk_size(32, true);
-    if (a_row * 4 > g_qa_bytes) {
+    if (a_row * 8 > g_qa_bytes) {
         free(g_qa);
-        g_qa_bytes = a_row * 4;
+        g_qa_bytes = a_row * 8;
         g_qa = (uint8_t *)aligned_alloc(64, g_qa_bytes);
     }
 
+    if (const char * e = getenv("TL_DECODE_DUAL")) g_decode_dual = atoi(e) ? 1 : 0;
+    spert::Stream * st2 = (spert::Stream *)dense_prefill_stream2();
+    if (g_decode_dual && st2) {
+        g_xsync.reset();
+        auto dual_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
+                              int side, XSync * xs) {
+            const uint32_t pid = ctx->program_id(0);
+            const int gw = side * 4 + (int)pid;
+            uint8_t * qai = qa + (size_t)gw * a_row;
+            auto tsplit = [&](int N, int & n0, int & n1) {
+                const int nt = N / 32;
+                const int t0 = (nt * 62 + 50) / 100;
+                int tbeg, tcnt;
+                if (side == 0) {
+                    const int per = (t0 + 3) / 4;
+                    tbeg = (int)pid * per;
+                    tcnt = std::min(per, std::max(0, t0 - tbeg));
+                } else {
+                    const int t1 = nt - t0;
+                    const int per = (t1 + 3) / 4;
+                    tbeg = t0 + (int)pid * per;
+                    tcnt = std::min(per, std::max(0, nt - tbeg));
+                }
+                if (tcnt < 0) tcnt = 0;
+                n0 = tbeg * 32;
+                n1 = (tbeg + tcnt) * 32;
+            };
+            auto gemv8 = [&](const void * w, const float * xin, float * y, int N, int K) {
+                (void)xin;
+                int n0, n1;
+                tsplit(N, n0, n1);
+                if (n1 <= n0) return;
+                const size_t g = (size_t)(K / 32) * 576;
+                const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
+                spacemit_kernels::ime2::gemm_kernel_i8i4(32, qai, b, nullptr, y + n0, 1,
+                                                         (size_t)(n1 - n0), K / 32, N);
+            };
+            for (int l = 0; l < NL; ++l) {
+                rmsnorm(a->x, a->an[l], g_xn[gw], HID, 1e-6f);
+                spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[gw], HID, qai);
+                gemv8(a->wq[l], g_xn[gw], g_q, NH * HD, HID);
+                gemv8(a->wk[l], g_xn[gw], g_k, NKV * HD, HID);
+                gemv8(a->wv[l], g_xn[gw], g_v, NKV * HD, HID);
+                if (!xs->wait(8)) return;
+                // wave 55: head stage stays on stream 0 with the single-stream loop
+                // shape (same GCC rmsnorm reduction order as the old path).
+                if (side == 0) {
+                    for (int h = (int)pid; h < NH; h += 4) {
+                        rmsnorm(g_q + h * HD, a->qn[l], g_q + h * HD, HD, 1e-6f);
+                        rope(g_q + h * HD, HD, a->pos, a->cosT, a->sinT);
+                    }
+                    for (int h = (int)pid; h < NKV; h += 4) {
+                        rmsnorm(g_k + h * HD, a->kn[l], g_k + h * HD, HD, 1e-6f);
+                        rope(g_k + h * HD, HD, a->pos, a->cosT, a->sinT);
+#ifndef TL_KV16_DROP32
+                        memcpy(a->KC + (((size_t)l * NKV + h) * a->maxT + a->pos) * HD, g_k + h * HD, HD * sizeof(float));
+                        memcpy(a->VC + (((size_t)l * NKV + h) * a->maxT + a->pos) * HD, g_v + h * HD, HD * sizeof(float));
+#endif
+#ifndef TL_KV16_OFF
+                        f32_to_f16_v(a->KC16 + (((size_t)l * NKV + h) * a->maxT + a->pos) * HD, g_k + h * HD, HD);
+                        f32_to_f16_v(a->VC16 + (((size_t)l * NKV + h) * a->maxT + a->pos) * HD, g_v + h * HD, HD);
+#endif
+                    }
+                }
+                if (!xs->wait(8)) return;
+                const size_t vla = __riscv_vsetvl_e32m4((size_t)HD);
+#ifndef TL_KV16_OFF
+                const size_t vlkv = __riscv_vsetvl_e16m2((size_t)HD);
+#else
+                const size_t vlkv = vla;
+#endif
+                {
+                    // wave 55: balanced contiguous q-head range per worker.
+                    const int nkvg = NH / NKV;
+                    const int hbeg = (NH * gw) / 8;
+                    const int hend = (NH * (gw + 1)) / 8;
+                    for (int h = hbeg; h < hend; ) {
+                        const int kvh = h / nkvg;
+                        const int lim = std::min(hend, (kvh + 1) * nkvg);
+                        const TL_DECODE_KV_T * kbase;
+                        const TL_DECODE_KV_T * vbase;
+#ifndef TL_KV16_OFF
+                        kbase = a->KC16 + ((size_t)l * NKV + kvh) * a->maxT * HD;
+                        vbase = a->VC16 + ((size_t)l * NKV + kvh) * a->maxT * HD;
+#else
+                        kbase = a->KC + ((size_t)l * NKV + kvh) * a->maxT * HD;
+                        vbase = a->VC + ((size_t)l * NKV + kvh) * a->maxT * HD;
+#endif
+                        if (h + 1 < lim) {
+                            float * sc0 = g_sc[gw];
+                            float * sc1 = g_sc[gw] + a->maxT;
+                            decode_attn_pair(g_q, h, h + 1, kbase, vbase, g_att,
+                                             sc0, sc1, a->pos, vla, vlkv);
+                            h += 2;
+                        } else {
+                            decode_attn_one(g_q, h, kbase, vbase, g_att,
+                                            g_sc[gw], a->pos, vla, vlkv);
+                            h += 1;
+                        }
+                    }
+                }
+                if (!xs->wait(8)) return;
+                spacemit_kernels::rvv::quantize_a_row_i8(32, g_att, NH * HD, qai);
+                {
+                    int n0, n1;
+                    tsplit(HID, n0, n1);
+                    if (n1 > n0) {
+                        gemv8(a->wo[l], g_att, g_o, HID, NH * HD);
+                        for (int i = n0; i < n1; ++i) a->x[i] += g_o[i];
+                    }
+                }
+                if (!xs->wait(8)) return;
+                rmsnorm(a->x, a->fn[l], g_xn[gw], HID, 1e-6f);
+                spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[gw], HID, qai);
+                gemv8(a->wg[l], g_xn[gw], g_g, FF, HID);
+                gemv8(a->wu[l], g_xn[gw], g_u, FF, HID);
+                {
+                    int n0, n1;
+                    tsplit(FF, n0, n1);
+                    if (n1 > n0)
+                        for (int i = n0; i < n1; ++i)
+                            g_g[i] = (g_g[i] / (1.0f + expf(-g_g[i]))) * g_u[i];
+                }
+                if (!xs->wait(8)) return;
+                spacemit_kernels::rvv::quantize_a_row_i8(32, g_g, FF, qai);
+                {
+                    int n0, n1;
+                    tsplit(HID, n0, n1);
+                    if (n1 > n0) {
+                        gemv8(a->wd[l], g_g, g_d, HID, FF);
+                        for (int i = n0; i < n1; ++i) a->x[i] += g_d[i];
+                    }
+                }
+                if (!xs->wait(8)) return;
+            }
+            rmsnorm(a->x, a->nf, g_xn[gw], HID, 1e-6f);
+            spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[gw], HID, qai);
+            gemv8(a->lm, g_xn[gw], a->logits, VOCAB, HID);
+            if (!xs->wait(8)) return;
+            if (gw == 0) {
+                int best = 0;
+                float bv = a->logits[0];
+                for (int i = 1; i < VOCAB; ++i) if (a->logits[i] > bv) { bv = a->logits[i]; best = i; }
+                a->logits[VOCAB] = (float)best;
+            }
+        };
+        auto f0 = st->launch(spert::Grid{4u}, dual_kernel, &a, g_qa, a_row, 0, &g_xsync);
+        auto f1 = st2->launch(spert::Grid{4u}, dual_kernel, &a, g_qa, a_row, 1, &g_xsync);
+        if (!f0.valid() || !f1.valid()) {
+            g_xsync.abort.store(1, std::memory_order_relaxed);
+            if (f0.valid()) f0.sync();
+            if (f1.valid()) f1.sync();
+        } else {
+            f0.sync();
+            f1.sync();
+            return 0;
+        }
+    }
     auto fut = st->launch(
         spert::Grid{4u},
         [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row) {
@@ -435,3 +625,6 @@ extern "C" int qwen17_graph_fwd(void * const * ptrs, int pos, int maxT) {
     fut.sync();
     return 0;
 }
+
+extern "C" void qwen17_decode_set_dual(int m) { qg17::g_decode_dual = m ? 1 : 0; }
+extern "C" int qwen17_decode_get_dual() { return qg17::g_decode_dual; }
