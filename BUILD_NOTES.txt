@@ -2006,3 +2006,49 @@ variant is the only lever left for the near-tie flips.
     48 ms/token at N=1024, 4.3 GB DS-7B ~197 ms).  Remaining decode items: head stage still serial on stream 0
     (DS-7B 42 ms/token = 21%, dense q/k norm similar) and the 62/38 split was tuned only on the 0.6B probe;
     or turn to prefill again (DS/dense FFN is the bandwidth wall; 0.6B TTFT ~775 ms).
+
+86. wave 56 (2026-12-16): RVV argmax and 50/50 dual GEMV column split (bitwise) on all eight decode graphs.
+    Motivation (wave 55 hand-off): the dual-decode stage profile of Qwen3-0.6B (work/w56/profile_decode.py,
+    dual=1, N=128, 3-step median 18.53 ms) showed the scalar argmax over 151936 logits taking 0.974 ms/token
+    (5.3%), and the GEMV stages running at 19-21 GB/s against the 22.8 GB/s aggregate cap; the 62/38 column
+    split came from the wave-54 60/40 probe and had never been swept.
+    Change: new header riscv/argmax_rvv.h (tlrv::argmax_f32): pass 1 vector vfmax (e32m4) over the array,
+    horizontal vfredmax, pass 2 vmfeq_vf + vfirst_m_b8 returns the first index equal to the max (same strict >
+    first-maximum semantics as the scalar loop). All eight decode graphs (qwen_graph, ds1b_graph, ds7b_graph,
+    qwen17/4/8_graph, qwen25_3b_graph, llama3b_graph) call it in both the dual and single-stream argmax
+    (qwen_graph prefill argmax sites also switched). Dual-decode GEMV column split t0 changed from
+    (nt * 62 + 50) / 100 to (nt * 50 + 50) / 100 in all eight graphs; each output column tile is independent
+    so the split change is bitwise.
+    Bitwise: w56a (argmax RVV, split 62) vs w56b (argmax RVV, split 50): logits npy md5 identical and greedy
+    ids identical (16 steps) on Qwen3-0.6B N=128/1024 (97847222/e7d5a853) and 8 steps arm=1 on DS-1.5B
+    N=128/1024 (8b5205e3/cdf945b3), DS-7B (eb75cf9b/68731fce), Qwen3-1.7B (72ba3b4b/05939ff9), Qwen3-4B
+    (bc360a22/9ae90504), Qwen3-8B (f389684f/a5a993ab), Qwen2.5-3B (e9e28f2a/cd3706e4), Llama-3.2-3B
+    (a34dcd0b/52af4d3c); dual=0 vs dual=1 AB maxdiff 0.0 on all runs. Qwen3-0.6B w55 vs w56b decode logits
+    md5 unchanged (97847222/e7d5a853).
+    Argmax probe (bench/w56_argmax_probe.cpp, 151936 floats): scalar 0.228 ms (L2-hot) vs RVV 0.075 ms; in the
+    graph (logits freshly written by all 8 workers) the stage drops 0.974 -> 0.038 ms (25.6x). Stage profile
+    (w56dbg2 vs w56dbg, 3-step median): Qwen3-0.6B N=128 total 18.53 -> 17.50 ms, N=1024 23.83 -> 22.57 ms.
+    Split sweep (same process, w56split knob, 16 steps): Qwen3-0.6B N=1024 split 62 22.65/22.86/22.96 vs 50
+    22.30/22.19/22.14 ms; N=128 62 17.77/17.50/17.42 vs 50 17.18/17.24/17.52 ms (50 best at both lengths).
+    Timings (warm, tlrun, load 3.3-6.2; independent processes for old/new libs, median ms/token; w55 -> w56b,
+    and w56a -> w56b where it isolates the split):
+      Qwen3-0.6B N=128 w55 19.04/18.29/18.16 -> w56b 17.22/17.85 (run median 18.29 -> 17.52, -4.2%); N=1024
+        23.15/23.74/23.18 -> 22.71/22.15 (run median 23.18 -> 22.43, -3.2%).
+      DS-1.5B N=128 44.43 -> 42.97 (-1.46, -3.3%; w55 45.11), N=1024 47.45 -> 46.15 (-1.30, -2.7%; w55 48.23).
+      DS-7B   N=128 188.58 -> 181.98 (-6.60, -3.5%; w55 190.1), N=1024 194.37 -> 188.83 (-5.54, -2.9%; w55 197.5).
+      Qwen3-1.7B N=128 48.62 -> 47.48, N=1024 54.17 -> 52.91; Qwen3-4B 111.05 -> 108.82 / 124.27 -> 120.96;
+      Qwen3-8B 200.95 -> 199.43 / 214.23 -> 212.19; Qwen2.5-3B 86.20 -> 84.40 / 90.86 -> 88.27;
+      Llama-3.2-3B 87.52 -> 87.34 / 98.18 -> 95.83.
+    Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 via tlrun); attn engine
+      N=128 rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393216; smt2 N=256 bitwise rel 1.654e-04; qsplit N=128
+      bitwise; qbs N=1024 DS1/DS7 bitwise; ds1b smoke N=128 405.2 ms; qwen06 prefill N=128/1024 93.7/761.3 ms;
+      dense qwen17 smoke prefill 293.1 ms, decode 47.11 ms/tok, output coherent.
+    Installed: libime2bridge.so <- w56b 285e71a4c518509586170647899a4108; libdense.so <- w56b
+      827a320991245b0e8895f70c5ce27d6c; libds7b.so <- w56b 1d569ba0f11445174f87da5f660c8f87. Rollbacks
+      .pre-w56.so: 5cc442e2 / f4789c18 / 48e02865 (w55).
+    Harness: /work/mahiru/tl-campaign/work/w56/ (patch_dbg.py, profile_decode.py, sweep_split.py,
+      w56_decode_ab.py, w56_dual_ab.py, patch_argmax.py, patch_split.py, argmax_probe.cpp, build_w56*.sh,
+      run_regress.sh, regress.log, ab_*.log, *.npy).
+    In tree: riscv/argmax_rvv.h, bench/w56_argmax_probe.cpp, bench/w56_decode_ab.py, bench/w56_dual_ab.py.
+    Next: decode GEMV stages sit at 19-21 GB/s (91-93% of the 22.8 aggregate cap; lm_head 23.7) so the remaining
+    ~1 ms/token is per-call kernel/staging overhead; prefill still 0.6B TTFT 761 ms (attn 167, qkv 196, ffn 397).

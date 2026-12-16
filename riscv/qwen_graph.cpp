@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cblas.h>
 #include <riscv_vector.h>
+#include "argmax_rvv.h"
 
 namespace qg {
 enum { NL = 28, HID = 1024, NH = 16, NKV = 8, HD = 128, FF = 3072, VOCAB = 151936 };
@@ -1053,7 +1054,7 @@ extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
             uint8_t * qai = qa + (size_t)gw * a_row;
             auto tsplit = [&](int N, int & n0, int & n1) {
                 const int nt = N / 32;
-                const int t0 = (nt * 62 + 50) / 100;
+                const int t0 = (nt * 50 + 50) / 100;  // wave 56: 50/50 column split
                 int tbeg, tcnt;
                 if (side == 0) {
                     const int per = (t0 + 3) / 4;
@@ -1166,9 +1167,7 @@ extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
             gemv8(a->lm, g_xn[gw], a->logits, VOCAB, HID);
             if (!xs->wait(8)) return;
             if (gw == 0) {
-                int best = 0;
-                float bv = a->logits[0];
-                for (int i = 1; i < VOCAB; ++i) if (a->logits[i] > bv) { bv = a->logits[i]; best = i; }
+                int best = tlrv::argmax_f32(a->logits, VOCAB);
                 a->logits[VOCAB] = (float)best;
             }
         };
@@ -1300,9 +1299,7 @@ extern "C" int qwen_graph_fwd(void * const * ptrs, int pos, int maxT) {
             gemv_slice(a->lm, g_xn[ith], a->logits, VOCAB, HID);
             ctx->sync();
             if (ith == 0) {
-                int best = 0;
-                float bv = a->logits[0];
-                for (int i = 1; i < VOCAB; ++i) if (a->logits[i] > bv) { bv = a->logits[i]; best = i; }
+                int best = tlrv::argmax_f32(a->logits, VOCAB);
                 a->logits[VOCAB] = (float)best;
             }
         },
@@ -1881,9 +1878,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 gemv_slice1(a->lm, g_xn[wid], a->logits, VOCAB, HID);
                 ctx->sync();
                 if (pid == 0) {
-                    int best = 0;
-                    float bv = a->logits[0];
-                    for (int i = 1; i < VOCAB; ++i) if (a->logits[i] > bv) { bv = a->logits[i]; best = i; }
+                    int best = tlrv::argmax_f32(a->logits, VOCAB);
                     a->logits[VOCAB] = (float)best;
                 }
             }
@@ -1929,9 +1924,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (nw_lm == 4) {
                     ctx->sync();
                     if (wid == 0) {
-                        int best = 0;
-                        float bv = a->logits[0];
-                        for (int i = 1; i < VOCAB; ++i) if (a->logits[i] > bv) { bv = a->logits[i]; best = i; }
+                        int best = tlrv::argmax_f32(a->logits, VOCAB);
                         a->logits[VOCAB] = (float)best;
                     }
                 }
@@ -1943,9 +1936,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (!f2.valid()) fprintf(stderr, "wave43: lm_head launch2 not admitted\n");
                 f1.sync();
                 f2.sync();
-                int best = 0;
-                float bv = a.logits[0];
-                for (int i = 1; i < VOCAB; ++i) if (a.logits[i] > bv) { bv = a.logits[i]; best = i; }
+                int best = tlrv::argmax_f32(a.logits, VOCAB);
                 a.logits[VOCAB] = (float)best;
             } else {
                 auto fh = st->launch(spert::Grid{4u}, lm_kernel, &a, g_qa, a_row, xb, n, 0, 4);
