@@ -1918,3 +1918,45 @@ variant is the only lever left for the near-tie flips.
     Harness: /work/mahiru/tl-campaign/work/w53/ (patch_attn.py, patch_engines.py, patch_ds_dense.py,
       fix_layout.py, fix_align.py, build_w53.sh, ab_qwen.sh, w53_ds1.py, w53_ds7.py, w53_dense_ab.py,
       run_regress.sh, regress.log, t/, orig/).
+
+84. wave 54 (2026-12-16): dual-cluster decode for Qwen3-0.6B: two 4-core streams + cross-stream atomic barrier (bitwise).
+    Motivation (wave 45/53 hand-off): 0.6B decode at pos=1024 is 26.4 ms/token; a single 4-core stream tops out
+    at ~20.8 GB/s on lm_head-sized Q4_0 GEMV while two A100 streams concurrently reach 22.8 GB/s, and attention
+    KV reads (117 MB/token at pos=1024, 26% of traffic) run on only 4 workers.
+    Probes (bench/w54_dual_probe.cpp, bench/w54_single8_probe.cpp): a fresh process CAN create Stream(8)
+    (granted=8; earlier note was stale) and Grid{8} gives 22.82 GB/s vs 4-core cluster0 20.95 on N=151936 K=1024
+    Q4_0 GEMV (mism=0); two pinned streams (core_ids 0-3 / 4-7) split 60/40 give 22.8 GB/s (N=8192) and 22.0
+    (N=151936), each cluster alone 20.5-20.8; aggregate DRAM cap ~22.8.  Cross-stream spin barrier (atomic
+    cnt/gen, 8 tiles) costs 1.0 us/barrier over 2000 iterations with 0 visibility errors.
+    Change (riscv/qwen_graph.cpp): XSync sense-reversing barrier (host reset between calls); qwen_graph_fwd
+    launches two Grid{4} closures (side 0/1) when g_decode_dual (default 1; TL_DECODE_DUAL=0 or
+    qwen_decode_set_dual(0) disables; launch failure aborts tiles at the first barrier and falls back to the
+    single-stream launch).  GEMV columns split 62/38 across clusters by 32-column tiles; attention worker gw
+    (global 0..7) takes the q-head pair (2gw,2gw+1) with kv head gw (nkvg=2), one KV head per worker; o_proj +
+    residual, gate/up + silu, down + residual and lm_head are split 8 ways (residual/silu slices follow the
+    worker's own columns).  Bitwise pitfall: GCC auto-vectorizes the scalar rmsnorm sum with a different
+    reduction order depending on the head-loop shape (bench/w54_codegen_test.cpp: single-style
+    `for h=ith;h<16;h+=4` vs dual-style `for h=2*gw;h<2*gw+2;++h` differ by 2.4e-7 per q/k head; logits maxdiff
+    0.34 via int8 quant flips).  The q/k norm+rope+kv-append stage therefore stays on stream 0 using the exact
+    single-stream loop shape (`for h=pid; h<NH; h+=4`, `for h=pid; h<NKV; h+=4`), followed by a barrier;
+    6 barriers/layer at ~1 us each.
+    Bitwise: prefill logits md5 unchanged e61d1f0f (N=128) / e58e62b6 (N=1024); decode 16 greedy steps vs
+    libime2bridge.pre-w54.so (wave 53) md5 identical 97847222 (N=128) / a98dd30c (N=256) / fa0f9e5b (N=512) /
+    e7d5a853 (N=1024), AB maxdiff 0.0 (same process, separate arms), prefill md5 e61d1f0f/e58e62b6.
+    Timings (Qwen3-0.6B all-Q4_0, MAXT=2048, warm, tlrun, load 3.5-5.1):
+      same process alternating (bench/w54_decode_ab.py, 2-3 rounds, median ms/token): N=128 19.55 -> 18.33
+      (1.067x; rounds 19.55/19.54 vs 18.68/18.31), N=256 20.67 -> 18.96 (1.090x), N=512 22.53 -> 20.53
+      (1.097x), N=1024 26.36 -> 23.44 (1.125x; rounds 26.43/26.47 vs 23.41/23.41).  Default-on independent
+      runs (installed lib): N=128 19.46 -> 18.19, N=1024 26.21 -> 23.24 ms/token; prefill 756/764 -> 755 ms.
+    Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 via tlrun); attn engine
+      N=128 rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393216; smt2 N=256 bitwise; qsplit N=128 bitwise; qbs
+      N=1024 DS1/DS7 bitwise; ds1b smoke N=128 ok.
+    Installed: libime2bridge.so <- w54 195c7bc8f17dc39814ce31d81d2e2041; rollback .pre-w54.so a8a634f3 (wave
+      53).  libdense.so 02eb0b27 / libds7b.so 3ae6ab73 unchanged.
+    Harness: /work/mahiru/tl-campaign/work/w54/ (stream8_probe.cpp, single8_probe.cpp, dual_probe.cpp,
+      codegen_test*.cpp, patch_dual*.py, w54_decode_ab.py, w54_baseline.py, regress.log, orig/).
+    In tree: bench/w54_dual_probe.cpp, bench/w54_single8_probe.cpp, bench/w54_codegen_test.cpp,
+      bench/w54_decode_ab.py.
+    Next: port dual decode to the DS and dense graphs (dense decode runs at 15-18 GB/s, more headroom; keep
+    the head stage on stream 0 with each model's exact single loops for bitwise; generalize attention head
+    split when NH is not divisible by 8: DS-1.5B NH=12, DS-7B NH=28, llama3b NH=24).
