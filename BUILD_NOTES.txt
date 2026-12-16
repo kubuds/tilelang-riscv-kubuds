@@ -2052,3 +2052,45 @@ variant is the only lever left for the near-tie flips.
     In tree: riscv/argmax_rvv.h, bench/w56_argmax_probe.cpp, bench/w56_decode_ab.py, bench/w56_dual_ab.py.
     Next: decode GEMV stages sit at 19-21 GB/s (91-93% of the 22.8 aggregate cap; lm_head 23.7) so the remaining
     ~1 ms/token is per-call kernel/staging overhead; prefill still 0.6B TTFT 761 ms (attn 167, qkv 196, ffn 397).
+
+87. wave 57 (2026-12-17): Qwen3-0.6B prefill Q/K/V GEMM outputs written straight into their
+    final head-major f16 homes (pqh / KC16 / VC16) per 128-column head; q/k head stages run in
+    place (numerical change: Q/K GEMM output rounded to f16 before qk-norm/rope; V bitwise).
+    Motivation (wave 56 hand-off): qkv phase 195 ms of the 761 ms N=1024 TTFT, with the f32
+    Q/K/V staging round trip (470 MB write + 470 MB read per prefill) dominating it.  Wave 41
+    had moved gate/up staging to f16 (-3.5% TTFT).  Here each head (HD=128, 4 tiles) is a
+    separate m16_gemm_x16 call with ldc=HD=128 into the final f16 destination: pqh[h][i][:],
+    KC16[l][h][i][:], VC16[l][h][i][:].  Block+direct_kv (qf16=1) skips all staging buffers and
+    the V copy (V needs no norm/rope); K is normed+roped in place in the mirror, Q in place in
+    pqh.  New helper qk_head_2pass16 widens the 128-lane f16 row once (one e16m2 load +
+    vfwcvt), scales by 1/rms and qn at full width, shifts the second half down with
+    vslidedown.vx 64 for the rope pair, and runs the exact qk_head_2pass intrinsics in the
+    same order (logits bitwise equal to the staged-f16 form w57b).  Non-block/col2/OpenBLAS/
+    capture paths keep the old f32 staging path unchanged; TL_KV16_OFF builds fall back
+    because direct_kv is forced 0 there.
+    Bitwise (w57 vs w57b vs w57c): logits npy md5 identical at N=128/256/512/1024
+    (stack md5 7db7f724/26ee6d2b/9e3f6783/103771d1), greedy ids md5 identical, --repeat 3
+    maxdiff 0.000e+00.  vs installed w56b (numeric change): step0 logits maxdiff
+    0.956/0.751/0.498/0.463, first tokens 6551/6777/2613/311 identical; greedy 16 ids md5
+    identical at N=128/512/1024 (e880927c/47ac340f/d53fdaa9), N=256 flips step 9 near-tie
+    (base 576 margin 0.0156 over 1124 -> w57 1124 margin 0.163; the old token-by-token path
+    already differs from the prefill path at N=256 since wave 41).
+    Timings (warm, tlrun, independent processes, load 3.9-4.5, min ms, base w56b -> w57c):
+      N=128 91.1 -> 87.3 (-4.2%) and 91.1 -> 86.1 (-5.5%) in a reversed second pair, N=256 177.8 -> 168.2 (-5.4%),
+      N=512 359.2 -> 340.2 (-5.3%) and 357.5 -> 339.4 (-5.1%), N=1024 752.4 -> 723.1 (-3.9%) and 748.6 -> 711.1 (-5.0%).  N=1024 qkv phase 194.9 -> 153.7 (-21%): gemm 139.5 ->
+      108.8, qhead 23.9 -> 13.7, kvhead 15.6 -> 6.9; attention 164.5 -> 166.0 and ffn 393.4 ->
+      403.2 within load noise (ffn untouched).  Intermediate staged-f16 form w57b measured
+      qkv 180.7 / TTFT 741.9 at N=1024.
+    Regressions (TL_PRELOAD=1 via tlrun): cpu 9 files 88 passed, llvm 5 files 18 passed (per
+      file); attn engine N=128 rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393216; smt2 N=256
+      bitwise rel 1.654e-04; qsplit N=128 bitwise; qbs N=1024 DS1/DS7 bitwise; ds1b smoke
+      N=128; qwen06 prefill N=1024; dense qwen17 smoke.
+    Installed: libime2bridge.so <- w57c (md5 ef23b6297a51e33df08d57e821bdc16b).
+      Rollback .pre-w57.so = w56b 285e71a4c518509586170647899a4108.  libdense.so / libds7b.so
+      unchanged (w57c rebuild md5 equal to w56b: 827a3209 / 1d569ba0).
+    Harness: /work/mahiru/tl-campaign/work/w57/ (w57_ab.py, cmp57.py, patch_w57*.py,
+      build_w57.sh, run_regress57.sh, regress.log, *.npy).  In tree: bench/w57_prefill_ab.py,
+      bench/w57_cmp_logits.py.
+    Next: same direct-per-head f16 write for ds1b/ds7b/dense prefill engines (qkv head stage
+      there still stages f32; qkv gemm 80 ms of DS-1.5B 1656 ms), and f16 staging for o_proj/
+      down outputs (residual staging 235 MB, numeric change requires 4-length evaluation).

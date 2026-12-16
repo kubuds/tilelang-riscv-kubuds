@@ -233,6 +233,48 @@ static inline void qk_head_2pass(const float * __restrict x, const float * __res
     }
 }
 
+// wave 57: f16 Q/K/V GEMM outputs written straight into their final head-major
+// f16 homes (pqh / KC16 / VC16) per head; the q/k head stages run in place.
+// m16_gemm_x16 narrows its f32 accumulators with the same vfncvt that the old
+// f32_to_f16_v applied to V, and qk_head_2pass16 widens the f16 row once before
+// running the exact qk_head_2pass arithmetic (only Q/K input rounding changes).
+static inline void qk_head_2pass16(const _Float16 * __restrict x, const float * __restrict w,
+                                   const float * __restrict cosT, const float * __restrict sinT,
+                                   int pos, _Float16 * __restrict out16, float * __restrict out32)
+{
+    const int half = HD / 2;
+    // wave 57: one 128-lane widen per head.  The whole 128-element row is one
+    // e32m4 register on A100; scale*weight are applied at full width and the
+    // second half is shifted down for the rope pair (lane-wise ops are the same
+    // intrinsics in the same order as qk_head_2pass, so the bytes are identical).
+    vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+    size_t vl = __riscv_vsetvl_e16m2((size_t)HD);
+    vfloat32m4_t row = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x, vl), vl);
+    red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(row, row, vl), red, vl);
+    const float r = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)HD + 1e-6f);
+    vfloat32m4_t nw = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(row, r, vl),
+                                             __riscv_vle32_v_f32m4(w, vl), vl);
+    const size_t vlh = __riscv_vsetvl_e32m4((size_t)half);
+    vfloat32m4_t a = nw;
+    vfloat32m4_t b = __riscv_vslidedown_vx_f32m4(nw, (size_t)half, vlh);
+    const float * cs = cosT + (size_t)pos * half;
+    const float * sn = sinT + (size_t)pos * half;
+    vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs, vlh);
+    vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn, vlh);
+    vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(a, cc, vlh),
+                                             __riscv_vfmul_vv_f32m4(b, ss, vlh), vlh);
+    vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(a, ss, vlh),
+                                             __riscv_vfmul_vv_f32m4(b, cc, vlh), vlh);
+    if (out32) {
+        __riscv_vse32_v_f32m4(out32, oa, vlh);
+        __riscv_vse32_v_f32m4(out32 + half, ob, vlh);
+    }
+    vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vlh);
+    vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vlh);
+    __riscv_vse16_v_f16m2(out16, oa16, vlh);
+    __riscv_vse16_v_f16m2(out16 + half, ob16, vlh);
+}
+
 // per-worker scratch in global memory (up to 8 workers, wave 19)
 static float g_xn[8][HID];
 static float g_q[NH * HD], g_k[NKV * HD], g_v[NKV * HD], g_att[NH * HD];
@@ -1565,6 +1607,14 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
                 m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
+            // wave 57: one 128-column head per call, f16 output, row stride HD so the
+            // 16 token rows land contiguously in the head-major destination.
+            auto gemm16_head = [&](const void * w, int h, const uint8_t * a16, _Float16 * dst, int K) {
+                const size_t g = (size_t)(K / 32) * 576;
+                const uint8_t * b = (const uint8_t *)w + (size_t)(h * (HD / 32)) * g;
+                m16_gemm_x16(a16, b, dst, HD, K / 32, HD, g_xor_on());
+            };
+            const int qf16 = (blk && direct_kv) ? 1 : 0;
             for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
@@ -1577,9 +1627,22 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 double t1 = now_ms();
                 if (wid == 0) g_qb[0] += t1 - t0;
                 t0 = now_ms();
-                gemm16_slice(Bp(a->wq[l], l, 0), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_q4[si], NH * HD, HID);
-                gemm16_slice(Bp(a->wk[l], l, 1), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_k4[si], NKV * HD, HID);
-                gemm16_slice(Bp(a->wv[l], l, 2), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_v4[si], NKV * HD, HID);
+                if (qf16) {
+                    uint8_t * a16q = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
+                    for (int h = 0; h < NH; ++h)
+                        gemm16_head(Bp(a->wq[l], l, 0), h, a16q,
+                                    pqh + ((size_t)h * npad + i0) * HD, HID);
+                    for (int h = 0; h < NKV; ++h)
+                        gemm16_head(Bp(a->wk[l], l, 1), h, a16q,
+                                    a->KC16 + (((size_t)l * NKV + h) * a->maxT + i0) * HD, HID);
+                    for (int h = 0; h < NKV; ++h)
+                        gemm16_head(Bp(a->wv[l], l, 2), h, a16q,
+                                    a->VC16 + (((size_t)l * NKV + h) * a->maxT + i0) * HD, HID);
+                } else {
+                    gemm16_slice(Bp(a->wq[l], l, 0), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_q4[si], NH * HD, HID);
+                    gemm16_slice(Bp(a->wk[l], l, 1), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_k4[si], NKV * HD, HID);
+                    gemm16_slice(Bp(a->wv[l], l, 2), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_v4[si], NKV * HD, HID);
+                }
                 t1 = now_ms();
                 if (wid == 0) g_qb[1] += t1 - t0;
                 t0 = now_ms();
@@ -1587,20 +1650,42 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_qb[2] += t1 - t0;
                 t0 = now_ms();
-                for (int h = blk ? 0 : (int)pid; h < NH; h += blk ? 1 : 4) {
-                    for (int mi = 0; mi < m; ++mi) {
-                        const int i = i0 + mi;
-                        const float * qv = g_q4[si] + (size_t)mi * (NH * HD) + h * HD;
-                        // wave 30: two-pass head stage; qv stays read-only
-                        // (nothing reads the staged q GEMM output afterwards).
-                        qk_head_2pass(qv, a->qn[l], a->cosT, a->sinT, i,
-                                      pqh + ((size_t)h * npad + i) * HD,
-                                      need_pq ? pq + ((size_t)h * n + i) * HD : nullptr);
+                if (qf16) {
+                    // wave 57: GEMM wrote each head straight into pqh; norm+rope in place.
+                    for (int h = 0; h < NH; ++h) {
+                        for (int mi = 0; mi < m; ++mi) {
+                            const int i = i0 + mi;
+                            _Float16 * qp = pqh + ((size_t)h * npad + i) * HD;
+                            qk_head_2pass16(qp, a->qn[l], a->cosT, a->sinT, i, qp, nullptr);
+                        }
+                    }
+                } else {
+                    for (int h = blk ? 0 : (int)pid; h < NH; h += blk ? 1 : 4) {
+                        for (int mi = 0; mi < m; ++mi) {
+                            const int i = i0 + mi;
+                            const float * qv = g_q4[si] + (size_t)mi * (NH * HD) + h * HD;
+                            // wave 30: two-pass head stage; qv stays read-only
+                            // (nothing reads the staged q GEMM output afterwards).
+                            qk_head_2pass(qv, a->qn[l], a->cosT, a->sinT, i,
+                                          pqh + ((size_t)h * npad + i) * HD,
+                                          need_pq ? pq + ((size_t)h * n + i) * HD : nullptr);
+                        }
                     }
                 }
                 t1 = now_ms();
                 if (wid == 0) g_qb[3] += t1 - t0;
                 t0 = now_ms();
+                if (qf16) {
+                    // wave 57: K GEMM wrote the fp16 mirror already; norm+rope in place.
+                    // V went straight from its GEMM into VC16, nothing left to do.
+                    for (int h = 0; h < NKV; ++h) {
+                        for (int mi = 0; mi < m; ++mi) {
+                            const int i = i0 + mi;
+                            _Float16 * kp = a->KC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD;
+                            qk_head_2pass16(kp, a->kn[l], a->cosT, a->sinT, i, kp, nullptr);
+                        }
+                    }
+                } else {
                 for (int h = blk ? 0 : (int)pid; h < NKV; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
@@ -1633,6 +1718,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         }
 #endif
                     }
+                }
                 }
                 t1 = now_ms();
                 if (wid == 0) g_qb[4] += t1 - t0;
