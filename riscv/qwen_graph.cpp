@@ -1158,6 +1158,7 @@ extern "C" int tl_prefill_attn_smt2_hs(void * sA, void * sB, const void * Q, con
                                        float * O, int N, int NH, int nkvg, long orow, long ohead,
                                        long khs, long vhs);
 extern "C" unsigned long long tl_prefill_attn_tcm();
+extern "C" void tl_prefill_attn_set_a16(void * a16, int nreal);
 
 namespace qg {
 
@@ -1165,6 +1166,8 @@ static float * g_pq = nullptr;   // head-major Q      [NH][n][HD]   (OpenBLAS pa
 static float * g_pa = nullptr;   // token-major attn  [npad][NH*HD]
 static size_t  g_pq_cap = 0;     // elements per buffer
 static size_t  g_pa_cap = 0;
+static uint8_t * g_oa16_buf = nullptr;   // [npad/16][NH][2304] A16 groups from the attention epilogue
+static size_t  g_oa16_cap = 0;
 static _Float16 * g_qh = nullptr;  // fp16 Q  [NH][npad][HD]  (SMT attention)
 static _Float16 * g_kh = nullptr;  // fp16 K  [NKV][npad][HD]
 static _Float16 * g_vh = nullptr;  // fp16 V  [NKV][npad][HD]
@@ -1178,6 +1181,7 @@ static int     g_gf16 = 1;           // wave 41: 1 = f16 gate/up staging (f16 GE
 static int     g_directkv = 1;       // wave 43: 1 = attention reads K/V from the decode fp16 mirror directly
 static int     g_lm8 = 1;            // wave 43: 1 = lm_head split over 8 workers (two streams)
 static int     g_col2 = 1;           // wave 52: two-stream column mode for 2..4 token blocks (bitwise)
+static int     g_oa16 = 1;           // wave 53: attention epilogue writes A16 for o_proj (bitwise)
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
 static double  g_qkv_ms = 0.0;
@@ -1259,6 +1263,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_COL2")) {
         g_col2 = atoi(e) ? 1 : 0;
     }
+    if (const char * e = getenv("TL_PREFILL_OA16")) {
+        g_oa16 = atoi(e) ? 1 : 0;
+    }
     if (const char * e = getenv("TL_PREFILL_PACKOLD")) {
         g_packold = atoi(e) ? 1 : 0;
     }
@@ -1321,6 +1328,12 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         free(g_pa);
         g_pa_cap = paneed;
         g_pa = (float *)aligned_alloc(64, paneed * sizeof(float));
+    }
+    const size_t oa16need = (size_t)(npad / 16) * NH * 2304;
+    if (g_oa16 && oa16need > g_oa16_cap) {
+        free(g_oa16_buf);
+        g_oa16_cap = oa16need;
+        g_oa16_buf = (uint8_t *)aligned_alloc(64, oa16need);
     }
     const size_t qneed = (size_t)NH * npad * HD, kvneed = (size_t)NKV * npad * HD;
     if (qneed > g_qh_cap) {
@@ -1499,7 +1512,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         struct timespec ta0, ta1;
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc = -1;
+        const int use_oa16 = (g_oa16 && g_attn_mode == 1 && g_cap_layer < 0) ? 1 : 0;
         if (g_attn_mode == 1) {
+            if (use_oa16) tl_prefill_attn_set_a16(g_oa16_buf, n);
             spert::Stream * st2 = qg::get_stream2();
             const void * ak = g_kh;
             const void * av = g_vh;
@@ -1517,6 +1532,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             if (arc != 0)
                 arc = tl_prefill_attn_smt_hs(st, g_qh, ak, av, g_pa, npad, NH, NH / NKV,
                                              (long)NH * HD, (long)HD, khs, vhs);
+            tl_prefill_attn_set_a16(nullptr, 0);
         }
         if (arc != 0) {
             if (g_attn_mode == 1)
@@ -1526,6 +1542,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             prefill_attn(g_pq, a.KC + (size_t)l * NKV * maxT * HD,
                          a.VC + (size_t)l * NKV * maxT * HD, g_pa, n, maxT, 64);
         }
+        uint8_t * oa16p = (use_oa16 && arc == 0) ? g_oa16_buf : nullptr;
         clock_gettime(CLOCK_MONOTONIC, &ta1);
         g_attn_ms += (ta1.tv_sec - ta0.tv_sec) * 1e3 + (ta1.tv_nsec - ta0.tv_nsec) * 1e-6;
         if (l == g_cap_layer) {
@@ -1556,7 +1573,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         // keeps the four-way VOCAB split.
         auto ffn_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
                              float * xb, float * pa, int n, int l, int wbase, int nw, int blk,
-                             int sid, int col2) {
+                             int sid, int col2, uint8_t * oa16) {
             const uint32_t pid = ctx->program_id(0);
             const uint32_t wid = (uint32_t)wbase + pid;
             const int si = blk ? (int)wid : sid;
@@ -1595,7 +1612,15 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
-                if (m == 16) {
+                if (oa16) {
+                    uint8_t *a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
+                    const uint8_t *src = oa16 + (size_t)(i0 / 16) * NH * 2304;
+                    const size_t nb = (size_t)NH * 2304;
+                    for (size_t off = 0; off < nb; off += 1024) {
+                        size_t cvl = __riscv_vsetvl_e8m8(std::min<size_t>(1024, nb - off));
+                        __riscv_vse8_v_u8m8(a16 + off, __riscv_vle8_v_u8m8(src + off, cvl), cvl);
+                    }
+                } else if (m == 16) {
                     quantize_pack16(pa + (size_t)i0 * (NH * HD), NH * HD, qai, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
                 } else {
                     for (int mi = 0; mi < 16; ++mi) {
@@ -1691,14 +1716,14 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
             }
         };
-        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2);
+        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2, oa16p);
         if (blk && st2 && nw == 8) {
-            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1, 0, 0);
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1, 0, 0, oa16p);
             if (!fc2.valid()) fprintf(stderr, "wave19: ffn stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();
         } else if (col2) {
-            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 4, 0, 1, 1);
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 4, 0, 1, 1, oa16p);
             if (!fc2.valid()) fprintf(stderr, "wave52: ffn col2 stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();
@@ -1779,6 +1804,8 @@ extern "C" void qwen_prefill_set_lm8(int m) { qg::g_lm8 = m ? 1 : 0; }
 extern "C" int qwen_prefill_get_lm8() { return qg::g_lm8; }
 extern "C" void qwen_prefill_set_col2(int m) { qg::g_col2 = m ? 1 : 0; }
 extern "C" int qwen_prefill_get_col2() { return qg::g_col2; }
+extern "C" void qwen_prefill_set_oa16(int m) { qg::g_oa16 = m ? 1 : 0; }
+extern "C" int qwen_prefill_get_oa16() { return qg::g_oa16; }
 extern "C" void qwen_prefill_set_packold(int m) { qg::g_packold = m ? 1 : 0; }
 extern "C" int qwen_prefill_get_packold() { return qg::g_packold; }
 extern "C" int qwen_prefill_get_rec7() { return qg::g_silur; }

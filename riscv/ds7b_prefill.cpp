@@ -40,6 +40,8 @@ extern "C" int tl_prefill_attn_smt2_qs_bs(void * sA, void * sB, const void * Q, 
                                           float * O, int N, int NH, int nkvg, long orow, long ohead,
                                           int qs, int qbs);
 
+extern "C" void tl_prefill_attn_set_a16(void * a16, int nreal);
+
 namespace ds7 {
 enum { NL = 28, HID = 3584, NH = 28, NKV = 4, HD = 128, FF = 18944, VOCAB = 152064 };
 struct Args {
@@ -101,12 +103,12 @@ static int ensure_xor(const Args & a) {
 
 
 // 16-token staging, one private slot per worker (block round-robin)
-static float g_xn[8][HID];
-static float g_xs[8][16][HID];
-static float g_q4[8][16 * NH * HD], g_k4[8][16 * NKV * HD], g_v4[8][16 * NKV * HD];
-static float g_o4[8][16 * HID], g_d4[8][16 * HID];
-static float g_g4[8][16 * FF], g_u4[8][16 * FF];
-static float g_at4[8][16 * NH * HD];
+alignas(64) static float g_xn[8][HID];
+alignas(64) static float g_xs[8][16][HID];
+alignas(64) static float g_q4[8][16 * NH * HD], g_k4[8][16 * NKV * HD], g_v4[8][16 * NKV * HD];
+alignas(64) static float g_o4[8][16 * HID], g_d4[8][16 * HID];
+alignas(64) static float g_g4[8][16 * FF], g_u4[8][16 * FF];
+alignas(64) static float g_at4[8][16 * NH * HD];
 static uint8_t * g_qa = nullptr;
 static size_t g_qa_bytes = 0;
 
@@ -116,6 +118,10 @@ static _Float16 * g_qh = nullptr;  // fp16 Q [NH][npad][HD]
 static _Float16 * g_kh = nullptr;  // fp16 K [NKV][npad][HD]
 static _Float16 * g_vh = nullptr;  // fp16 V [NKV][npad][HD]
 static size_t g_qh_cap = 0, g_kvh_cap = 0;
+
+static uint8_t * g_oa16_buf = nullptr;   // [npad/16][NH][2304] A16 groups from the attention epilogue
+static size_t g_oa16_cap = 0;
+static int g_oa16 = 1;                   // wave 53: attention epilogue writes A16 for o_proj (bitwise)
 
 static int g_blk = -1;             // -1 auto, 0 column split, 1 block round-robin
 static int g_col2 = 1;             // wave 52: two-stream column mode for 2..4 token blocks (bitwise)
@@ -184,6 +190,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_ATTN_QBS")) g_attn_qbs = atoi(e);
     if (const char * e = getenv("TL_PREFILL_HFUSE")) g_hfuse = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_COL2")) g_col2 = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_OA16")) g_oa16 = atoi(e) ? 1 : 0;
     const int npad = (n + 63) & ~63;
     if (npad > maxT) return -2;
     m16_init_consts();
@@ -229,6 +236,12 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         free(g_pa);
         g_pa_cap = paneed;
         g_pa = (float *)aligned_alloc(64, paneed * sizeof(float));
+    }
+    const size_t oa16need = (size_t)(npad / 16) * NH * 2304;
+    if (g_oa16 && oa16need > g_oa16_cap) {
+        free(g_oa16_buf);
+        g_oa16_cap = oa16need;
+        g_oa16_buf = (uint8_t *)aligned_alloc(64, oa16need);
     }
     const size_t qneed = (size_t)NH * npad * HD, kvneed = (size_t)NKV * npad * HD;
     if (qneed > g_qh_cap) {
@@ -420,6 +433,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         struct timespec ta0, ta1;
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc;
+        if (g_oa16) tl_prefill_attn_set_a16(g_oa16_buf, n);
         if (attn_qbs > 1 && st2)
             arc = tl_prefill_attn_smt2_qs_bs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
                                              (long)NH * HD, (long)HD, attn_qs, attn_qbs);
@@ -432,10 +446,12 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         else
             arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
                                       (long)NH * HD, (long)HD);
+        tl_prefill_attn_set_a16(nullptr, 0);
         if (arc != 0) {
             fprintf(stderr, "ds7b_prefill: smt attention rc=%d\n", arc);
             return -3;
         }
+        uint8_t * oa16p = (g_oa16 && arc == 0) ? g_oa16_buf : nullptr;
         clock_gettime(CLOCK_MONOTONIC, &ta1);
         g_attn_ms += (ta1.tv_sec - ta0.tv_sec) * 1e3 + (ta1.tv_nsec - ta0.tv_nsec) * 1e-6;
 
@@ -444,7 +460,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         clock_gettime(CLOCK_MONOTONIC, &tf0);
         auto ffn_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
                              float * xb, float * pa, int n, int l, int wbase, int nw, int blk,
-                             int sid, int col2) {
+                             int sid, int col2, uint8_t * oa16) {
             const uint32_t pid = ctx->program_id(0);
             const uint32_t wid = (uint32_t)wbase + pid;
             const int si = blk ? (int)wid : sid;
@@ -474,7 +490,15 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
-                if (m == 16) {
+                if (oa16) {
+                    uint8_t *a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
+                    const uint8_t *src = oa16 + (size_t)(i0 / 16) * NH * 2304;
+                    const size_t nb = (size_t)NH * 2304;
+                    for (size_t off = 0; off < nb; off += 1024) {
+                        size_t cvl = __riscv_vsetvl_e8m8(std::min<size_t>(1024, nb - off));
+                        __riscv_vse8_v_u8m8(a16 + off, __riscv_vle8_v_u8m8(src + off, cvl), cvl);
+                    }
+                } else if (m == 16) {
                     quantize_pack16(pa + (size_t)i0 * (NH * HD), NH * HD, nullptr,
                                     pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
                 } else {
@@ -562,14 +586,14 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
             }
         };
-        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2);
+        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2, oa16p);
         if (blk && st2) {
-            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1, 0, 0);
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1, 0, 0, oa16p);
             if (!fc2.valid()) fprintf(stderr, "ds7b_prefill: ffn stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();
         } else if (col2) {
-            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 4, 0, 1, 1);
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 4, 0, 1, 1, oa16p);
             if (!fc2.valid()) fprintf(stderr, "prefill col2: ffn stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();
@@ -615,6 +639,8 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
 extern "C" void ds7b_prefill_set_blk(int mode) { ds7::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
 extern "C" void ds7b_prefill_set_col2(int m) { ds7::g_col2 = m ? 1 : 0; }
 extern "C" int ds7b_prefill_get_col2() { return ds7::g_col2; }
+extern "C" void ds7b_prefill_set_oa16(int m) { ds7::g_oa16 = m ? 1 : 0; }
+extern "C" int ds7b_prefill_get_oa16() { return ds7::g_oa16; }
 extern "C" void ds7b_prefill_set_attn_qs(int qs) { ds7::g_attn_qs = qs > 0 ? qs : -1; }
 extern "C" void ds7b_prefill_set_attn_qbs(int b) { ds7::g_attn_qbs = b; }
 extern "C" int ds7b_prefill_get_attn_qbs() { return ds7::g_attn_qbs_used; }

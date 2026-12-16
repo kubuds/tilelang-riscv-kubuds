@@ -492,7 +492,8 @@ static void pack_v_e(const f16 *V, int N, long hs, int kh, f16 *vt) {
         }
 }
 
-struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead; int qs; long khs, vhs; int qbs; };
+struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead; int qs; long khs, vhs; int qbs;
+               uint8_t *a16 = nullptr; int nreal = 0; };
 
 struct WkE {
     f16 *kp; f16 *vt; f16 *qp; float *s; f16 *pt; f16 *vtcm;
@@ -500,12 +501,91 @@ struct WkE {
     f16 fv[8192];
     int pid; float *ot; float ms[8 * 64]; float lv[8][64];
     float fb[BM64E * HD] __attribute__((aligned(64)));
+    // wave 53: A16 output staging (16 rows x 128 = one head group)
+    float a16row[16 * 128];
+    int8_t a16tmp[16 * 128];
+    uint8_t a16blk[128];
 };
 static WkE g_wkE[8];
 static f16 *g_kbuf[8], *g_vbuf[8];
 static size_t g_kcap[8];
 static size_t g_tcm_seen[8];
 static unsigned long g_base_seen[8];
+
+// wave 53: attention epilogue can emit the A16 group for o_proj directly, so
+// the FFN kernel copies A16 into TCM instead of re-reading fp32 O.  These are
+// verbatim copies of m16_pack128 / m16_absmax128 / m16_quant128 /
+// m16_qpack128 (prefill_m16.h) specialized to one 128-element group (one
+// head, 16 tokens = 2304 B), so the bytes are bitwise identical to packing the
+// fp32 O matrix with quantize_pack16.
+static uint8_t * g_a16_out = nullptr;
+static int g_a16_nreal = 0;
+extern "C" void tl_prefill_attn_set_a16(void * a16, int nreal) {
+    g_a16_out = (uint8_t *)a16;
+    g_a16_nreal = a16 ? nreal : 0;
+}
+static inline void a16_pack128(const uint8_t * src, uint8_t * dlo, uint8_t * dhi) {
+    size_t vl8 = __riscv_vsetvl_e8m1(128);
+    vuint8m1_t vb = __riscv_vle8_v_u8m1(src, vl8);
+    size_t vl16 = __riscv_vsetvl_e16m1(64);
+    vuint16m1_t u = __riscv_vreinterpret_v_u8m1_u16m1(vb);
+    vuint16m1_t lo16 = __riscv_vor_vv_u16m1(
+        __riscv_vand_vx_u16m1(u, 0x000F, vl16),
+        __riscv_vand_vx_u16m1(__riscv_vsrl_vx_u16m1(u, 4, vl16), 0x00F0, vl16), vl16);
+    vuint16m1_t hi16 = __riscv_vor_vv_u16m1(
+        __riscv_vand_vx_u16m1(__riscv_vsrl_vx_u16m1(u, 4, vl16), 0x000F, vl16),
+        __riscv_vand_vx_u16m1(__riscv_vsrl_vx_u16m1(u, 8, vl16), 0x00F0, vl16), vl16);
+    vuint8mf2_t lo8 = __riscv_vnsrl_wx_u8mf2(lo16, 0, vl16);
+    vuint8mf2_t hi8 = __riscv_vnsrl_wx_u8mf2(hi16, 0, vl16);
+    __riscv_vse8_v_u8mf2(dlo, lo8, vl16);
+    __riscv_vse8_v_u8mf2(dhi, hi8, vl16);
+}
+static inline float a16_absmax128(const float * src) {
+    size_t vl = __riscv_vsetvl_e32m4(128);
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(src, vl);
+    vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
+    vfloat32m1_t m = __riscv_vfredmax_vs_f32m4_f32m1(__riscv_vfabs_v_f32m4(v, vl), seed, vl);
+    return __riscv_vfmv_f_s_f32m1_f32(m);
+}
+static inline void a16_quant128(const float * src, float scale, int8_t * dst) {
+    size_t vl = __riscv_vsetvl_e32m4(128);
+    vfloat32m4_t v = __riscv_vle32_v_f32m4(src, vl);
+    vfloat32m4_t q = __riscv_vfmul_vf_f32m4(v, 1.0f / scale, vl);
+    vint32m4_t qi = __riscv_vfcvt_x_f_v_i32m4(q, vl);
+    qi = __riscv_vmax_vx_i32m4(qi, -127, vl);
+    qi = __riscv_vmin_vx_i32m4(qi, 127, vl);
+    vint16m2_t q16 = __riscv_vncvt_x_x_w_i16m2(qi, vl);
+    vint8m1_t q8 = __riscv_vncvt_x_x_w_i8m1(q16, vl);
+    __riscv_vse8_v_i8m1(dst, q8, vl);
+}
+static void a16_qpack16_128(const float * a, uint8_t * gb, int8_t * tmp, uint8_t * blk) {
+    float sc[16];
+    for (int r = 0; r < 16; ++r) {
+        const float * row = a + (size_t)r * 128;
+        float mx = a16_absmax128(row);
+        _Float16 h = (_Float16)(mx > 1e-12f ? mx / 127.0f : 1.0f);
+        if ((float)h <= 0.f) h = (_Float16)1.0f;
+        sc[r] = (float)h;
+        a16_quant128(row, (float)h, tmp + r * 128);
+    }
+    for (int g = 0; g < 2; ++g) {
+        for (int kb = 0; kb < 4; ++kb) {
+            for (int sub = 0; sub < 2; ++sub) {
+                for (int r = 0; r < 4; ++r) {
+                    const int8_t * src = tmp + (g * 8 + sub * 4 + r) * 128 + kb * 32;
+                    for (int j = 0; j < 32; ++j) blk[r * 32 + j] = (uint8_t)src[j];
+                }
+                a16_pack128(blk, gb + g * 1152 + kb * 128 + sub * 64,
+                            gb + g * 1152 + 512 + kb * 128 + sub * 64);
+            }
+        }
+        _Float16 * va = (_Float16 *)(gb + g * 1152 + 1024);
+        for (int r = 0; r < 8; ++r) {
+            _Float16 hh = (_Float16)sc[g * 8 + r];
+            for (int j = 0; j < 8; ++j) va[r * 8 + j] = hh;
+        }
+    }
+}
 
 // One query head over all key blocks; the 64-row Q pack and the 8x8 subgroup
 // accumulators follow wave 4 exactly. Output is token-major fp32.
@@ -603,20 +683,36 @@ const int nqb = N / BM64E;
         }
         size_t vl8 = __riscv_vsetvl_e32m1(8);
         float invl[8];
-        for (int g = 0; g < BM64E / 8; g++) {
-            const float *acc = w.ot + g * 1024;
-            vfloat32m2_t lvv = rowsum8_t(__riscv_vle32_v_f32m2(w.lv[g], vl), ixbc, vl);
-            float lt[64];
-            st32(lt, lvv, vl);
-            for (int q = 0; q < 8; q++) invl[q] = 1.0f / lt[q * 8];
-            for (int q = 0; q < 8; q++) {
-                float *dst = a.O + (size_t)h * a.ohead + (size_t)(q0 + g * 8 + q) * a.orow;
-                float inv = invl[q];
-                for (int ds = 0; ds < 16; ds++) {
-                    vfloat32m1_t x = __riscv_vle32_v_f32m1(acc + ds * 64 + q * 8, vl8);
-                    x = __riscv_vfmul_vf_f32m1(x, inv, vl8);
-                    __riscv_vse32_v_f32m1(dst + ds * 8, x, vl8);
+        for (int b = 0; b < BM64E / 16; b++) {
+            for (int hh = 0; hh < 2; hh++) {
+                const int g = b * 2 + hh;
+                const float *acc = w.ot + g * 1024;
+                vfloat32m2_t lvv = rowsum8_t(__riscv_vle32_v_f32m2(w.lv[g], vl), ixbc, vl);
+                float lt[64];
+                st32(lt, lvv, vl);
+                for (int q = 0; q < 8; q++) invl[q] = 1.0f / lt[q * 8];
+                for (int q = 0; q < 8; q++) {
+                    float *dst = a.O + (size_t)h * a.ohead + (size_t)(q0 + g * 8 + q) * a.orow;
+                    float *rb = w.a16row + (hh * 8 + q) * 128;
+                    float inv = invl[q];
+                    const int row = q0 + b * 16 + hh * 8 + q;
+                    for (int ds = 0; ds < 16; ds++) {
+                        vfloat32m1_t x = __riscv_vle32_v_f32m1(acc + ds * 64 + q * 8, vl8);
+                        x = __riscv_vfmul_vf_f32m1(x, inv, vl8);
+                        if (a.a16) {
+                            if (row < a.nreal)
+                                __riscv_vse32_v_f32m1(rb + ds * 8, x, vl8);
+                            else
+                                __riscv_vse32_v_f32m1(rb + ds * 8, __riscv_vfmv_v_f_f32m1(0.0f, vl8), vl8);
+                        } else {
+                            __riscv_vse32_v_f32m1(dst + ds * 8, x, vl8);
+                        }
+                    }
                 }
+            }
+            if (a.a16) {
+                uint8_t *gb = a.a16 + ((size_t)((q0 >> 4) + b) * a.NH + h) * 2304;
+                a16_qpack16_128(w.a16row, gb, w.a16tmp, w.a16blk);
             }
         }
     }
@@ -639,6 +735,9 @@ static void ensure_kbufs(int w0, size_t need) {
 // one stream; 8 when two streams walk the KV head space with qs=1; 2 when two
 // streams interleave the task list).
 static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase, int tbase, int tstep) {
+    WArgs a2 = a;
+    a2.a16 = g_a16_out;
+    a2.nreal = g_a16_out ? g_a16_nreal : a.N;
     return st->launch(spert::Grid{4u},
         [](spert::Context * ctx, WArgs a, int wbase, int tbase, int tstep) {
             const uint32_t pid = ctx->program_id(0);
@@ -695,7 +794,7 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                 for (int hh = qb; hh < qb + qc; hh++)
                     attn_head_e(w, a, kh * a.nkvg + hh, bs, qbs);
             }
-        }, a, wbase, tbase, tstep);
+        }, a2, wbase, tbase, tstep);
 }
 
 static int attn_args_ok(const void * Q, const void * K, const void * V, const float * O,

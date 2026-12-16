@@ -45,6 +45,8 @@ extern "C" int tl_prefill_attn_smt2_qs(void * sA, void * sB, const void * Q, con
                                        float * O, int N, int NH, int nkvg, long orow, long ohead,
                                        int qs);
 
+extern "C" void tl_prefill_attn_set_a16(void * a16, int nreal);
+
 namespace dpf {
 
 enum { NLMAX = 64 };
@@ -135,6 +137,9 @@ static float * g_o4 = nullptr, * g_d4 = nullptr;
 static float * g_g4 = nullptr, * g_u4 = nullptr;
 static float * g_at4 = nullptr;
 static float * g_pa = nullptr;
+static uint8_t * g_oa16_buf = nullptr;   // [npad/16][nh][2304] A16 groups from the attention epilogue
+static size_t g_oa16_cap = 0;
+static int g_oa16 = 1;                   // wave 53: attention epilogue writes A16 for o_proj (bitwise)
 static _Float16 * g_qh = nullptr, * g_kh = nullptr, * g_vh = nullptr;
 static _Float16 * g_kc16 = nullptr, * g_vc16 = nullptr;   // wave 37 mirror (per-graph, from the decode TU)
 static uint8_t * g_qa = nullptr;
@@ -245,6 +250,8 @@ extern "C" int dense_prefill_get_xor() { return dpf::g_xor_on() ? 1 : 0; }
 extern "C" void dense_prefill_set_blk(int mode) { dpf::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
 extern "C" void dense_prefill_set_col2(int m) { dpf::g_col2 = m ? 1 : 0; }
 extern "C" int dense_prefill_get_col2() { return dpf::g_col2; }
+extern "C" void dense_prefill_set_oa16(int m) { dpf::g_oa16 = m ? 1 : 0; }
+extern "C" int dense_prefill_get_oa16() { return dpf::g_oa16; }
 extern "C" void dense_prefill_set_attn_qs(int qs) { dpf::g_attn_qs = qs > 0 ? qs : -1; }
 extern "C" void dense_prefill_set_hfuse(int m) { dpf::g_hfuse = m ? 1 : 0; }
 extern "C" int dense_prefill_get_hfuse() { return dpf::g_hfuse; }
@@ -324,6 +331,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     if (const char * e = getenv("TL_PREFILL_XOR")) g_xor_want = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_HFUSE")) g_hfuse = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_COL2")) g_col2 = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_OA16")) g_oa16 = atoi(e) ? 1 : 0;
     if (g_xor_want && ensure_xor(a) != 0 && !g_xor_built) {
         fprintf(stderr, "dense_prefill: pre-XOR weights unavailable, in-kernel XOR kept\n");
         g_xor_want = 0;
@@ -340,6 +348,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     need_buf(g_u4, g_cap_u4, (size_t)8 * 16 * ff);
     need_buf(g_at4, g_cap_at4, (size_t)8 * 16 * nh * hd);
     need_buf(g_pa, g_cap_pa, (size_t)npad * nh * hd);
+    need_buf(g_oa16_buf, g_oa16_cap, (size_t)(npad / 16) * nh * 2304);
     need_buf(g_qh, g_cap_qh, (size_t)nh * npad * hd);
     need_buf(g_kh, g_cap_kh, (size_t)nkv * npad * hd);
     need_buf(g_vh, g_cap_vh, (size_t)nkv * npad * hd);
@@ -520,6 +529,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         struct timespec ta0, ta1;
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc;
+        if (g_oa16) tl_prefill_attn_set_a16(g_oa16_buf, n);
         // wave 38: with one task per KV head (qs == 1) the two 4-core streams still
         // apply - one KV head per worker, the same split tl_prefill_attn_smt2 uses
         // in the 0.6B engine (wave 18). The single-stream call here halved the
@@ -536,10 +546,12 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         else
             arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, nh, nh / nkv,
                                       (long)nh * hd, (long)hd);
+        tl_prefill_attn_set_a16(nullptr, 0);
         if (arc != 0) {
             fprintf(stderr, "dense_prefill: smt attention rc=%d\n", arc);
             return -3;
         }
+        uint8_t * oa16p = (g_oa16 && arc == 0) ? g_oa16_buf : nullptr;
         clock_gettime(CLOCK_MONOTONIC, &ta1);
         g_attn_ms += (ta1.tv_sec - ta0.tv_sec) * 1e3 + (ta1.tv_nsec - ta0.tv_nsec) * 1e-6;
 
@@ -548,7 +560,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         clock_gettime(CLOCK_MONOTONIC, &tf0);
         auto ffn_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
                              float * xb, float * pa, int n, int l, int wbase, int nw, int blk,
-                             int sid, int col2) {
+                             int sid, int col2, uint8_t * oa16) {
             const uint32_t pid = ctx->program_id(0);
             const uint32_t wid = (uint32_t)wbase + pid;
             const int si = blk ? (int)wid : sid;
@@ -579,7 +591,15 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
             for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
-                if (m == 16) {
+                if (oa16) {
+                    uint8_t *a16 = pick_a16(ctx, wid, (size_t)(ff / 128) * 2304);
+                    const uint8_t *src = oa16 + (size_t)(i0 / 16) * nh * 2304;
+                    const size_t nb = (size_t)nh * 2304;
+                    for (size_t off = 0; off < nb; off += 1024) {
+                        size_t cvl = __riscv_vsetvl_e8m8(std::min<size_t>(1024, nb - off));
+                        __riscv_vse8_v_u8m8(a16 + off, __riscv_vle8_v_u8m8(src + off, cvl), cvl);
+                    }
+                } else if (m == 16) {
                     quantize_pack16(pa + (size_t)i0 * (nh * hd), nh * hd, nullptr,
                                     pick_a16(ctx, wid, (size_t)(ff / 128) * 2304));
                 } else {
@@ -665,14 +685,14 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 }
             }
         };
-        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2);
+        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2, oa16p);
         if (blk && st2) {
-            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1, 0, 0);
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1, 0, 0, oa16p);
             if (!fc2.valid()) fprintf(stderr, "dense_prefill: ffn stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();
         } else if (col2) {
-            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 4, 0, 1, 1);
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 4, 0, 1, 1, oa16p);
             if (!fc2.valid()) fprintf(stderr, "dense_prefill col2: ffn stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();

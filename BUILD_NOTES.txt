@@ -1873,3 +1873,48 @@ variant is the only lever left for the near-tie flips.
     Harness: /work/mahiru/tl-campaign/work/w52/ (w52_am2.cpp, w52_dense_col2.py, ab_col2.sh,
       ab_col2.log, patch_col2.py, patch_ds_col2.py, patch_dense_col2.py, run_regress.sh,
       regress.log, orig/, base*/new*/*.npy).
+
+83. wave 53 (2026-12-16): attention epilogue emits A16 directly for o_proj in all four prefill engines (bitwise).
+    Motivation (waves 45/48/51 hand-off): the o_proj input was packed by the FFN kernel from the fp32 attention
+    output O (npad x NH*HD x 4 B: 8 MB/layer at N=1024 on 0.6B, 14.7 MB on DS-7B; read twice by m16_qpack128).
+    The attention kernel already has the normalized f32 rows of one head (= one 128-element A16 quantization
+    group, HD=128) in its epilogue, so it emits the exact m16_qpack128 2304-byte group per (16-token block,
+    head) itself: prefill_attn_smt.cpp gains tl_prefill_attn_set_a16(buf, nreal), WArgs::a16/nreal, WkE staging
+    (a16row[16*128], a16tmp, a16blk) and verbatim copies of m16_pack128/m16_absmax128/m16_quant128 plus
+    a16_qpack16_128; rows >= nreal are quantized as zeros, matching the old m<16 zero-fill path.  The fp32 O
+    path is untouched when a16 is null (bench/test callers).  Engines (qwen_graph.cpp, ds1b_prefill.cpp,
+    ds7b_prefill.cpp, dense_prefill.cpp) allocate a grow-only buffer [npad/16][NH][2304] (dense: nh), arm it
+    around the SMT attention launch (qwen also needs attn_mode==1 && g_cap_layer<0 so the OpenBLAS fallback
+    and capture keep fp32 O), and the FFN kernel replaces quantize_pack16(pa...) with a 1 KB e8m8 copy of the
+    block A16 group into the TCM a16 buffer.  Knob TL_PREFILL_OA16 / <engine>_prefill_set_oa16(0|1), default
+    1; getters.  Layout note: adding statics to ds1b/ds7b shifted BSS by 16 B and misaligned the static staging
+    arrays (0x...3f0 vs 0x...3e0, 16 mod 32), slowing the m16 GEMMs ~25% on DS-1.5B; their staging arrays are
+    now alignas(64).
+    Bitwise (OA16=0 vs 1, logits npy md5 identical, maxdiff 0.0, greedy ids identical): Qwen3-0.6B N=8/16/32/
+    48/64/96/128/130/256/512/1024 (744a6a88/88493ec1/b0ecea53/0a21415a/8de59a66/931e83e3/e61d1f0f/6097c61a/
+    d2f3cdf8/e15b9e0d/e58e62b6), DS-1.5B N=32/128/130/256/1024 (03b4c5d5/b8ab9c1f/3d33b1ac/c1183fd1/
+    3ab5300b), DS-7B N=128/1024 (9cea5e1b/04469615), dense Qwen3-1.7B N=445 (511f7845); qwen --attn blas with
+    OA16=1 matches OA16=0 (2cf87a52).
+    Timings (warm, load noted):
+      Qwen3-0.6B (3 rounds, independent processes alternating, load 4.2-6.9): median N=128 96.0 vs 96.3,
+        N=512 371.4 vs 370.0, N=1024 771.8 vs 772.3 ms (rounds 771.0-785.3 vs 771.8-776.9) -> neutral
+        (attention +10.5, ffn -13.5 ms: the pack compute moves into the attention epilogue, O traffic is mostly
+        hidden behind compute).
+      DS-1.5B (w53_ds1.py, 3 reps in-process alternating, load 4.6-7.3; base vs oa16 min/med): N=128
+        201.3/201.8 vs 201.7/201.9, N=256 392.4/393.3 vs 393.1/393.2, N=512 784.9/784.9 vs 783.7/784.8,
+        N=1024 1594.2/1599.6 -> 1585.9/1587.1 ms (-8.3/-12.5, -0.8%; attn 112 -> 123, ffn 1359 -> 1339).
+      DS-7B (w53_ds7.py, 2 reps in-process alternating, load 5.4 / 8.4): N=128 799.6/808.0 -> 798.0/798.5;
+        N=1024 7545.6/7566.6 -> 7396.4/7462.1 ms (min -149 = -2.0%, med -104 = -1.4%; attn 251 -> 275,
+        ffn 6815 -> 6683).
+      dense Qwen3-1.7B N=445 (w53_dense_ab.py, 3 reps, load 4.6): 889.2/889.6 -> 888.4/888.5 (-0.8/-1.1 ms;
+        attn 42.4 -> 48.4, ffn 691.7 -> 684.5).
+    Regressions: cpu 9 files 88 passed, llvm 5 files 18 passed (per file, TL_PRELOAD=1 via tlrun); attn engine
+      N=128 rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393216; smt2 N=256 bitwise; qsplit N=128 bitwise; qbs
+      N=1024 DS1/DS7 bitwise; ds1b smoke N=128 ok; TL_KV16_OFF ds1b/ds7b compile-checked; installed qwen
+      N=1024 logits md5 e58e62b6.
+    Installed: libime2bridge.so <- w53 a8a634f3a9fa2f849bb637d8e6b1bad1; libdense.so <- w53
+      02eb0b2758c0921876885bf56378ce05; libds7b.so <- w53 3ae6ab733bd09757ca757a03be8ac5ae.  Rollbacks:
+      .pre-w53.so 3a2e2f6a / 6b1451d8 / f7c59a2c (wave 52).
+    Harness: /work/mahiru/tl-campaign/work/w53/ (patch_attn.py, patch_engines.py, patch_ds_dense.py,
+      fix_layout.py, fix_align.py, build_w53.sh, ab_qwen.sh, w53_ds1.py, w53_ds7.py, w53_dense_ab.py,
+      run_regress.sh, regress.log, t/, orig/).
