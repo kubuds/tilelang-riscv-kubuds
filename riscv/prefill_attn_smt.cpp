@@ -18,6 +18,8 @@ enum { BM64E = 64 };
 
 static int32_t g_offE[64];
 static uint32_t g_ixbc[64];
+static int32_t g_rowIx[64];
+static uint16_t g_scIx[64];
 
 // wave 13: row max over the 8 lanes of each row (lane = row*8 + col), the same
 // XOR-shuffle tree as rowsum8. Replaces the wave-5 scalar per-row max loop,
@@ -130,7 +132,11 @@ static inline vfloat32m2_t rowsum8_t(vfloat32m2_t v, vuint32m2_t xbc, size_t vl)
 }
 
 static void init_idxE() {
-    for (int i = 0; i < 64; i++) g_offE[i] = (i % 8) - (i / 8);
+    for (int i = 0; i < 64; i++) {
+        g_offE[i] = (i % 8) - (i / 8);
+        g_rowIx[i] = i / 8;
+        g_scIx[i] = (uint16_t)(i / 8);
+    }
 }
 
 // exp(x * 1/sqrt(HD)) for 64 lanes, same polynomial as the wave-4 prototype.
@@ -510,10 +516,12 @@ struct WkE {
     f16 fv[8192];
     int pid; float *ot; float ms[8 * 64]; float lv[8][64];
     float fb[BM64E * HD] __attribute__((aligned(64)));
-    // wave 53: A16 output staging (16 rows x 128 = one head group)
-    float a16row[16 * 128];
-    int8_t a16tmp[16 * 128];
+    // wave 63: direct A16 epilogue scratch (8 rows x 128 dims)
     uint8_t a16blk[128];
+    float a16inv[64];
+    float a16qinv[64];
+    float a16mx[64];
+    int8_t a16q[16 * 64];
 };
 static WkE g_wkE[8];
 static f16 *g_kbuf[8], *g_vbuf[8];
@@ -522,11 +530,12 @@ static size_t g_tcm_seen[8];
 static unsigned long g_base_seen[8];
 
 // wave 53: attention epilogue can emit the A16 group for o_proj directly, so
-// the FFN kernel copies A16 into TCM instead of re-reading fp32 O.  These are
-// verbatim copies of m16_pack128 / m16_absmax128 / m16_quant128 /
-// m16_qpack128 (prefill_m16.h) specialized to one 128-element group (one
-// head, 16 tokens = 2304 B), so the bytes are bitwise identical to packing the
-// fp32 O matrix with quantize_pack16.
+// the FFN kernel copies A16 into TCM instead of re-reading fp32 O.  a16_pack128
+// is the nibble-plane split of m16_pack128 (prefill_m16.h) specialized to one
+// 128-element group (one head, 16 tokens = 2304 B); wave 63 packs it straight
+// from the O accumulators with the same per-row scale and rounding ops, so the
+// bytes stay bitwise identical to packing the fp32 O matrix with
+// quantize_pack16.
 static uint8_t * g_a16_out = nullptr;
 static int g_a16_nreal = 0;
 extern "C" void tl_prefill_attn_set_a16(void * a16, int nreal) {
@@ -549,51 +558,24 @@ static inline void a16_pack128(const uint8_t * src, uint8_t * dlo, uint8_t * dhi
     __riscv_vse8_v_u8mf2(dlo, lo8, vl16);
     __riscv_vse8_v_u8mf2(dhi, hi8, vl16);
 }
-static inline float a16_absmax128(const float * src) {
-    size_t vl = __riscv_vsetvl_e32m4(128);
-    vfloat32m4_t v = __riscv_vle32_v_f32m4(src, vl);
-    vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
-    vfloat32m1_t m = __riscv_vfredmax_vs_f32m4_f32m1(__riscv_vfabs_v_f32m4(v, vl), seed, vl);
-    return __riscv_vfmv_f_s_f32m1_f32(m);
-}
-static inline void a16_quant128(const float * src, float scale, int8_t * dst) {
-    size_t vl = __riscv_vsetvl_e32m4(128);
-    vfloat32m4_t v = __riscv_vle32_v_f32m4(src, vl);
-    vfloat32m4_t q = __riscv_vfmul_vf_f32m4(v, 1.0f / scale, vl);
-    vint32m4_t qi = __riscv_vfcvt_x_f_v_i32m4(q, vl);
-    qi = __riscv_vmax_vx_i32m4(qi, -127, vl);
-    qi = __riscv_vmin_vx_i32m4(qi, 127, vl);
-    vint16m2_t q16 = __riscv_vncvt_x_x_w_i16m2(qi, vl);
-    vint8m1_t q8 = __riscv_vncvt_x_x_w_i8m1(q16, vl);
-    __riscv_vse8_v_i8m1(dst, q8, vl);
-}
-static void a16_qpack16_128(const float * a, uint8_t * gb, int8_t * tmp, uint8_t * blk) {
-    float sc[16];
-    for (int r = 0; r < 16; ++r) {
-        const float * row = a + (size_t)r * 128;
-        float mx = a16_absmax128(row);
-        _Float16 h = (_Float16)(mx > 1e-12f ? mx / 127.0f : 1.0f);
-        if ((float)h <= 0.f) h = (_Float16)1.0f;
-        sc[r] = (float)h;
-        a16_quant128(row, (float)h, tmp + r * 128);
-    }
-    for (int g = 0; g < 2; ++g) {
-        for (int kb = 0; kb < 4; ++kb) {
-            for (int sub = 0; sub < 2; ++sub) {
-                for (int r = 0; r < 4; ++r) {
-                    const int8_t * src = tmp + (g * 8 + sub * 4 + r) * 128 + kb * 32;
-                    for (int j = 0; j < 32; ++j) blk[r * 32 + j] = (uint8_t)src[j];
-                }
-                a16_pack128(blk, gb + g * 1152 + kb * 128 + sub * 64,
-                            gb + g * 1152 + 512 + kb * 128 + sub * 64);
-            }
-        }
-        _Float16 * va = (_Float16 *)(gb + g * 1152 + 1024);
-        for (int r = 0; r < 8; ++r) {
-            _Float16 hh = (_Float16)sc[g * 8 + r];
-            for (int j = 0; j < 8; ++j) va[r * 8 + j] = hh;
-        }
-    }
+// wave 63: scale folding + exp2 polynomial with exact c0 = 1.0 + lazy max updates.
+// TL_SC2 = (1/sqrt(128)) * log2(e) folds the softmax scale and the exp2 conversion
+// into one fma (the score vector stays in log2 units); the degree-3 minimax fit of
+// 2^f on [-0.5, 0.5] has max relative error 1.76e-4 (below the f16 P rounding) and
+// p(0) = 1.0 exactly, so the rescale factor exp2(mold - mv) is exactly 1.0 on rows
+// whose reference max did not change.
+static constexpr float TL_SC2 = 0.12751743082459868f;
+static inline vfloat32m2_t vexp2_m2(vfloat32m2_t z, size_t vl) {
+    z = __riscv_vfmax_vf_f32m2(z, -120.0f, vl);
+    vint32m2_t ni = __riscv_vfcvt_x_f_v_i32m2(z, vl);
+    vfloat32m2_t n = __riscv_vfcvt_f_x_v_f32m2(ni, vl);
+    vfloat32m2_t f = __riscv_vfsub_vv_f32m2(z, n, vl);
+    vfloat32m2_t p = __riscv_vfmv_v_f_f32m2(0.054602537f, vl);
+    p = __riscv_vfmadd_vv_f32m2(p, f, __riscv_vfmv_v_f_f32m2(0.241924296f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m2(p, f, __riscv_vfmv_v_f_f32m2(0.693316513f, vl), vl);
+    p = __riscv_vfmadd_vv_f32m2(p, f, __riscv_vfmv_v_f_f32m2(1.0f, vl), vl);
+    vint32m2_t e = __riscv_vsll_vx_i32m2(__riscv_vadd_vx_i32m2(ni, 127, vl), 23, vl);
+    return __riscv_vfmul_vv_f32m2(p, __riscv_vreinterpret_v_i32m2_f32m2(e), vl);
 }
 
 // One query head over all key blocks; the 64-row Q pack and the 8x8 subgroup
@@ -658,29 +640,39 @@ const int nqb = N / BM64E;
                         vfloat32m2_t tmax = ld32(sh, vl);
                         for (int j = 1; j < 8; j++)
                             tmax = __riscv_vfmax_vv_f32m2(tmax, ld32(w.s + (j >> 1) * 512 + H * 128 + (j & 1) * 64, vl), vl);
-                        vfloat32m2_t tm = __riscv_vfmul_vf_f32m2(tmax, 0.08838834764831845f, vl);
-                        vfloat32m2_t m8 = rowmax8_s(tm, ixbc, vl);
+                        vfloat32m2_t m8 = __riscv_vfmul_vf_f32m2(rowmax8_s(tmax, ixbc, vl), TL_SC2, vl);
                         float *ms = w.ms + g8 * 64;
                         vfloat32m2_t mold = ld32(ms, vl);
-                        vfloat32m2_t mv = __riscv_vfmax_vv_f32m2(m8, mold, vl);
-                        vbool16_t chg = __riscv_vmfne_vv_f32m2_b16(mv, mold, vl);
+                        // wave 63: lazy online-max update.  Keeping the reference max
+                        // within 2^8 of every score leaves the softmax exact (P values
+                        // are scaled up by at most 2^8, still normal f16) while making
+                        // the O rescale almost never fire; rows update only when their
+                        // own max gains more than 8 log2 units.
+                        vfloat32m2_t mthr = __riscv_vfadd_vf_f32m2(mold, 8.0f, vl);
+                        vbool16_t chg = __riscv_vmflt_vv_f32m2_b16(mthr, m8, vl);
                         const int need_scale = __riscv_vfirst_m_b16(chg, vl) >= 0;
-                        vfloat32m2_t avec = vexp(__riscv_vfsub_vv_f32m2(mold, mv, vl), vl);
-                        st32(ms, mv, vl);
+                        vfloat32m2_t mv = need_scale ? __riscv_vmerge_vvm_f32m2(mold, m8, chg, vl) : mold;
+                        if (need_scale) st32(ms, mv, vl);
                         vfloat32m2_t psum = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+                        const vfloat32m2_t vsc2 = __riscv_vfmv_v_f_f32m2(TL_SC2, vl);
+                        const vfloat32m2_t negmv = __riscv_vfneg_v_f32m2(mv, vl);
                         for (int j = 0; j < 8; j++) {
                             float *sj = w.s + (j >> 1) * 512 + H * 128 + (j & 1) * 64;
-                            vfloat32m2_t sc = __riscv_vfmul_vf_f32m2(ld32(sj, vl), 0.08838834764831845f, vl);
-                            vfloat32m2_t pj = vexp(__riscv_vfsub_vv_f32m2(sc, mv, vl), vl);
+                            vfloat32m2_t z = __riscv_vfmadd_vv_f32m2(ld32(sj, vl), vsc2, negmv, vl);
+                            vfloat32m2_t pj = vexp2_m2(z, vl);
                             psum = __riscv_vfadd_vv_f32m2(psum, pj, vl);
                             __riscv_vse16_v_f16m1(w.pt + j * 256 + H * 64, __riscv_vfncvt_f_f_w_f16m1(pj, vl), vl);
                         }
-                        __riscv_vse32_v_f32m2(w.lv[g8], __riscv_vfadd_vv_f32m2(
-                            __riscv_vfmul_vv_f32m2(__riscv_vle32_v_f32m2(w.lv[g8], vl), avec, vl),
-                            psum, vl), vl);
                         if (need_scale) {
+                            vfloat32m2_t avec = vexp2_m2(__riscv_vfsub_vv_f32m2(mold, mv, vl), vl);
+                            __riscv_vse32_v_f32m2(w.lv[g8], __riscv_vfadd_vv_f32m2(
+                                __riscv_vfmul_vv_f32m2(__riscv_vle32_v_f32m2(w.lv[g8], vl), avec, vl),
+                                psum, vl), vl);
                             for (int d = 0; d < 16; d++)
                                 st32(acc + d * 64, __riscv_vfmul_vv_f32m2(ld32(acc + d * 64, vl), avec, vl), vl);
+                        } else {
+                            __riscv_vse32_v_f32m2(w.lv[g8], __riscv_vfadd_vv_f32m2(
+                                __riscv_vle32_v_f32m2(w.lv[g8], vl), psum, vl), vl);
                         }
                     }
                 }
@@ -693,35 +685,99 @@ const int nqb = N / BM64E;
         size_t vl8 = __riscv_vsetvl_e32m1(8);
         float invl[8];
         for (int b = 0; b < BM64E / 16; b++) {
-            for (int hh = 0; hh < 2; hh++) {
-                const int g = b * 2 + hh;
-                const float *acc = w.ot + g * 1024;
-                vfloat32m2_t lvv = rowsum8_t(__riscv_vle32_v_f32m2(w.lv[g], vl), ixbc, vl);
-                float lt[64];
-                st32(lt, lvv, vl);
-                for (int q = 0; q < 8; q++) invl[q] = 1.0f / lt[q * 8];
-                for (int q = 0; q < 8; q++) {
-                    float *dst = a.O + (size_t)h * a.ohead + (size_t)(q0 + g * 8 + q) * a.orow;
-                    float *rb = w.a16row + (hh * 8 + q) * 128;
-                    float inv = invl[q];
-                    const int row = q0 + b * 16 + hh * 8 + q;
-                    for (int ds = 0; ds < 16; ds++) {
-                        vfloat32m1_t x = __riscv_vle32_v_f32m1(acc + ds * 64 + q * 8, vl8);
-                        x = __riscv_vfmul_vf_f32m1(x, inv, vl8);
-                        if (a.a16) {
-                            if (row < a.nreal)
-                                __riscv_vse32_v_f32m1(rb + ds * 8, x, vl8);
-                            else
-                                __riscv_vse32_v_f32m1(rb + ds * 8, __riscv_vfmv_v_f_f32m1(0.0f, vl8), vl8);
-                        } else {
+            if (!a.a16) {
+                for (int hh = 0; hh < 2; hh++) {
+                    const int g = b * 2 + hh;
+                    const float *acc = w.ot + g * 1024;
+                    vfloat32m2_t lvv = rowsum8_t(__riscv_vle32_v_f32m2(w.lv[g], vl), ixbc, vl);
+                    float lt[64];
+                    st32(lt, lvv, vl);
+                    for (int q = 0; q < 8; q++) invl[q] = 1.0f / lt[q * 8];
+                    for (int q = 0; q < 8; q++) {
+                        float *dst = a.O + (size_t)h * a.ohead + (size_t)(q0 + g * 8 + q) * a.orow;
+                        float inv = invl[q];
+                        for (int ds = 0; ds < 16; ds++) {
+                            vfloat32m1_t x = __riscv_vle32_v_f32m1(acc + ds * 64 + q * 8, vl8);
+                            x = __riscv_vfmul_vf_f32m1(x, inv, vl8);
                             __riscv_vse32_v_f32m1(dst + ds * 8, x, vl8);
                         }
                     }
                 }
-            }
-            if (a.a16) {
+            } else {
+                // wave 63: pack A16 straight from the O accumulators (layout
+                // [ds][row][8]) with 64-lane m2 ops instead of writing f32 rows to
+                // a16row and re-reading them in a16_qpack16_128; per-row scales and
+                // per-element rounding are the same operations, so the A16 bytes are
+                // bitwise identical to the wave-53 path (verified with an a16 dump).
                 uint8_t *gb = a.a16 + ((size_t)((q0 >> 4) + b) * a.NH + h) * 2304;
-                a16_qpack16_128(w.a16row, gb, w.a16tmp, w.a16blk);
+                for (int hh = 0; hh < 2; hh++) {
+                    const int g = b * 2 + hh;
+                    const float *acc = w.ot + g * 1024;
+                    vfloat32m2_t lvv = rowsum8_t(__riscv_vle32_v_f32m2(w.lv[g], vl), ixbc, vl);
+                    st32(w.a16mx, lvv, vl);
+                    for (int q = 0; q < 8; q++) invl[q] = 1.0f / w.a16mx[q * 8];
+                    for (int q = 0; q < 8; q++) w.a16inv[q] = invl[q];
+                    vuint32m2_t rix = __riscv_vreinterpret_v_i32m2_u32m2(
+                        __riscv_vle32_v_i32m2(g_rowIx, vl));
+                    vfloat32m2_t invv = __riscv_vrgather_vv_f32m2(
+                        __riscv_vle32_v_f32m2(w.a16inv, vl), rix, vl);
+                    const int rbase = q0 + g * 8;
+                    const int nval = a.nreal - rbase;
+                    const int partial = nval < 8;
+                    vbool16_t rmask;
+                    if (partial)
+                        rmask = __riscv_vmslt_vx_i32m2_b16(__riscv_vle32_v_i32m2(g_rowIx, vl), nval, vl);
+                    vfloat32m2_t amax = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+                    for (int ds = 0; ds < 16; ds++) {
+                        vfloat32m2_t x = __riscv_vfmul_vv_f32m2(
+                            __riscv_vle32_v_f32m2(acc + ds * 64, vl), invv, vl);
+                        if (partial)
+                            x = __riscv_vmerge_vvm_f32m2(__riscv_vfmv_v_f_f32m2(0.0f, vl), x, rmask, vl);
+                        amax = __riscv_vfmax_vv_f32m2(amax, __riscv_vfabs_v_f32m2(x, vl), vl);
+                    }
+                    vfloat32m2_t rmax = rowmax8_s(amax, ixbc, vl);
+                    st32(w.a16mx, rmax, vl);
+                    _Float16 hsc[8];
+                    for (int q = 0; q < 8; q++) {
+                        float mx = w.a16mx[q * 8];
+                        _Float16 h = (_Float16)(mx > 1e-12f ? mx / 127.0f : 1.0f);
+                        if ((float)h <= 0.f) h = (_Float16)1.0f;
+                        hsc[q] = h;
+                        w.a16qinv[q] = 1.0f / (float)h;
+                    }
+                    vfloat32m2_t hvec = __riscv_vrgather_vv_f32m2(
+                        __riscv_vle32_v_f32m2(w.a16qinv, vl), rix, vl);
+                    for (int ds = 0; ds < 16; ds++) {
+                        vfloat32m2_t y = __riscv_vfmul_vv_f32m2(
+                            __riscv_vle32_v_f32m2(acc + ds * 64, vl), invv, vl);
+                        vfloat32m2_t x = __riscv_vfmul_vv_f32m2(y, hvec, vl);
+                        if (partial)
+                            x = __riscv_vmerge_vvm_f32m2(__riscv_vfmv_v_f_f32m2(0.0f, vl), x, rmask, vl);
+                        vint32m2_t qi = __riscv_vfcvt_x_f_v_i32m2(x, vl);
+                        qi = __riscv_vmax_vx_i32m2(qi, -127, vl);
+                        qi = __riscv_vmin_vx_i32m2(qi, 127, vl);
+                        vint16m1_t q16 = __riscv_vncvt_x_x_w_i16m1(qi, vl);
+                        vint8mf2_t q8 = __riscv_vncvt_x_x_w_i8mf2(q16, vl);
+                        __riscv_vse8_v_i8mf2(w.a16q + ds * 64, q8, vl);
+                    }
+                    {
+                        _Float16 *va = (_Float16 *)(gb + hh * 1152 + 1024);
+                        vfloat16m1_t hv = __riscv_vle16_v_f16m1(hsc, 8);
+                        vuint16m1_t six = __riscv_vle16_v_u16m1(g_scIx, vl);
+                        vfloat16m1_t sv = __riscv_vrgather_vv_f16m1(hv, six, vl);
+                        __riscv_vse16_v_f16m1(va, sv, vl);
+                    }
+                    for (int kb = 0; kb < 4; kb++)
+                        for (int sub = 0; sub < 2; sub++) {
+                            uint8_t *blk = w.a16blk;
+                            for (int r = 0; r < 4; r++)
+                                for (int k = 0; k < 4; k++)
+                                    memcpy(blk + r * 32 + k * 8,
+                                           w.a16q + (kb * 4 + k) * 64 + (sub * 4 + r) * 8, 8);
+                            a16_pack128(blk, gb + hh * 1152 + kb * 128 + sub * 64,
+                                        gb + hh * 1152 + 512 + kb * 128 + sub * 64);
+                        }
+                }
             }
         }
     }

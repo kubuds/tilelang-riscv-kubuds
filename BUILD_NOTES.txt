@@ -2361,3 +2361,68 @@ variant is the only lever left for the near-tie flips.
     Next: prefill attention pack_v (0.26 ms/layer) and copykv (0.32 ms/layer) are now the
       largest staging items after softmax 2.1; dense prefill f16 staging default stays 0;
       prefill attention softmax split (5.3 -> <2 ms/layer) still the structural open item.
+
+93. wave 63 (2026-12-18): prefill attention softmax exp2/lazy-max and direct A16 epilogue pack
+    (numeric-small softmax, bitwise epilogue).
+    Motivation (wave 62 hand-off): the prefill attention kernel measured 5.16 ms/layer at
+    N=1024 with a16=0 and 5.68 with the engine's a16=1 epilogue.  Ablations on the wave-62
+    kernel (bench/w39_main shape, N=1024, 10 reps, interleaved): replacing the vexp body with
+    one multiply saved 0.82 ms/layer, forcing need_scale=0 saved 0.35, dropping the P store
+    0.18, the mask 0.14, rowmax8_s 0.11, tmax 0.07; dropping the whole 8x j loop saved 1.02.
+    The A16 epilogue pack (f32 a16row write + a16_qpack16_128 re-read) cost 0.54 ms/layer on
+    top of the 0.52 ms O normalize.  So the exp chain and the O rescale were the two
+    remaining softmax costs after wave 49, and the per-row m1 A16 packing was the largest
+    epilogue item.
+    Change (a), riscv/prefill_attn_smt.cpp: new vexp2_m2 (degree-3 fit of 2^f on [-0.5,0.5]
+    with c0 = 1.0 exactly, max relative error 1.76e-4, below the f16 P rounding) and
+    TL_SC2 = (1/sqrt(128)) * log2(e) = 0.12751743 folds the score scale, the exp2 conversion
+    and the -mv subtraction into one vfmadd (z = fma(s, SC2, -mv)); the block-max tree runs on
+    the raw scores followed by one multiply by TL_SC2.  Online max updates are lazy: a row
+    raises its reference max only when a block max exceeds it by more than 8 log2 units.
+    Keeping the reference within 2^8 leaves softmax mathematically exact (P values scale up
+    by at most 256, still normal f16) while making the O rescale almost never fire; the avec
+    exp2 and lv multiply are skipped when no row updates, and p(0) = 1.0 exactly makes
+    exp2(0) exact on unchanged rows.  The unchanged-row path adds psum to lv directly.
+    Change (b), same file: the a.a16 epilogue packs A16 straight from the O accumulators
+    (layout [ds][row][8], 64-lane m2 vectors) instead of storing f32 rows to a16row and
+    re-reading them in a16_qpack16_128.  Per-row absmax is an elementwise max over ds plus
+    rowmax8_s; quant runs the same two multiplies as before (acc*invl then *1/h with scalar
+    h computed exactly as m16_qpack128), narrows to a 16x64 int8 scratch, copies 8-byte
+    chunks into the block layout and calls a16_pack128; scales are written with one f16
+    vrgather over a lane/8 index vector.  Rows >= nreal are masked to zero in the m2 path
+    (same bytes as the old zero fill).  An A16 dump at N=1024 is byte-identical to wave 62,
+    so this half stays bitwise.  Dead a16_qpack16_128 / a16_absmax128 / a16_quant128 and the
+    a16row / a16tmp fields are removed.
+    Correctness: attention kernel tests vs fp32 reference: N=128 rel 1.550e-4 -> 1.595e-4,
+    N=1024 1.744e-4 -> 1.813e-4, TCM 393216; smt2 N=256 bitwise_equal True rel 1.712e-4;
+    qsplit N=128 bitwise; qbs N=1024 DS1/DS7 bitwise.  O dump vs wave-62 kernel maxabs
+    1.7e-5 rel 9.1e-5.  Qwen3-0.6B prefill greedy 17 ids identical at N=128/256/512/1024/
+    445/130 (first ids 6551/6777/2613/311/3840/311), logits maxdiff 0.51-0.94 (the usual
+    int8 activation boundary flips downstream of the 9e-5 attention change).
+    DS-1.5B and DS-7B at N=128/1024: greedy 8 ids identical, logits maxdiff 0.32-0.53.
+    Dense qwen17 smoke output identical.
+    Timings (independent processes, warm; 3 alternating process pairs; loads 4.2-6.1):
+      Kernel probe N=1024 a16=1: wave 62 5.67-5.70 ms/layer (mean 5.73) -> 4.64-4.77
+        (mean 4.81-4.83), -17.7 percent; a16=0 5.17 -> 4.62 (-10.6 percent).
+      Qwen3-0.6B TTFT med (old -> new): N=128 86.2 -> 84.8, N=256 166.0 -> 163.8,
+        N=512 336.9 -> 328.6, N=1024 710.6 -> 693.6 ms (min 696.8 -> 681.7, -15.1 ms).
+        Attention phase: N=128 10.0 -> 7.9, 256 22.2 -> 18.1, 512 54.5 -> 45.5,
+        1024 154.6 -> 133.6 ms; qkv/ffn flat.
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed, llvm 5 files 18
+      passed; ds1b smoke N=128 411.4 ms; ds7b smoke N=128 1721.1 ms; qwen06 prefill N=1024
+      pass; dense qwen17 smoke prefill 303.1 ms, decode 46.74 ms/tok, output coherent.
+    Installed: libime2bridge.so <- w63 baff31a91095c3304544f4e814f5adba; libdense.so <- w63
+      a161601f340168846dd6bf3d96f37480; libds7b.so <- w63 95d52c64e693f11f87ae87fdef3bce40.
+      Rollbacks .pre-w63.so: libime2bridge d8cb95a7 (w62), libdense 1d00bba4 (w62), libds7b
+      efe77952 (w62).
+    Harness: /work/mahiru/tl-campaign/work/w63/ (gen_comb.py, prefill_attn_smt_new.cpp,
+      build_w63.sh, w63_verify.sh, w63_verify2.sh, timing_w63.sh, run_regress63.sh, logs);
+      probes in /tmp/w63 (w63_main.cpp, phase2_main.cpp, abl_*, s_*, e_direct, c_comb).
+    Next: phase probe after the change (a16=1, instrumented, 5.15 ms/layer): softmax 1.56
+      (was 2.13), qk 0.78, pv 0.78, packq 0.29, copykv 0.38, packk 0.17, packv 0.25,
+      epilogue 0.57 (normalize + direct pack).  Prefill attention is now 4.64 ms/layer
+      without phase timers; BN=128 would halve the per-block rowmax/alpha overhead (~0.2 ms/layer
+      estimated, numeric change), pack_v still scalar 0.25, and dense prefill f16 staging
+      stays default 0.  A tested-and-reverted item this wave: the m16_qpack128/m16_qpack_group
+      scale-replay loops in qwen_graph.cpp and prefill_m16.h (vrgather f16 replacement) were
+      bitwise identical (logits maxdiff 0.0) but timing-neutral, not kept.
