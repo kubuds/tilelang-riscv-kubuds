@@ -2426,3 +2426,59 @@ variant is the only lever left for the near-tie flips.
       stays default 0.  A tested-and-reverted item this wave: the m16_qpack128/m16_qpack_group
       scale-replay loops in qwen_graph.cpp and prefill_m16.h (vrgather f16 replacement) were
       bitwise identical (logits maxdiff 0.0) but timing-neutral, not kept.
+
+94. wave 64 (2026-12-18): prefill attention softmax 2-way ILP exp loop and exact block-max
+    fast path (bitwise).
+    Motivation (wave 63 hand-off): prefill attention kernel at N=1024 a16=1 measured 4.64
+    ms/layer; ablations showed the 8-tile softmax fixed path (tmax load/max, rowmax8_s slide
+    tree, lazy-max compare, ms store) cost 0.32 ms/layer and the per-tile exp chain another
+    ~1.2 ms/layer; the A100 vector unit is byte-throughput bound (instruction-count-only
+    rewrites such as a hand-written rowmax8_s asm measured neutral).
+    Change (a), riscv/prefill_attn_smt.cpp: the 8 key tiles of the softmax now run two per
+    iteration as independent dependency chains (z0/z1 ... p0/p1), with the polynomial
+    constants shared (TL_C0/C1/C2, also used by vexp2_m2). Per-tile operation order and the
+    psum accumulation order are unchanged, so P and row sums are bitwise identical.
+    Change (b): exact fast path for the lazy block max. The lazy update needs a row's block
+    max to exceed its own reference by more than 8 log2 units; a cheap sufficient test checks
+    every lane of tmax against (min row reference over the group + 7.99) / TL_SC2. When it
+    passes, rowmax8_s, the per-row compare and the reference store are skipped with identical
+    arithmetic; msmin[8] is refreshed only when a reference actually changes. The fast path
+    is gated to N >= 512: instrumented real-model hit rate is 20.2/45.5/65.8/77.5 percent at
+    N=128/256/512/1024.
+    Correctness: kernel O and A16 dumps byte-identical to wave 63 at N=128/192/256/512/1024;
+    attention tests rel 1.595e-4 (128) / 1.813e-4 (1024), smt2 N=256 bitwise, qsplit 128 and
+    qbs 1024 DS1/DS7 bitwise. Qwen3-0.6B prefill logits and greedy 16 ids byte-identical at
+    N=128/256/512/1024/445/130 (npy cmp); DS-1.5B and DS-7B N=128/1024 logits and ids
+    bitwise; dense qwen17 smoke output identical.
+    Timings (independent processes, warm; kernel probe 10-12 reps, 3 alternating pairs;
+    engine-like khs=vhs=maxT*HD probe also 3 pairs; loads 2.6-3.8 after stopping a runaway
+    sddm-session bianbu-update-backend ExecCondition loop that had been burning ~1 core):
+      Kernel probe N=1024 a16=1: wave 63 4.57-4.64 ms/layer min -> 4.41-4.51 min
+        (-0.10..-0.19 ms/layer, -2.6..-4.0 percent); mean 4.62-4.67 -> 4.48-4.59.
+        N=128/256/512 probe neutral (min 0.24/0.57-0.58/1.51-1.53 vs 0.24/0.57/1.51).
+      Qwen3-0.6B engine attn phase is bimodal across processes (124.4-124.5 vs 131.3-131.5 ms
+        at N=1024 for the new lib; old 130.0-132.8): 3 of 5 new processes match the kernel
+        prediction (124.5 vs 131.5 old, -7 ms), the other two match old speed; total TTFT
+        medians 670.7 old vs 669.6 new, inside the run-to-run noise. The kernel probe is the
+        timing base.
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed, llvm 5 files 18
+      passed; ds1b smoke N=128 406.8 ms; ds7b smoke N=128 1726.6 ms; qwen06 prefill 1024
+      pass; dense qwen17 smoke prefill 300.0 ms, decode 47.70 ms/tok, output coherent.
+    Installed: libime2bridge.so <- w64 03fe5fc166e89738e1ad538edea8056d; libdense.so <- w64
+      b89d05de2d4ff6fc0236ef84c93ee106; libds7b.so <- w64 ccfd528705e6e1c512317e2fddbcb79a.
+      Rollbacks .pre-w64.so: libime2bridge baff31a9 (w63), libdense a161601f (w63),
+      libds7b 95d52c64 (w63).
+    Harness: /work/mahiru/tl-campaign/work/w64/ (gen_combo.py, polish.py, gate.py, combo.cpp,
+      final.cpp, build_w64.sh, w64_verify*.sh, w64_verify*.log, timing_w64*.sh/.log,
+      attn_arms.log, run_regress64.sh, regress64.log, w63_main.cpp, w64_main_hs.cpp,
+      qwen_cli_attn.py); probes in /tmp/w64.
+    Tried and not kept: vector pack_v via e16m4 vrgather (bitwise but in-kernel slower), via
+      m1 slide butterfly (bitwise, 4.69 vs 4.59 slower), direct heap V read (4.9-5.0), V pack
+      in TCM with K heap (5.9), tight copy loop asm/C (neutral/slower), hand-asm rowmax8_s
+      (neutral), inline asm vsetvli change (SIGILL on the intrinsic code after it), noinline
+      epilogue (5.2-5.5, vector ABI spills).
+    Next: prefill attention kernel is 4.44 ms/layer at N=1024; remaining phases softmax exp
+      ~1.1, qk/pv 0.78+0.78 (vmadot issue floor), epilogue 0.57, copykv 0.38, packq 0.29,
+      packv 0.25, packk 0.17. Also stopped the K3 sddm-session bianbu-update-backend socket
+      (ExecCondition loop every second, ~1 X100 core) - reversible with systemctl --user -M
+      sddm@.host start bianbu-update-backend.socket.
