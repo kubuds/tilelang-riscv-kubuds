@@ -57,6 +57,7 @@ struct XSync {
 };
 static XSync g_xsync;
 static int g_decode_dual = 1;  // wave 55: dual-cluster decode default on
+static int g_localhead = 0;  // wave 61: per-worker local head stage (default off: numeric small change); env TL_DECODE_LOCALHEAD=1 / setter
 
 static inline void rmsnorm(const float * x, const float * w, float * y, int n, float eps) {
     float s = 0.0f;
@@ -344,6 +345,7 @@ extern "C" int qwen17_graph_fwd(void * const * ptrs, int pos, int maxT) {
     }
 
     if (const char * e = getenv("TL_DECODE_DUAL")) g_decode_dual = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_DECODE_LOCALHEAD")) g_localhead = atoi(e) ? 1 : 0;
     spert::Stream * st2 = (spert::Stream *)dense_prefill_stream2();
     if (g_decode_dual && st2) {
         g_xsync.reset();
@@ -487,16 +489,176 @@ extern "C" int qwen17_graph_fwd(void * const * ptrs, int pos, int maxT) {
                 a->logits[VOCAB] = (float)best;
             }
         };
-        auto f0 = st->launch(spert::Grid{4u}, dual_kernel, &a, g_qa, a_row, 0, &g_xsync);
-        auto f1 = st2->launch(spert::Grid{4u}, dual_kernel, &a, g_qa, a_row, 1, &g_xsync);
-        if (!f0.valid() || !f1.valid()) {
-            g_xsync.abort.store(1, std::memory_order_relaxed);
-            if (f0.valid()) f0.sync();
-            if (f1.valid()) f1.sync();
+        auto dual_kernel_new = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
+                              int side, XSync * xs) {
+            const uint32_t pid = ctx->program_id(0);
+            const int gw = side * 4 + (int)pid;
+            uint8_t * qai = qa + (size_t)gw * a_row;
+            auto tsplit = [&](int N, int & n0, int & n1) {
+                const int nt = N / 32;
+                const int t0 = (nt * 50 + 50) / 100;  // wave 56: 50/50 column split
+                int tbeg, tcnt;
+                if (side == 0) {
+                    const int per = (t0 + 3) / 4;
+                    tbeg = (int)pid * per;
+                    tcnt = std::min(per, std::max(0, t0 - tbeg));
+                } else {
+                    const int t1 = nt - t0;
+                    const int per = (t1 + 3) / 4;
+                    tbeg = t0 + (int)pid * per;
+                    tcnt = std::min(per, std::max(0, nt - tbeg));
+                }
+                if (tcnt < 0) tcnt = 0;
+                n0 = tbeg * 32;
+                n1 = (tbeg + tcnt) * 32;
+            };
+            auto gemv8 = [&](const void * w, const float * xin, float * y, int N, int K) {
+                (void)xin;
+                int n0, n1;
+                tsplit(N, n0, n1);
+                if (n1 <= n0) return;
+                const size_t g = (size_t)(K / 32) * 576;
+                const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
+                spacemit_kernels::ime2::gemm_kernel_i8i4(32, qai, b, nullptr, y + n0, 1,
+                                                         (size_t)(n1 - n0), K / 32, N);
+            };
+            for (int l = 0; l < NL; ++l) {
+                rmsnorm(a->x, a->an[l], g_xn[gw], HID, 1e-6f);
+                spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[gw], HID, qai);
+                gemv8(a->wq[l], g_xn[gw], g_q, NH * HD, HID);
+                gemv8(a->wk[l], g_xn[gw], g_k, NKV * HD, HID);
+                gemv8(a->wv[l], g_xn[gw], g_v, NKV * HD, HID);
+                {
+                    // wave 61: NKV=8 graphs: worker gw's qkv column slice is exactly
+                    // its own q heads (NH/8) and its own KV head, so the head stage
+                    // runs locally on all 8 workers and attention follows without a
+                    // cross-stream wait (two head-stage barriers removed).
+                    const int hb = (NH * gw) / 8;
+                    const int he = (NH * (gw + 1)) / 8;
+                    for (int h = hb; h < he; ++h) {
+                        rmsnorm(g_q + h * HD, a->qn[l], g_q + h * HD, HD, 1e-6f);
+                        rope(g_q + h * HD, HD, a->pos, a->cosT, a->sinT);
+                    }
+                    const int kvh = gw;
+                    rmsnorm(g_k + kvh * HD, a->kn[l], g_k + kvh * HD, HD, 1e-6f);
+                    rope(g_k + kvh * HD, HD, a->pos, a->cosT, a->sinT);
+#ifndef TL_KV16_DROP32
+                    memcpy(a->KC + (((size_t)l * NKV + kvh) * a->maxT + a->pos) * HD, g_k + kvh * HD, HD * sizeof(float));
+                    memcpy(a->VC + (((size_t)l * NKV + kvh) * a->maxT + a->pos) * HD, g_v + kvh * HD, HD * sizeof(float));
+#endif
+#ifndef TL_KV16_OFF
+                    f32_to_f16_v(a->KC16 + (((size_t)l * NKV + kvh) * a->maxT + a->pos) * HD, g_k + kvh * HD, HD);
+                    f32_to_f16_v(a->VC16 + (((size_t)l * NKV + kvh) * a->maxT + a->pos) * HD, g_v + kvh * HD, HD);
+#endif
+                }
+                const size_t vla = __riscv_vsetvl_e32m4((size_t)HD);
+#ifndef TL_KV16_OFF
+                const size_t vlkv = __riscv_vsetvl_e16m2((size_t)HD);
+#else
+                const size_t vlkv = vla;
+#endif
+                {
+                    // wave 55: balanced contiguous q-head range per worker.
+                    const int nkvg = NH / NKV;
+                    const int hbeg = (NH * gw) / 8;
+                    const int hend = (NH * (gw + 1)) / 8;
+                    for (int h = hbeg; h < hend; ) {
+                        const int kvh = h / nkvg;
+                        const int lim = std::min(hend, (kvh + 1) * nkvg);
+                        const TL_DECODE_KV_T * kbase;
+                        const TL_DECODE_KV_T * vbase;
+#ifndef TL_KV16_OFF
+                        kbase = a->KC16 + ((size_t)l * NKV + kvh) * a->maxT * HD;
+                        vbase = a->VC16 + ((size_t)l * NKV + kvh) * a->maxT * HD;
+#else
+                        kbase = a->KC + ((size_t)l * NKV + kvh) * a->maxT * HD;
+                        vbase = a->VC + ((size_t)l * NKV + kvh) * a->maxT * HD;
+#endif
+                        if (h + 1 < lim) {
+                            float * sc0 = g_sc[gw];
+                            float * sc1 = g_sc[gw] + a->maxT;
+                            decode_attn_pair(g_q, h, h + 1, kbase, vbase, g_att,
+                                             sc0, sc1, a->pos, vla, vlkv);
+                            h += 2;
+                        } else {
+                            decode_attn_one(g_q, h, kbase, vbase, g_att,
+                                            g_sc[gw], a->pos, vla, vlkv);
+                            h += 1;
+                        }
+                    }
+                }
+                if (!xs->wait(8)) return;
+                spacemit_kernels::rvv::quantize_a_row_i8(32, g_att, NH * HD, qai);
+                {
+                    int n0, n1;
+                    tsplit(HID, n0, n1);
+                    if (n1 > n0) {
+                        gemv8(a->wo[l], g_att, g_o, HID, NH * HD);
+                        for (int i = n0; i < n1; ++i) a->x[i] += g_o[i];
+                    }
+                }
+                if (!xs->wait(8)) return;
+                rmsnorm(a->x, a->fn[l], g_xn[gw], HID, 1e-6f);
+                spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[gw], HID, qai);
+                gemv8(a->wg[l], g_xn[gw], g_g, FF, HID);
+                gemv8(a->wu[l], g_xn[gw], g_u, FF, HID);
+                {
+                    int n0, n1;
+                    tsplit(FF, n0, n1);
+                    if (n1 > n0)
+                        for (int i = n0; i < n1; ++i)
+                            g_g[i] = (g_g[i] / (1.0f + expf(-g_g[i]))) * g_u[i];
+                }
+                if (!xs->wait(8)) return;
+                spacemit_kernels::rvv::quantize_a_row_i8(32, g_g, FF, qai);
+                {
+                    int n0, n1;
+                    tsplit(HID, n0, n1);
+                    if (n1 > n0) {
+                        gemv8(a->wd[l], g_g, g_d, HID, FF);
+                        for (int i = n0; i < n1; ++i) a->x[i] += g_d[i];
+                    }
+                }
+                if (!xs->wait(8)) return;
+            }
+            rmsnorm(a->x, a->nf, g_xn[gw], HID, 1e-6f);
+            spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[gw], HID, qai);
+            gemv8(a->lm, g_xn[gw], a->logits, VOCAB, HID);
+            if (!xs->wait(8)) return;
+            if (gw == 0) {
+                int best = tlrv::argmax_f32(a->logits, VOCAB);
+                a->logits[VOCAB] = (float)best;
+            }
+        };
+        // wave 61: two separately compiled kernels so the lh=0 arm keeps the
+        // wave-54/55 codegen bit for bit; lh=1 runs the per-worker head stage.
+        if (g_localhead) {
+            auto f0 = st->launch(spert::Grid{4u}, dual_kernel_new, &a, g_qa, a_row, 0, &g_xsync);
+            auto f1 = st2->launch(spert::Grid{4u}, dual_kernel_new, &a, g_qa, a_row, 1, &g_xsync);
+            if (!f0.valid() || !f1.valid()) {
+                g_xsync.abort.store(1, std::memory_order_relaxed);
+                if (f0.valid()) f0.sync();
+                if (f1.valid()) f1.sync();
+            } else {
+                f0.sync();
+                f1.sync();
+                return 0;
+            }
         } else {
-            f0.sync();
-            f1.sync();
-            return 0;
+            auto f0 = st->launch(spert::Grid{4u}, dual_kernel, &a, g_qa, a_row, 0, &g_xsync);
+            auto f1 = st2->launch(spert::Grid{4u}, dual_kernel, &a, g_qa, a_row, 1, &g_xsync);
+            if (!f0.valid() || !f1.valid()) {
+                // A stream failed to admit: stop the running tiles at their first
+                // barrier (before any KV/x mutation) and fall through to the
+                // single-stream path below.
+                g_xsync.abort.store(1, std::memory_order_relaxed);
+                if (f0.valid()) f0.sync();
+                if (f1.valid()) f1.sync();
+            } else {
+                f0.sync();
+                f1.sync();
+                return 0;
+            }
         }
     }
     auto fut = st->launch(
@@ -625,3 +787,5 @@ extern "C" int qwen17_graph_fwd(void * const * ptrs, int pos, int maxT) {
 
 extern "C" void qwen17_decode_set_dual(int m) { qg17::g_decode_dual = m ? 1 : 0; }
 extern "C" int qwen17_decode_get_dual() { return qg17::g_decode_dual; }
+extern "C" void qwen17_decode_set_localhead(int m) { qg17::g_localhead = m ? 1 : 0; }
+extern "C" int qwen17_decode_get_localhead() { return qg17::g_localhead; }
