@@ -114,6 +114,19 @@ static inline void f32_to_f16_v(_Float16 * __restrict d, const float * __restric
     }
 }
 
+// wave 60: x[i] += (float)y[i] for an f16 o_proj/down GEMM staging row.  Same
+// helper as wave 59 in qwen_graph.cpp; shared by the DS/dense prefill clones.
+static inline void residual_add_f16_v(float * __restrict x, const _Float16 * __restrict y, int n) {
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t xv = __riscv_vle32_v_f32m4(x + i, vl);
+        vfloat32m4_t yv = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y + i, vl), vl);
+        __riscv_vse32_v_f32m4(x + i, __riscv_vfadd_vv_f32m4(xv, yv, vl), vl);
+        i += (int)vl;
+    }
+}
+
 
 // wave 51: single-pass per-head Qwen2 bias + rope + fp16/fp32 store.  The
 // element ops and the rope vsetvl e32m2 chunking are identical to

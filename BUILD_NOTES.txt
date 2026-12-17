@@ -2196,3 +2196,54 @@ variant is the only lever left for the near-tie flips.
     Next: dense / DS prefill o_proj/down f16 staging has the same lever; decode
       per-worker local head stage + drop two cross-stream waits on the five NH/NKV=8
       graphs (bitwise, ~-0.25 ms/0.6B token).
+90. wave 60 (2026-12-17): DS-1.5B / DS-7B / dense prefill o_proj/down GEMM outputs staged as f16
+    (numeric change: o_proj/down GEMM results rounded to f16 before the residual add; wave 59's
+    helper ported to the other three prefill engines).
+    Motivation (wave 59 hand-off): the DS/dense prefill engines still staged o_proj/down in
+    f32 [16][HID] and ran the scalar residual add; only qwen_graph had the wave-59 f16 staging.
+    Change: riscv/prefill_m16.h gains residual_add_f16_v (same RVV helper as wave 59 in
+    qwen_graph.cpp: e32m4 load x, vle16m2 y -> vfwcvt.f.f.v -> f32m4, vfadd, vse32).
+    ds1b_prefill.cpp / ds7b_prefill.cpp add static per-worker g_o16/g_d16 [8][16*HID],
+    gemm16_slice16 (m16_gemm_x16, ldc=N) and the knob g_of16 (TL_PREFILL_OF16, set_of16/get_of16),
+    default 1; dense_prefill.cpp adds runtime-sized g_o16/g_d16 (need_buf), the same
+    gemm16_slice16 and knob, default 0 (mixed result below).  Block mode only; column/col2 paths
+    and of16=0 keep the f32 staging bitwise.
+    Fallback bitwise (new lib of16=0 vs wave-58 qf16=1 saved logits npy md5): DS-1.5B
+    N=128/256/512/1024 fb3ba7dc/a5e9406a/0af4bb5f/5d0cd1f0; DS-7B 128/512/1024 183e7be3/
+    f112fad4/10eb36cd; dense q17/q4/q8/q25/llama c1ba54a3/d07ee13f/767991e2/041f2ff1/ad0a51eb
+    (all identical).
+    of16=1 vs 0 (same process, interleaved arms, 3-5 reps): step0 logits maxdiff DS-1.5B
+    0.467/0.312/0.315/0.328; DS-7B 0.656/0.292/0.582; dense qwen17 0.494, qwen4 0.530, qwen8
+    0.416, qwen25_3b 0.553, llama3b 0.210.  Greedy ids identical between arms everywhere:
+    DS-1.5B 16 ids md5 aeb76e05/252ab6a6/0d8343de/75bb6ab6; DS-7B 16 ids 481693a5/0d8343de/
+    75bb6ab6 at 128/512/1024; dense 16 ids 1b395d53 (qwen17/4/8/qwen25) and 32bbfee4 (llama);
+    repeats deterministic (md5 assert).  Short prompts N=8/32/64 (column/col2) of16 arms
+    maxdiff 0.0.
+    Timings (warm, tlrun, same-process alternating arms, min/med ms):
+      DS-1.5B 5-rep (load 6.2-8.6): N=128 199.6/200.4 -> 198.8/199.2 (-0.4/-0.6%), 256
+        390.2/390.6 -> 389.0/389.2, 512 775.7/776.7 -> 772.8/773.4, 1024 1597.9/1601.0 ->
+        1589.4/1595.9 (-0.5/-0.3%); 3-rep run agrees (200.4/200.9 -> 199.0/199.6, 1582.6/
+        1586.7 -> 1578.3/1581.1).
+      DS-7B 5-rep (load 6.2-10.8): N=128 800.1/801.7 -> 798.0/799.8, 512 3174.6/3181.6 ->
+        3156.0/3168.6 (-0.4..-0.6%), 1024 6860.1/6949.9 -> 6593.8/6662.1 (-1.3..-4%, load
+        drift; 3-rep run 7495.9/7531.5 -> 7217.3/7436.0 same direction).
+      Dense N=445 (llama 457), 5-rep: qwen17 869.1/870.0 -> 872.8/873.3 (7-rep rerun
+        862.1/863.2 -> 860.9/862.9, neutral), qwen4 1917.7/1918.5 -> 1906.6/1908.2 (-0.6%),
+        qwen8 3496.3/3499.6 -> 3550.2/3555.9 (7-rep rerun 3517.3/3534.1 -> 3526.0/3556.4,
+        +0.3..+0.6% slower), qwen25_3b 1523.2/1525.7 -> 1508.1/1510.7 (-1.0%), llama3b
+        1562.2/1565.7 -> 1547.6/1549.5 (-0.9%).  Mixed: dense o_proj/down stays f32 by
+        default (g_of16=0); knob available per model.
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed, llvm 5 files 18
+      passed; attn engine N=128 rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393216; smt2 N=256
+      bitwise rel 1.654e-04; qsplit N=128 bitwise; qbs N=1024 DS1/DS7 bitwise; ds1b smoke
+      N=128 405.8 ms; qwen06 prefill N=1024 pass (qkv gemm 110, ffn o 53 res 8 down 76);
+      dense qwen17 smoke prefill 291.3 ms, decode 47.02 ms/tok, output coherent.
+    Installed: libime2bridge.so <- w60 4da00b931b941e1c6c346df4c0171425; libds7b.so <- w60
+      cddf81b0bc2d49270adcf99fec7b9aab; libdense.so <- w60 56c1aaffc1857aed8442c025237eba06.
+      Rollbacks .pre-w60.so: libime2bridge 2577446a (w59), libds7b ee698cd1 (w58), libdense
+      70e53f7b (w58).
+    Harness: /work/mahiru/tl-campaign/work/w60/ (patch_w60.py, logs, *.npy); in tree
+      bench/w60_prefill_of16_ds_ab.py, bench/w60_prefill_of16_dense_ab.py.
+    Next: decode per-worker local head stage + drop the two cross-stream waits on the five
+      NH/NKV=8 graphs (bitwise, ~-0.25 ms/0.6B token); prefill attention softmax split on K3
+      (7.2 -> <2 ms/layer still open).

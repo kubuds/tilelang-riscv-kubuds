@@ -107,6 +107,7 @@ alignas(64) static float g_xn[8][HID];
 alignas(64) static float g_xs[8][16][HID];
 alignas(64) static float g_q4[8][16 * NH * HD], g_k4[8][16 * NKV * HD], g_v4[8][16 * NKV * HD];
 alignas(64) static float g_o4[8][16 * HID], g_d4[8][16 * HID];
+alignas(64) static _Float16 g_o16[8][16 * HID], g_d16[8][16 * HID]; // wave 60: f16 o_proj/down staging
 alignas(64) static float g_g4[8][16 * FF], g_u4[8][16 * FF];
 alignas(64) static float g_at4[8][16 * NH * HD];
 static uint8_t * g_qa = nullptr;
@@ -132,6 +133,7 @@ static int g_attn_qbs_used = 1;
 static int g_siluf = 0;            // wave 29: 1 = fused silu + A16 pack in block mode (measured neutral on 1.5B, slower on 7B; default off)
 static int g_hfuse = 1;            // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
 static int g_qf16 = 1;             // wave 58: 1 = per-head f16 QKV GEMM direct into head-major homes (block mode)
+static int g_of16 = 1;             // wave 60: 1 = f16 o_proj/down staging (block mode, f16 GEMM epilogue + RVV residual add)
 // q workers per KV head: fill the worker slots. nkvg need not divide qs
 // (wave 24: nkvg=7, qs=2 -> 4+3 q heads per KV head, all 8 slots busy).
 static int pick_attn_qs(int workers, int nkvh, int nkvg) {
@@ -191,6 +193,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_ATTN_QBS")) g_attn_qbs = atoi(e);
     if (const char * e = getenv("TL_PREFILL_HFUSE")) g_hfuse = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_QF16")) g_qf16 = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_OF16")) g_of16 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_COL2")) g_col2 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_OA16")) g_oa16 = atoi(e) ? 1 : 0;
     const int npad = (n + 63) & ~63;
@@ -527,6 +530,16 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
                 m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
+            auto gemm16_slice16 = [&](const void * w, const uint8_t * a16, _Float16 * y, int N, int K) {
+                int per = blk ? N : (N + 3) / 4;
+                int n0 = blk ? 0 : (int)pid * per;
+                int n1 = std::min(N, n0 + per);
+                if (n0 >= n1) return;
+                const size_t g = (size_t)(K / 32) * 576;
+                const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
+                m16_gemm_x16(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
+            };
+            const bool of16 = blk && g_of16;
             const int per_o = blk ? HID : (HID + 3) / 4, o0 = blk ? 0 : (int)pid * per_o;
             const int o1 = blk ? HID : std::min((int)HID, o0 + per_o);
             const int per_f = blk ? FF : (FF + 3) / 4, f0 = blk ? 0 : (int)pid * per_f;
@@ -556,14 +569,21 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
                 double t0 = now_ms();
                 uint8_t * a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
-                gemm16_slice(Bp(a->wo[l], l, 3), a16, g_o4[si], HID, NH * HD);
+                if (of16)
+                    gemm16_slice16(Bp(a->wo[l], l, 3), a16, g_o16[si], HID, NH * HD);
+                else
+                    gemm16_slice(Bp(a->wo[l], l, 3), a16, g_o4[si], HID, NH * HD);
                 double t1 = now_ms();
                 if (wid == 0) g_fb[0] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                for (int mi = 0; mi < m; ++mi)
-                    for (int j = o0; j < o1; ++j)
-                        xb[(size_t)(i0 + mi) * HID + j] += g_o4[si][(size_t)mi * HID + j];
+                if (of16)
+                    for (int mi = 0; mi < m; ++mi)
+                        residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_o16[si] + (size_t)mi * HID, HID);
+                else
+                    for (int mi = 0; mi < m; ++mi)
+                        for (int j = o0; j < o1; ++j)
+                            xb[(size_t)(i0 + mi) * HID + j] += g_o4[si][(size_t)mi * HID + j];
                 t1 = now_ms();
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
@@ -604,14 +624,21 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_fb[6] += t1 - t0;
                 t0 = now_ms();
                 if (!siluf) quantize_pack16(g_g4[si], FF, nullptr, a16p);
-                gemm16_slice(Bp(a->wd[l], l, 6), a16p, g_d4[si], HID, FF);
+                if (of16)
+                    gemm16_slice16(Bp(a->wd[l], l, 6), a16p, g_d16[si], HID, FF);
+                else
+                    gemm16_slice(Bp(a->wd[l], l, 6), a16p, g_d4[si], HID, FF);
                 t1 = now_ms();
                 if (wid == 0) g_fb[5] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                for (int mi = 0; mi < m; ++mi)
-                    for (int j = o0; j < o1; ++j)
-                        xb[(size_t)(i0 + mi) * HID + j] += g_d4[si][(size_t)mi * HID + j];
+                if (of16)
+                    for (int mi = 0; mi < m; ++mi)
+                        residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_d16[si] + (size_t)mi * HID, HID);
+                else
+                    for (int mi = 0; mi < m; ++mi)
+                        for (int j = o0; j < o1; ++j)
+                            xb[(size_t)(i0 + mi) * HID + j] += g_d4[si][(size_t)mi * HID + j];
                 t1 = now_ms();
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
@@ -695,6 +722,8 @@ extern "C" void ds7b_prefill_set_hfuse(int m) { ds7::g_hfuse = m ? 1 : 0; }
 extern "C" void ds7b_prefill_set_qf16(int m) { ds7::g_qf16 = m ? 1 : 0; }
 extern "C" int ds7b_prefill_get_qf16() { return ds7::g_qf16; }
 extern "C" int ds7b_prefill_get_hfuse() { return ds7::g_hfuse; }
+extern "C" void ds7b_prefill_set_of16(int m) { ds7::g_of16 = m ? 1 : 0; }
+extern "C" int ds7b_prefill_get_of16() { return ds7::g_of16; }
 extern "C" int ds7b_prefill_get_siluf() { return ds7::g_siluf; }
 extern "C" int ds7b_prefill_get_attn_qs() { return ds7::g_attn_qs_used; }
 extern "C" int ds7b_prefill_get_blk() { return ds7::g_blk; }

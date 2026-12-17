@@ -134,6 +134,7 @@ static float * g_xn = nullptr;
 static float * g_xs = nullptr;
 static float * g_q4 = nullptr, * g_k4 = nullptr, * g_v4 = nullptr;
 static float * g_o4 = nullptr, * g_d4 = nullptr;
+static _Float16 * g_o16 = nullptr, * g_d16 = nullptr;  // wave 60: f16 o_proj/down staging
 static float * g_g4 = nullptr, * g_u4 = nullptr;
 static float * g_at4 = nullptr;
 static float * g_pa = nullptr;
@@ -146,6 +147,7 @@ static uint8_t * g_qa = nullptr;
 static size_t g_qa_bytes = 0;
 static size_t g_cap_xn = 0, g_cap_xs = 0, g_cap_q4 = 0, g_cap_k4 = 0, g_cap_v4 = 0;
 static size_t g_cap_o4 = 0, g_cap_d4 = 0, g_cap_g4 = 0, g_cap_u4 = 0, g_cap_at4 = 0;
+static size_t g_cap_o16 = 0, g_cap_d16 = 0;
 static size_t g_cap_pa = 0, g_cap_qh = 0, g_cap_kh = 0, g_cap_vh = 0;
 
 static int g_hid = -1, g_nh = -1, g_nkv = -1, g_ff = -1, g_nl = -1, g_vocab = -1;
@@ -156,6 +158,7 @@ static int g_attn_qs = -1;
 static int g_attn_qs_used = 1;
 static int g_hfuse = 1;   // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
 static int g_qf16 = 1;      // wave 58: 1 = per-head f16 QKV GEMM direct into head-major homes (block mode)
+static int g_of16 = 0;      // wave 60: 1 = f16 o_proj/down staging (block mode, f16 GEMM epilogue + RVV residual add); default off: dense A/B mixed (-1.0..+1.6%)
 static double g_attn_ms = 0.0, g_total_ms = 0.0, g_qkv_ms = 0.0, g_ffn_ms = 0.0;
 static double g_fb[8] = {0};
 static double g_qb[8] = {0};
@@ -258,6 +261,8 @@ extern "C" void dense_prefill_set_hfuse(int m) { dpf::g_hfuse = m ? 1 : 0; }
 extern "C" void dense_prefill_set_qf16(int m) { dpf::g_qf16 = m ? 1 : 0; }
 extern "C" int dense_prefill_get_qf16() { return dpf::g_qf16; }
 extern "C" int dense_prefill_get_hfuse() { return dpf::g_hfuse; }
+extern "C" void dense_prefill_set_of16(int m) { dpf::g_of16 = m ? 1 : 0; }
+extern "C" int dense_prefill_get_of16() { return dpf::g_of16; }
 extern "C" int dense_prefill_get_attn_qs() { return dpf::g_attn_qs_used; }
 extern "C" int dense_prefill_get_blk() { return dpf::g_blk; }
 extern "C" void dense_prefill_get_times(double * attn_ms, double * total_ms) {
@@ -334,6 +339,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     if (const char * e = getenv("TL_PREFILL_XOR")) g_xor_want = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_HFUSE")) g_hfuse = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_QF16")) g_qf16 = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_OF16")) g_of16 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_COL2")) g_col2 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_OA16")) g_oa16 = atoi(e) ? 1 : 0;
     if (g_xor_want && ensure_xor(a) != 0 && !g_xor_built) {
@@ -348,6 +354,8 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     need_buf(g_v4, g_cap_v4, (size_t)8 * 16 * nkv * hd);
     need_buf(g_o4, g_cap_o4, (size_t)8 * 16 * hid);
     need_buf(g_d4, g_cap_d4, (size_t)8 * 16 * hid);
+    need_buf(g_o16, g_cap_o16, (size_t)8 * 16 * hid);
+    need_buf(g_d16, g_cap_d16, (size_t)8 * 16 * hid);
     need_buf(g_g4, g_cap_g4, (size_t)8 * 16 * ff);
     need_buf(g_u4, g_cap_u4, (size_t)8 * 16 * ff);
     need_buf(g_at4, g_cap_at4, (size_t)8 * 16 * nh * hd);
@@ -653,6 +661,16 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
                 m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
+            auto gemm16_slice16 = [&](const void * w, const uint8_t * a16, _Float16 * y, int N, int K) {
+                int per = blk ? N : (N + 3) / 4;
+                int n0 = blk ? 0 : (int)pid * per;
+                int n1 = std::min(N, n0 + per);
+                if (n0 >= n1) return;
+                const size_t g = (size_t)(K / 32) * 576;
+                const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
+                m16_gemm_x16(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
+            };
+            const bool of16 = blk && g_of16;
             const int per_o = blk ? hid : (hid + 3) / 4, o0 = blk ? 0 : (int)pid * per_o;
             const int o1 = blk ? hid : std::min(hid, o0 + per_o);
             const int per_f = blk ? ff : (ff + 3) / 4, f0 = blk ? 0 : (int)pid * per_f;
@@ -682,16 +700,25 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 }
                 float * o4 = g_o4 + (size_t)si * 16 * hid;
                 float * d4 = g_d4 + (size_t)si * 16 * hid;
+                _Float16 * o16 = g_o16 + (size_t)si * 16 * hid;
+                _Float16 * d16 = g_d16 + (size_t)si * 16 * hid;
                 double t0 = now_ms();
                 uint8_t * a16 = pick_a16(ctx, wid, (size_t)(ff / 128) * 2304);
-                gemm16_slice(Bp(a->wo[l], l, 3), a16, o4, hid, nh * hd);
+                if (of16)
+                    gemm16_slice16(Bp(a->wo[l], l, 3), a16, o16, hid, nh * hd);
+                else
+                    gemm16_slice(Bp(a->wo[l], l, 3), a16, o4, hid, nh * hd);
                 double t1 = now_ms();
                 if (wid == 0) g_fb[0] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                for (int mi = 0; mi < m; ++mi)
-                    for (int j = o0; j < o1; ++j)
-                        xb[(size_t)(i0 + mi) * hid + j] += o4[(size_t)mi * hid + j];
+                if (of16)
+                    for (int mi = 0; mi < m; ++mi)
+                        residual_add_f16_v(xb + (size_t)(i0 + mi) * hid, o16 + (size_t)mi * hid, hid);
+                else
+                    for (int mi = 0; mi < m; ++mi)
+                        for (int j = o0; j < o1; ++j)
+                            xb[(size_t)(i0 + mi) * hid + j] += o4[(size_t)mi * hid + j];
                 t1 = now_ms();
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
@@ -728,14 +755,21 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 if (wid == 0) g_fb[6] += t1 - t0;
                 t0 = now_ms();
                 quantize_pack16(g4, ff, nullptr, a16p);
-                gemm16_slice(Bp(a->wd[l], l, 6), a16p, d4, hid, ff);
+                if (of16)
+                    gemm16_slice16(Bp(a->wd[l], l, 6), a16p, d16, hid, ff);
+                else
+                    gemm16_slice(Bp(a->wd[l], l, 6), a16p, d4, hid, ff);
                 t1 = now_ms();
                 if (wid == 0) g_fb[5] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                for (int mi = 0; mi < m; ++mi)
-                    for (int j = o0; j < o1; ++j)
-                        xb[(size_t)(i0 + mi) * hid + j] += d4[(size_t)mi * hid + j];
+                if (of16)
+                    for (int mi = 0; mi < m; ++mi)
+                        residual_add_f16_v(xb + (size_t)(i0 + mi) * hid, d16 + (size_t)mi * hid, hid);
+                else
+                    for (int mi = 0; mi < m; ++mi)
+                        for (int j = o0; j < o1; ++j)
+                            xb[(size_t)(i0 + mi) * hid + j] += d4[(size_t)mi * hid + j];
                 t1 = now_ms();
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
