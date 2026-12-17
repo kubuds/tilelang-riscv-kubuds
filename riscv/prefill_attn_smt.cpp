@@ -464,16 +464,25 @@ static void pack_q64_e(const f16 *Q, int N, int h, int q0, f16 *qp) {
 // wave 43: hs is the element stride between KV heads (N*HD for the dense
 // prefill buffers, maxT*HD when reading the decode fp16 mirror in place).
 static void pack_k_e(const f16 *K, int N, long hs, int kh, f16 *kp) {
+    // wave 62: row-outer loads (two 64-half vector loads per row, 8-half
+    // chunks written with vslidedown) instead of 16-byte strided loads per
+    // (kk, row); same bytes in the same layout (O bitwise equal).
     const int nkt = N / 8;
-    size_t vl8 = __riscv_vsetvl_e16m1(8);
+    const size_t vl64 = __riscv_vsetvl_e16m1(64);
     for (int kt = 0; kt < nkt; kt++)
-        for (int kk = 0; kk < 16; kk++)
-            for (int r = 0; r < 8; r++) {
-                const f16 *src = K + (size_t)kh * (size_t)hs
-                    + (size_t)(kt * 8 + r) * HD + kk * 8;
-                __riscv_vse16_v_f16m1(kp + ((size_t)kk * nkt + kt) * 64 + r * 8,
-                                      __riscv_vle16_v_f16m1(src, vl8), vl8);
+        for (int r = 0; r < 8; r++) {
+            const f16 *row = K + (size_t)kh * (size_t)hs
+                + (size_t)(kt * 8 + r) * HD;
+            vfloat16m1_t va = __riscv_vle16_v_f16m1(row, vl64);
+            vfloat16m1_t vb = __riscv_vle16_v_f16m1(row + 64, vl64);
+            for (int k = 0; k < 8; k++) {
+                size_t vl8 = __riscv_vsetvl_e16m1(8);
+                __riscv_vse16_v_f16m1(kp + ((size_t)k * nkt + kt) * 64 + r * 8,
+                    __riscv_vslidedown_vx_f16m1(va, (size_t)(k * 8), vl64), vl8);
+                __riscv_vse16_v_f16m1(kp + ((size_t)(8 + k) * nkt + kt) * 64 + r * 8,
+                    __riscv_vslidedown_vx_f16m1(vb, (size_t)(k * 8), vl64), vl8);
             }
+        }
 }
 
 // Scalar 8x8 transpose: an 8-element strided vector load costs about 145 ns on

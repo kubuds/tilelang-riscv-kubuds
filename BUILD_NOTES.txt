@@ -2299,3 +2299,65 @@ variant is the only lever left for the near-tie flips.
     Next: qwen06/qwen17 local head stage is numeric-small-change (1 ulp); a scalar-exact
       rmsnorm or a 4-head-style codegen match would make it bitwise and defaultable.  Prefill
       attention softmax split (7.2 -> <2 ms/layer) is still the larger open item.
+
+92. wave 62 (2026-12-17): Qwen3-0.6B/Qwen3-1.7B local head stage made bitwise and enabled by
+    default; row-outer pack_k in the shared SMT prefill attention (both bitwise).
+    Motivation (wave 61 hand-off): the per-worker local head stage was default-on only on
+    qwen4/qwen8/llama3b; qwen06/qwen17 stayed default 0 because the new call site
+    (for h = hb..he) compiled the GCC inlined rmsnorm/rope with different arithmetic than the
+    wave-54/60 stream-0 loop shape (1-ulp q/k drift, logits maxdiff ~0.28).  Wave 38 also left
+    pack_k (0.38 ms/layer at N=1024) doing one 16-byte strided load per (kk, row).
+    Change (a): riscv/qwen_graph.cpp and riscv/qwen17_graph.cpp add rope_w62, rmsnorm_w62_q
+    and rmsnorm_w62_k and call them only in dual_kernel_new; g_localhead default 1 on both
+    graphs (TL_DECODE_LOCALHEAD=0 keeps the old arm).  Rule recovery: probe builds that put
+    dump calls in the old kernel perturbed its GCC codegen (old probe differed from the
+    installed wheel at pos >= 1), so the arithmetic was matched against unperturbed state:
+    layer-0 KC is written after rope, giving exact K post-norm+rope bits for 8 KV heads x 16
+    positions; brute force over 24 chunk permutations x 3 output associations x 9 rope FMA
+    variants gave one rule, then the q head rule over 24 perms x per-chunk association
+    masks (81) against full-model logits.  Old-path arithmetic: sum =
+    ((c1^2 + c0^2) + c2^2) + c3^2 (32-lane e32m8 vfmul + 3 vfmacc), vfredusum, r = 1/sqrt(
+    fma(sum, 1/128, 1e-6)); q output chunks 0-2 use (x*r)*w and chunk 3 uses (r*w)*x; k
+    output uses (x*r)*w for every chunk; rope out0 = fma(a, c, -rnd(b*s)), out1 =
+    fma(b, c, rnd(a*s)).  Matches both graphs at HD=128.
+    Change (b): riscv/prefill_attn_smt.cpp pack_k_e now loads each K row with two 64-half
+    vector loads and emits the 16 8-half chunks with vslidedown instead of 16-byte strided
+    loads; byte-identical layout.
+    Correctness: logits md5 bitwise identical old wave-61 lib (lh0) vs new default (lh1)
+    with 8 greedy decode steps, independent processes: qwen06 N=128/512/1024 (681032ef /
+    c73c2f96 / b8bc8c94), qwen17 N=128/512/1024 (677eeb55 / 9aa1db41 / 958fa7e3); new lib
+    lh0 also equals wave 61 at N=128 (681032ef).  32-step timing runs: qwen06 N=128/1024
+    1f42f197/a249d6ac, qwen17 ad4f9c8c/fe1ddb57, all four arms (old lh0, new lh1, both
+    orders) identical md5 and ids.  qwen06 prefill logits N=1024 bitwise equal to wave 61
+    (md5 3fcc04c8, maxdiff 0.0).  Kernel O dump (bench/w39_main.cpp, N=1024, 8 reps):
+    pack_k variant byte-identical to base and repeat.
+    Timings (independent processes, warm; load 3.2-4.1):
+      Kernel probe (two 4-core streams, N=1024, 12 reps, base/packk twice in opposite
+      order): base 5.36/5.35 ms/layer min (mean 5.42) -> packk 5.16/5.17 min (mean
+      5.20/5.22), -3.7..-3.9 percent.
+      Qwen3-0.6B prefill TTFT (qwen_prefill_cli --new-only --repeat 2, two process pairs
+      alternating, medians): N=128 86.3 -> 85.1 ms (-1.4%), N=256 166.5 -> 165.1 (-0.9%),
+      N=512 333.8 -> 332.0 (-0.5%), N=1024 709.9 -> 701.8 (-1.1%); N=1024 min 704.9 ->
+      696.6 ms.
+      Decode ms/token (w61_decode_ab.py, 2 rounds alternating, steps=32, medians):
+        qwen06 N=128 17.230/17.149 -> 17.172/17.064; N=1024 22.212/22.227 -> 22.068/22.200;
+        qwen17 N=128 47.146/47.202 -> 47.072/47.015; N=1024 52.322/52.238 -> 52.199/52.099
+        (~-0.3..-0.5 percent; smaller than the wave-61 knob A/B due to run noise/explicit
+        helper cost; bitwise and default now on).
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed, llvm 5 files 18
+      passed; attn engine N=128 rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393216; smt2 N=256
+      bitwise rel 1.654e-04; qsplit 128 bitwise; qbs 1024 DS1/DS7 bitwise; ds1b smoke 128
+      399.8 ms; ds7b smoke 128 2401.8 ms; qwen06 prefill 1024 pass (qkv gemm 110, ffn o 54
+      res 11 norm 15 gu 194 silu 48 down 75); dense qwen17 smoke prefill 299.7 ms, decode
+      47.09 ms/tok, output coherent.
+    Installed: libime2bridge.so <- w62 d8cb95a7cf1589831f74ec3d54dab739; libdense.so <- w62
+      1d00bba475402ddd7d0c975a7831f52d; libds7b.so <- w62 efe779526234db0498546eb39a8f50ec.
+      Rollbacks .pre-w62.so: libime2bridge a521e3f4 (w61), libdense e481c66b (w61), libds7b
+      cddf81b0 (w60).
+    Harness: /work/mahiru/tl-campaign/work/w62/ (patch_localhead.py, patch_rope.py,
+      patch_qchunk3.py, patch_packk_repo.py, w62_dump.py, w62_kc16.py, k_match16.cpp,
+      w62_qsearch*.py, run_verify4.sh, run_pref_ab.sh, timing_w62.sh, run_regress62.sh,
+      timing_dec_w62.log, pref_ab.log); in tree bench/w62_seq.py.
+    Next: prefill attention pack_v (0.26 ms/layer) and copykv (0.32 ms/layer) are now the
+      largest staging items after softmax 2.1; dense prefill f16 staging default stays 0;
+      prefill attention softmax split (5.3 -> <2 ms/layer) still the structural open item.

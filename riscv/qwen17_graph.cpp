@@ -57,13 +57,98 @@ struct XSync {
 };
 static XSync g_xsync;
 static int g_decode_dual = 1;  // wave 55: dual-cluster decode default on
-static int g_localhead = 0;  // wave 61: per-worker local head stage (default off: numeric small change); env TL_DECODE_LOCALHEAD=1 / setter
+static int g_localhead = 1;  // wave 62: per-worker local head stage default on (bitwise via rmsnorm_w62_q/k); env TL_DECODE_LOCALHEAD=0 disables
 
 static inline void rmsnorm(const float * x, const float * w, float * y, int n, float eps) {
     float s = 0.0f;
     for (int i = 0; i < n; ++i) s += x[i] * x[i];
     float r = 1.0f / sqrtf(s / (float)n + eps);
     for (int i = 0; i < n; ++i) y[i] = x[i] * r * w[i];
+}
+
+// wave 62: bit-exact explicit RVV rmsnorm/rope for the per-worker local head
+// stage (HD = 128).  At the new loop shape GCC compiled the inlined rmsnorm and
+// rope with different arithmetic than the wave-54/60 stream-0 call site; these
+// reproduce the old-path bits exactly (matched against unperturbed KC cache
+// values over 16 positions x 8 K heads, and full-model logits md5 vs the
+// wave-61 library at N=128/512/1024).  rmsnorm sum = ((c1^2 + c0^2) + c2^2) +
+// c3^2 (32-lane e32m8 vfmul + 3 vfmacc), vfredusum, r = 1/sqrt(fma(sum, 1/128,
+// 1e-6)); q output chunks 0-2 use (x*r)*w, chunk 3 uses (r*w)*x; k output uses
+// (x*r)*w for every chunk.
+
+// wave 62 rope (HD = 128): t = rnd(b*s); out0 = fma(a, c, -t); t2 = rnd(a*s);
+// out1 = fma(b, c, t2).  Matches the old-path codegen at pos = 1..15.
+static inline void rope_w62(float * v, int pos, const float * cosT, const float * sinT) {
+    const int half = 64;
+    const float * cs = cosT + (size_t)pos * half;
+    const float * sn = sinT + (size_t)pos * half;
+    int d = 0;
+    while (d < half) {
+        size_t vl = __riscv_vsetvl_e32m2((size_t)(half - d));
+        vfloat32m2_t a = __riscv_vle32_v_f32m2(v + d, vl);
+        vfloat32m2_t b = __riscv_vle32_v_f32m2(v + half + d, vl);
+        vfloat32m2_t c = __riscv_vle32_v_f32m2(cs + d, vl);
+        vfloat32m2_t s = __riscv_vle32_v_f32m2(sn + d, vl);
+        vfloat32m2_t bs = __riscv_vfmul_vv_f32m2(b, s, vl);
+        vfloat32m2_t r0 = __riscv_vfmacc_vv_f32m2(__riscv_vfneg_v_f32m2(bs, vl), a, c, vl);
+        vfloat32m2_t as = __riscv_vfmul_vv_f32m2(a, s, vl);
+        vfloat32m2_t r1 = __riscv_vfmacc_vv_f32m2(as, b, c, vl);
+        __riscv_vse32_v_f32m2(v + d, r0, vl);
+        __riscv_vse32_v_f32m2(v + half + d, r1, vl);
+        d += (int)vl;
+    }
+}
+static inline void rmsnorm_w62_q(const float * __restrict x, const float * __restrict w,
+                                 float * __restrict y) {
+    const size_t vl = 32;
+    vfloat32m8_t c0 = __riscv_vle32_v_f32m8(x + 0, vl);
+    vfloat32m8_t c1 = __riscv_vle32_v_f32m8(x + 32, vl);
+    vfloat32m8_t c2 = __riscv_vle32_v_f32m8(x + 64, vl);
+    vfloat32m8_t c3 = __riscv_vle32_v_f32m8(x + 96, vl);
+    vfloat32m8_t s = __riscv_vfmul_vv_f32m8(c1, c1, vl);
+    s = __riscv_vfmacc_vv_f32m8(s, c0, c0, vl);
+    s = __riscv_vfmacc_vv_f32m8(s, c2, c2, vl);
+    s = __riscv_vfmacc_vv_f32m8(s, c3, c3, vl);
+    vfloat32m1_t z = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    vfloat32m1_t r1 = __riscv_vfredusum_vs_f32m8_f32m1(s, z, vl);
+    float ssum = __riscv_vfmv_f_s_f32m1_f32(r1);
+    float r = 1.0f / sqrtf(fmaf(ssum, 1.0f / 128.0f, 1e-6f));
+    vfloat32m8_t vr = __riscv_vfmv_v_f_f32m8(r, vl);
+    vfloat32m8_t res;
+    res = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vv_f32m8(c0, vr, vl), __riscv_vle32_v_f32m8(w + 0, vl), vl);
+    __riscv_vse32_v_f32m8(y + 0, res, vl);
+    res = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vv_f32m8(c1, vr, vl), __riscv_vle32_v_f32m8(w + 32, vl), vl);
+    __riscv_vse32_v_f32m8(y + 32, res, vl);
+    res = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vv_f32m8(c2, vr, vl), __riscv_vle32_v_f32m8(w + 64, vl), vl);
+    __riscv_vse32_v_f32m8(y + 64, res, vl);
+    res = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vv_f32m8(vr, __riscv_vle32_v_f32m8(w + 96, vl), vl), c3, vl);
+    __riscv_vse32_v_f32m8(y + 96, res, vl);
+}
+static inline void rmsnorm_w62_k(const float * __restrict x, const float * __restrict w,
+                                 float * __restrict y) {
+    const size_t vl = 32;
+    vfloat32m8_t c0 = __riscv_vle32_v_f32m8(x + 0, vl);
+    vfloat32m8_t c1 = __riscv_vle32_v_f32m8(x + 32, vl);
+    vfloat32m8_t c2 = __riscv_vle32_v_f32m8(x + 64, vl);
+    vfloat32m8_t c3 = __riscv_vle32_v_f32m8(x + 96, vl);
+    vfloat32m8_t s = __riscv_vfmul_vv_f32m8(c1, c1, vl);
+    s = __riscv_vfmacc_vv_f32m8(s, c0, c0, vl);
+    s = __riscv_vfmacc_vv_f32m8(s, c2, c2, vl);
+    s = __riscv_vfmacc_vv_f32m8(s, c3, c3, vl);
+    vfloat32m1_t z = __riscv_vfmv_v_f_f32m1(0.0f, 1);
+    vfloat32m1_t r1 = __riscv_vfredusum_vs_f32m8_f32m1(s, z, vl);
+    float ssum = __riscv_vfmv_f_s_f32m1_f32(r1);
+    float r = 1.0f / sqrtf(fmaf(ssum, 1.0f / 128.0f, 1e-6f));
+    vfloat32m8_t vr = __riscv_vfmv_v_f_f32m8(r, vl);
+    vfloat32m8_t res;
+    res = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vv_f32m8(c0, vr, vl), __riscv_vle32_v_f32m8(w + 0, vl), vl);
+    __riscv_vse32_v_f32m8(y + 0, res, vl);
+    res = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vv_f32m8(c1, vr, vl), __riscv_vle32_v_f32m8(w + 32, vl), vl);
+    __riscv_vse32_v_f32m8(y + 32, res, vl);
+    res = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vv_f32m8(c2, vr, vl), __riscv_vle32_v_f32m8(w + 64, vl), vl);
+    __riscv_vse32_v_f32m8(y + 64, res, vl);
+    res = __riscv_vfmul_vv_f32m8(__riscv_vfmul_vv_f32m8(c3, vr, vl), __riscv_vle32_v_f32m8(w + 96, vl), vl);
+    __riscv_vse32_v_f32m8(y + 96, res, vl);
 }
 
 static inline void rope(float * v, int hd, int pos, const float * cosT, const float * sinT) {
@@ -536,12 +621,12 @@ extern "C" int qwen17_graph_fwd(void * const * ptrs, int pos, int maxT) {
                     const int hb = (NH * gw) / 8;
                     const int he = (NH * (gw + 1)) / 8;
                     for (int h = hb; h < he; ++h) {
-                        rmsnorm(g_q + h * HD, a->qn[l], g_q + h * HD, HD, 1e-6f);
-                        rope(g_q + h * HD, HD, a->pos, a->cosT, a->sinT);
+                        rmsnorm_w62_q(g_q + h * HD, a->qn[l], g_q + h * HD);
+                        rope_w62(g_q + h * HD, a->pos, a->cosT, a->sinT);
                     }
                     const int kvh = gw;
-                    rmsnorm(g_k + kvh * HD, a->kn[l], g_k + kvh * HD, HD, 1e-6f);
-                    rope(g_k + kvh * HD, HD, a->pos, a->cosT, a->sinT);
+                    rmsnorm_w62_k(g_k + kvh * HD, a->kn[l], g_k + kvh * HD);
+                    rope_w62(g_k + kvh * HD, a->pos, a->cosT, a->sinT);
 #ifndef TL_KV16_DROP32
                     memcpy(a->KC + (((size_t)l * NKV + kvh) * a->maxT + a->pos) * HD, g_k + kvh * HD, HD * sizeof(float));
                     memcpy(a->VC + (((size_t)l * NKV + kvh) * a->maxT + a->pos) * HD, g_v + kvh * HD, HD * sizeof(float));
