@@ -179,6 +179,17 @@ static inline void f32_to_f16_v(_Float16 * __restrict d, const float * __restric
         i += (int)vl;
     }
 }
+// wave 59: x[i] += (float)y[i] for an f16 o_proj/down GEMM staging row.
+static inline void residual_add_f16_v(float * __restrict x, const _Float16 * __restrict y, int n) {
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t xv = __riscv_vle32_v_f32m4(x + i, vl);
+        vfloat32m4_t yv = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(y + i, vl), vl);
+        __riscv_vse32_v_f32m4(x + i, __riscv_vfadd_vv_f32m4(xv, yv, vl), vl);
+        i += (int)vl;
+    }
+}
 
 // wave 30: two-pass q/k head stage.  Pass 1 is the rmsnorm_v reduction loop
 // verbatim (same chunk order and vfredusum chain, so the scale is bitwise
@@ -288,6 +299,7 @@ alignas(64) static float g_q4[8][16 * NH * HD], g_k4[8][16 * NKV * HD], g_v4[8][
 alignas(64) static float g_o4[8][16 * HID], g_d4[8][16 * HID];
 alignas(64) static float g_g4[8][16 * FF], g_u4[8][16 * FF];
 alignas(64) static _Float16 g_g16[8][16 * FF], g_u16[8][16 * FF];   // wave 41: f16 gate/up staging
+alignas(64) static _Float16 g_o16[8][16 * HID], g_d16[8][16 * HID]; // wave 59: f16 o_proj/down staging
 alignas(64) static float g_at4[8][16 * NH * HD];          // tail staging for att rows
 alignas(64) static uint8_t g_a16[8][(FF / 32) * 1024 + 4096];    // per-worker packed m16 A (96 KB max)
 static uint8_t * g_qa = nullptr;
@@ -1389,6 +1401,7 @@ static int     g_nw = 0;            // wave 26: 0 auto, 4 or 8 = block-mode work
 static int     g_siluf = 1;          // wave 28: 1 = fused silu + A16 pack in block mode (no f32 silu staging write)
 static int     g_silur = 1;         // wave 42: 1 = sigmoid reciprocal via vfrec7 + 2 Newton (bitwise)
 static int     g_gf16 = 1;           // wave 41: 1 = f16 gate/up staging (f16 GEMM epilogue + f16 silu read)
+static int     g_of16 = 1;           // wave 59: 1 = f16 o_proj/down staging (block mode, f16 GEMM epilogue + RVV residual add)
 static int     g_directkv = 1;       // wave 43: 1 = attention reads K/V from the decode fp16 mirror directly
 static int     g_lm8 = 1;            // wave 43: 1 = lm_head split over 8 workers (two streams)
 static int     g_col2 = 1;           // wave 52: two-stream column mode for 2..4 token blocks (bitwise)
@@ -1461,6 +1474,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     }
     if (const char * e = getenv("TL_PREFILL_GF16")) {
         g_gf16 = atoi(e) ? 1 : 0;
+    }
+    if (const char * e = getenv("TL_PREFILL_OF16")) {
+        g_of16 = atoi(e) ? 1 : 0;
     }
     if (const char * e = getenv("TL_PREFILL_REC7")) {
         g_silur = atoi(e) ? 1 : 0;
@@ -1860,6 +1876,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 const uint8_t * b = (const uint8_t *)w + (size_t)(n0 / 32) * g;
                 m16_gemm_x16(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
+            const bool of16 = blk && g_of16;
             const int per_o = blk ? HID : (HID + 3) / 4, o0 = blk ? 0 : (int)pid * per_o;
             const int o1 = blk ? HID : std::min((int)HID, o0 + per_o);
             const int per_f = blk ? FF : (FF + 3) / 4, f0 = blk ? 0 : (int)pid * per_f;
@@ -1886,13 +1903,20 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     quantize_pack16(g_at4[si], NH * HD, qai, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
                 }
                 double t0 = now_ms();
-                gemm16_slice(Bp(a->wo[l], l, 3), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_o4[si], HID, NH * HD);
+                if (of16)
+                    gemm16_slice16(Bp(a->wo[l], l, 3), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_o16[si], HID, NH * HD);
+                else
+                    gemm16_slice(Bp(a->wo[l], l, 3), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_o4[si], HID, NH * HD);
                 double t1 = now_ms();
                 if (wid == 0) g_fb[0] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                for (int mi = 0; mi < m; ++mi)
-                    for (int j = o0; j < o1; ++j) xb[(size_t)(i0 + mi) * HID + j] += g_o4[si][(size_t)mi * HID + j];
+                if (of16)
+                    for (int mi = 0; mi < m; ++mi)
+                        residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_o16[si] + (size_t)mi * HID, HID);
+                else
+                    for (int mi = 0; mi < m; ++mi)
+                        for (int j = o0; j < o1; ++j) xb[(size_t)(i0 + mi) * HID + j] += g_o4[si][(size_t)mi * HID + j];
                 t1 = now_ms();
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
@@ -1943,13 +1967,20 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_fb[7] += t1 - t0;
                 t0 = now_ms();
-                gemm16_slice(Bp(a->wd[l], l, 6), a16p, g_d4[si], HID, FF);
+                if (of16)
+                    gemm16_slice16(Bp(a->wd[l], l, 6), a16p, g_d16[si], HID, FF);
+                else
+                    gemm16_slice(Bp(a->wd[l], l, 6), a16p, g_d4[si], HID, FF);
                 t1 = now_ms();
                 if (wid == 0) g_fb[5] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                for (int mi = 0; mi < m; ++mi)
-                    for (int j = o0; j < o1; ++j) xb[(size_t)(i0 + mi) * HID + j] += g_d4[si][(size_t)mi * HID + j];
+                if (of16)
+                    for (int mi = 0; mi < m; ++mi)
+                        residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_d16[si] + (size_t)mi * HID, HID);
+                else
+                    for (int mi = 0; mi < m; ++mi)
+                        for (int j = o0; j < o1; ++j) xb[(size_t)(i0 + mi) * HID + j] += g_d4[si][(size_t)mi * HID + j];
                 t1 = now_ms();
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
@@ -2048,6 +2079,7 @@ extern "C" int qwen_prefill_get_blk() { return qg::g_blk; }
 extern "C" void qwen_prefill_set_nw(int n) { qg::g_nw = (n == 4 || n == 8) ? n : 0; }
 extern "C" void qwen_prefill_set_siluf(int m) { qg::g_siluf = m ? 1 : 0; }
 extern "C" void qwen_prefill_set_gf16(int m) { qg::g_gf16 = m ? 1 : 0; }
+extern "C" void qwen_prefill_set_of16(int m) { qg::g_of16 = m ? 1 : 0; }
 extern "C" void qwen_prefill_set_rec7(int m) { qg::g_silur = m ? 1 : 0; }
 extern "C" void qwen_prefill_set_directkv(int m) { qg::g_directkv = m ? 1 : 0; }
 extern "C" int qwen_prefill_get_directkv() { return qg::g_directkv; }
@@ -2061,6 +2093,7 @@ extern "C" void qwen_prefill_set_packold(int m) { qg::g_packold = m ? 1 : 0; }
 extern "C" int qwen_prefill_get_packold() { return qg::g_packold; }
 extern "C" int qwen_prefill_get_rec7() { return qg::g_silur; }
 extern "C" int qwen_prefill_get_gf16() { return qg::g_gf16; }
+extern "C" int qwen_prefill_get_of16() { return qg::g_of16; }
 extern "C" int qwen_prefill_get_siluf() { return qg::g_siluf; }
 extern "C" int qwen_prefill_get_nw() { return qg::g_nw; }
 

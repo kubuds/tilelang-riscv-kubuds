@@ -2156,3 +2156,43 @@ variant is the only lever left for the near-tie flips.
       numeric change needs 4-length eval); decode per-worker local head stage + drop the two
       cross-stream waits on the five NH/NKV=8 graphs (bitwise, ~-0.25 ms/0.6B token); dense
       FFN o_proj/down staging has the same f16 lever.
+
+89. wave 59 (2026-12-17): Qwen3-0.6B prefill o_proj/down GEMM outputs staged as f16
+    (numeric change: the o_proj and down GEMM results are rounded to f16 before the
+    residual add).
+    Motivation (wave 58 hand-off): o_proj (K=2048, N=1024) and down (K=3072, N=1024) still
+    staged f32 [16][1024] per 16-token block and ran a scalar residual add, while wave 41
+    had already halved the gate/up staging to f16.
+    Change (riscv/qwen_graph.cpp, block mode only): new per-worker f16 staging buffers
+    g_o16 / g_d16 [8][16*HID]; o_proj and down call gemm16_slice16 (m16_gemm_x16 f16
+    epilogue, ldc=HID) instead of gemm16_slice; the residual add uses the new RVV helper
+    residual_add_f16_v (e32m4 load x, vle16m2 y, vfwcvt.f.f.v -> f32m4, vfadd, vse32).
+    Knob TL_PREFILL_OF16 / qwen_prefill_set_of16 / get_of16 (default 1); column, col2 and
+    TL_KV16_OFF paths keep the old f32 staging (bitwise unchanged).
+    Fallback bitwise (new lib of16=0 vs installed wave-58 lib, independent processes):
+    step0 logits npy md5 7db7f724/26ee6d2b/9e3f6783/103771d1 and ids md5
+    e880927c/9499d2f1/47ac340f/d53fdaa9 at N=128/256/512/1024 (all identical); short
+    prompts N=8/32/64 (column/col2) arm0 vs arm1 step0 maxdiff 0.0, ids identical.
+    of16=1 vs of16=0 (same process, interleaved arms, 3 reps): step0 logits maxdiff
+    0.884/0.587/0.471/0.567; greedy 16 ids identical at 128/512/1024
+    (e880927c/47ac340f/d53fdaa9); N=256 flips step 3 near-tie (base 4416=18.4606 vs
+    1986=18.4537, margin 0.0069; new picks 1986).  Repeat 3x maxdiff_vs_prev 0.0.
+    Timings (warm, tlrun, same-process alternating arms, min/med ms, load 9.05-9.40):
+    N=128 86.0/86.7 -> 84.0/84.3 (-2.29%), N=256 168.2/168.5 -> 164.1/164.1 (-2.42%),
+    N=512 339.0/339.6 -> 331.1/332.0 (-2.33%), N=1024 713.2/716.5 -> 698.7/699.6
+    (-2.04%).  N=1024 split (ms): o 58.7->52.9, res 9.8->7.4, down 79.0->73.9, ffn
+    395.3->378.6; attn 166.8->166.6, qkv 154.2->153.3, nq 15.2->14.0, silu 45.3->44.5.
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed, llvm 5 files 18
+    passed; attn engine N=128 rel 1.550e-04, N=1024 rel 1.744e-04, TCM 393216; smt2 N=256
+    bitwise rel 1.654e-04; qsplit N=128 bitwise; qbs N=1024 DS1/DS7 bitwise; ds1b smoke
+    N=128 405.8 ms; qwen06 prefill N=1024 qkv gemm 111 ms / ffn o 54 res 11 down 75;
+    dense qwen17 smoke prefill 331.8 ms, decode 54.72 ms/tok (loaded board), output
+    coherent.
+    Installed: libime2bridge.so <- w59 2577446a9a6ebd80de54dd6ebae05b6c; rollback
+    libime2bridge.pre-w59.so = w58 0754717db5d097ebe6978c573505068e; libds7b / libdense
+    unchanged.
+    Harness: /work/mahiru/tl-campaign/work/w59/ (patch_w59.py, w59_prefill_of16_ab.py,
+      ab2.log, repeat.log, logs, *.npy); in tree bench/w59_prefill_of16_ab.py.
+    Next: dense / DS prefill o_proj/down f16 staging has the same lever; decode
+      per-worker local head stage + drop two cross-stream waits on the five NH/NKV=8
+      graphs (bitwise, ~-0.25 ms/0.6B token).
