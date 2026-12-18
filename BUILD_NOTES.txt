@@ -2712,3 +2712,58 @@ variant is the only lever left for the near-tie flips.
     Next: attention kernel probe 3.92-3.96 ms/layer; remaining 0.693 ms/layer
     epilogue is pass2 0.157 + epack 0.143 + rowsum/rowmax trees ~0.19 + h chain;
     softmax exp ~1.2 and qk/pv 0.78+0.76 unchanged.
+
+100. wave 70 (2026-12-19): prefill attention first-keyblock rescale skip and exp
+    loop conversion grouping (riscv/prefill_attn_smt.cpp; bitwise).
+    Motivation: wave 69 phase probe put 1.21 ms/layer in softmax. On a qblock's
+    first key block (kb == 0) the reference is still the -1e30 sentinel, so
+    avec = vexp2_m2(mold - mv) = 2^-120, lv (zeroed at qblock start) stays zero,
+    and pv_block_m32_first replaces the 32 KB O accumulator instead of
+    rescaling it. Skipping that 16-chunk acc pass and the lv multiply (store
+    psum directly) is bitwise equal. The exp loop now adds both tiles to psum
+    before the two vfncvt+vse16 stores, which lets GCC put both narrowing
+    conversions under one e16 vsetvli block (4 -> 2 vsetvli per tile pair;
+    per-j psum order and P bits unchanged). The nested `if (kb != 0)` form
+    matters: the combined `if (need_scale && kb == 0) ... else if` form was
+    miscompiled under g++ 15.2 -O3 -ffast-math (O differed across 4.9M bytes
+    with 8192 NaN floats, reproduced; the nested form is bitwise equal).
+    Timing: kernel probe (attn_ab.py, full libs, dense layout N=1024 a16=1,
+    4 alternating pairs, independent processes, load 4.4-6.0): wave 69 min
+    4.11-4.17 (mean 4.15-4.21) -> min 3.91-3.97 (mean 3.95-4.03) ms/layer,
+    mean -0.13..-0.24 (-4.1 percent avg; standalone tm probe 4 pairs at
+    load 2.3: 4.06-4.08 -> 3.84-4.02 min, -2.9 percent). Engine 3 alternating
+    pairs, independent processes (load 4.7-5.6): attention phase medians
+    N=128 7.3 -> 6.9, 256 16.8 -> 15.5, 512 40.6 -> 38.3, 1024 116.0 -> 110.5
+    ms (-4.7 percent at 1024); TTFT medians 79.2 -> 79.3, 152.5 -> 151.8,
+    304.4 -> 303.1, 636.7 -> 632.2 ms (load 4.7-5.6, noisy).
+    Correctness: standalone O and A16 dumps bitwise equal at N=64/128/256/512/
+    1024/2048 (N=2048 exercises the wave-64 single-head fallback); Qwen3-0.6B
+    prefill logits npy byte-identical at N=128/256/512/1024/445/130 and
+    decode16 greedy ids equal at 128/512/1024; attention engine tests rel
+    1.595e-4 (128) / 1.813e-4 (1024); DS-1.5B/DS-7B N=128/1024 logits and ids
+    byte-identical; dense Qwen3-1.7B prefill logits byte-identical, decode
+    45.3-45.6 ms/tok.
+    Tried and rejected: silu 2-half m2 interleave (silu_w70.h, bitwise; probe
+    130.3 -> 123.6 us per 16x3072 block on hot buffers, -5.2 percent, but the
+    engine silu phase went 41-42 -> 46-51 ms at N=1024: two 128-byte loads per
+    row instead of one 256-byte load cost more on the 96 KB g/u staging than
+    the ILP saved; reverted); f16 scale broadcast as 2 u64 stores in
+    m16_qpack_group (bitwise, probe +3.4 percent slower; rejected); the
+    combined-condition rescale skip (miscompiled, see above).
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+    llvm 5 files 18 passed; attention engine tests rel unchanged; ds1b smoke
+    N=128 397.9 ms; ds7b smoke N=128 1630.7 ms; qwen06 prefill 1024 pass; dense
+    qwen17 smoke prefill 283.3 ms, decode 45.38 ms/tok coherent.
+    Installed: libime2bridge.so <- w70 d7a06ea8c7a03ed04efcba4ae5aabb2e
+    (rollback .pre-w70.so = wave 69 ae9a827b126b1fc62b7ada37c0ec174c);
+    libds7b.so <- w70 f3ddb60dfb2f2ea963c89f67b6cd2f9d (rollback
+    3456412a210217719a61e52d765fee38); libdense.so <- w70
+    b02655e56a8b11b64b23a4c9b89271cd (rollback 94baa342252b65c5aefe40e83c56a770).
+    Harness: /work/mahiru/tl-campaign/work/w70/ (build_w70t.sh, verify70.sh,
+    verify70b.sh, timing70.sh, kprobe70.sh, run_all70.sh, regress70.sh, logs,
+    results70.txt); probes in /tmp/w70.
+    Next: kernel probe 3.91-3.97 ms/layer (a16=1); phase map packq 0.275,
+    copykv 0.186, qk 0.777, softmax 1.214, pv 0.766, epilogue 0.687, packk
+    0.171, packv 0.250; softmax sub-buckets (a16=0 instrumented) smask 0.292,
+    stmax 0.573, sexp 1.019, srescale 0.305; engine silu 41 ms and norm+quant
+    16 ms are the remaining non-attention levers.

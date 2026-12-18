@@ -800,10 +800,15 @@ const int nqb = N / BM64E;
                             p1 = __riscv_vfmadd_vv_f32m2(p1, f1, vc3, vl);
                             p0 = __riscv_vfmul_vv_f32m2(p0, __riscv_vreinterpret_v_i32m2_f32m2(e0), vl);
                             p1 = __riscv_vfmul_vv_f32m2(p1, __riscv_vreinterpret_v_i32m2_f32m2(e1), vl);
+                            // wave 70: psum adds first, then one e16 block converts and
+                            // stores both tiles (halves the vsetvli toggles per pair;
+                            // same per-j psum order and P bits, O/A16 bitwise equal).
                             psum = __riscv_vfadd_vv_f32m2(psum, p0, vl);
-                            __riscv_vse16_v_f16m1(w.pt + j * 256 + H * 64, __riscv_vfncvt_f_f_w_f16m1(p0, vl), vl);
                             psum = __riscv_vfadd_vv_f32m2(psum, p1, vl);
-                            __riscv_vse16_v_f16m1(w.pt + (j + 1) * 256 + H * 64, __riscv_vfncvt_f_f_w_f16m1(p1, vl), vl);
+                            vfloat16m1_t q0 = __riscv_vfncvt_f_f_w_f16m1(p0, vl);
+                            vfloat16m1_t q1 = __riscv_vfncvt_f_f_w_f16m1(p1, vl);
+                            __riscv_vse16_v_f16m1(w.pt + j * 256 + H * 64, q0, vl);
+                            __riscv_vse16_v_f16m1(w.pt + (j + 1) * 256 + H * 64, q1, vl);
                         }
                         if (jlim & 1) {
                             const int j = jlim - 1;
@@ -822,12 +827,23 @@ const int nqb = N / BM64E;
                             __riscv_vse16_v_f16m1(w.pt + j * 256 + H * 64, __riscv_vfncvt_f_f_w_f16m1(p0, vl), vl);
                         }
                         if (need_scale) {
-                            vfloat32m2_t avec = vexp2_m2(__riscv_vfsub_vv_f32m2(mold, mv, vl), vl);
-                            __riscv_vse32_v_f32m2((lv_all + g8 * 64), __riscv_vfadd_vv_f32m2(
-                                __riscv_vfmul_vv_f32m2(__riscv_vle32_v_f32m2((lv_all + g8 * 64), vl), avec, vl),
-                                psum, vl), vl);
-                            for (int d = 0; d < 16; d++)
-                                st32(acc + d * 64, __riscv_vfmul_vv_f32m2(ld32(acc + d * 64, vl), avec, vl), vl);
+                            // wave 70: on a qblock's first key block (kb == 0) the
+                            // reference is still the -1e30 sentinel, so avec is 2^-120,
+                            // lv is zero (lv = psum) and pv_block_m32_first replaces the
+                            // O accumulator instead of rescaling it; skip that 16-chunk
+                            // pass.  Identical bits; the nested form matters (g++ 15.2 -O3
+                            // -ffast-math miscompiles the combined
+                            // `need_scale && kb == 0` if/else-if form: 8192 NaN floats).
+                            if (kb != 0) {
+                                vfloat32m2_t avec = vexp2_m2(__riscv_vfsub_vv_f32m2(mold, mv, vl), vl);
+                                __riscv_vse32_v_f32m2((lv_all + g8 * 64), __riscv_vfadd_vv_f32m2(
+                                    __riscv_vfmul_vv_f32m2(__riscv_vle32_v_f32m2((lv_all + g8 * 64), vl), avec, vl),
+                                    psum, vl), vl);
+                                for (int d = 0; d < 16; d++)
+                                    st32(acc + d * 64, __riscv_vfmul_vv_f32m2(ld32(acc + d * 64, vl), avec, vl), vl);
+                            } else {
+                                __riscv_vse32_v_f32m2((lv_all + g8 * 64), psum, vl);
+                            }
                         } else {
                             __riscv_vse32_v_f32m2((lv_all + g8 * 64), __riscv_vfadd_vv_f32m2(
                                 __riscv_vle32_v_f32m2((lv_all + g8 * 64), vl), psum, vl), vl);
