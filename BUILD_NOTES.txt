@@ -2660,3 +2660,55 @@ variant is the only lever left for the near-tie flips.
     Next: prefill attention kernel 4.04 ms/layer unchanged; qwen06 silu is now ~44 ms
     (absmax vfredmax 57 ns + scalar h/fdiv chain + exp chain); remaining attention levers
     softmax exp and epilogue/pack.
+
+99. wave 69 (2026-12-19): prefill attention A16 epilogue scale computed all-vector
+    (riscv/prefill_attn_smt.cpp; bitwise).
+    Motivation: attention kernel probe N=1024 a16=1 was 4.02-4.07 ms/layer and the
+    phase probe put 0.855 ms/layer in the a16 epilogue (esetup 0.136, erowmax 0.180).
+    That path stored rowsum8_t/rowmax8_s to WkE arrays, ran 8 scalar 1/sum and 8
+    scalar f16 max/127/1/h chains per 8-row group, then rebuilt invv and hvec with
+    two vrgather.vv broadcasts (165 ns each on this core) and the scale vector with a
+    third f16 vrgather. rowsum8_t and rowmax8_s already replicate each row value
+    across its 8 lanes, so the whole scale chain now runs on the 64-lane m2 vectors:
+    invv = vfrdiv.vf(lvv, 1.0f), hv32 = f16(rmax * (1/127)) with the >1e-12 and >0
+    fallback merges, hvec = vfrdiv.vf(hv32, 1.0f), and h16 itself is the 64-half
+    scale vector written straight to gb+1024. vfrdiv.vf reproduces scalar fdiv.s
+    round-to-nearest-even bitwise here. Removed the unused WkE fields a16mx/a16inv/
+    a16qinv and g_scIx. Wave 66 vector-scale attempt was combined with the slower
+    raw-absmax pass1 and did not isolate this change.
+    Correctness: A16 dump N=1024 byte-identical to wave 68 (cmp); attention engine
+    tests rel 1.595e-4 (128) / 1.813e-4 (1024), smt2 256 bitwise, qsplit/qbs
+    bitwise; Qwen3-0.6B prefill logits npy byte-identical at N=128/256/512/1024/
+    445/130; DS-1.5B/DS-7B N=128/1024 logits and ids byte-identical; dense qwen17
+    prefill logits byte-identical.
+    Timing: kernel probe N=1024 a16=1, independent processes, 4 alternating pairs,
+    load 3.0: base min 4.02-4.07 (mean 4.07-4.11) -> min 3.92-3.96 (mean 3.99-4.01)
+    ms/layer, min -0.10 (-2.4 percent), mean -2.2 percent. Phase probe (instrumented,
+    run in-process): epilogue 0.855 -> 0.693 ms/layer; esetup 0.136 -> 0.089, epass1
+    0.109 -> 0.089, erowmax 0.180 -> 0.105, escale 0.040 -> 0.022; pass2 0.151 ->
+    0.157 and epack 0.130 -> 0.143 neutral; instrumented kernel 4.604 -> 4.354.
+    Engine independent processes, 3 alternating pairs, load 3.9-4.4: attention phase
+    medians N=128 7.5 -> 7.3, 256 16.8 -> 16.6, 512 41.0 -> 40.6, 1024 116.3 -> 116.0
+    ms; TTFT medians N=128 79.2 -> 78.4, 256 152.0 -> 152.3, 512 303.0 -> 302.9,
+    1024 636.8 -> 635.5 ms (within process noise; the sustained engine run sees a
+    smaller fraction than the cached kernel probe).
+    Tried and rejected: pack_v 2x2 u32 scalar transpose (microbench 0.727 -> 0.615 ms
+    per 8 packs, -15 percent, byte-identical) was integrated then reverted: phase
+    probe packv 0.248 vs 0.247 ms/layer and kernel probe neutral; qk_head_2pass16
+    marked noinline (engine q-head/kv-head 12/7 ms unchanged); engine streams vs
+    buffers allocation order (moving get_stream after the buffer alloc) showed no
+    attention-phase change.
+    Installed: libime2bridge.so <- w69 ae9a827b126b1fc62b7ada37c0ec174c (rollback
+    .pre-w69.so = wave 68 05e65bde03ae4ec716a15d92b4f5599d); libds7b.so <- w69
+    3456412a210217719a61e52d765fee38 (rollback 9706d05a8d8479ffb3c207bb6699b927);
+    libdense.so <- w69 94baa342252b65c5aefe40e83c56a770 (rollback
+    09bf710cefa9b1247d9472ed49082328).
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed, llvm 5
+    files 18 passed; attention engine tests rel unchanged; ds1b smoke N=128 391.6 ms;
+    ds7b smoke N=128 1724.2 ms; qwen06 prefill 1024 pass; dense qwen17 smoke prefill
+    282.0 ms, decode 45.47 ms/tok coherent.
+    Harness: /work/mahiru/tl-campaign/work/w69/ (build_w69t.sh, verify69_a.sh,
+    verify69_b.sh, timing69.sh, regress69.sh, logs); probes in /tmp/w69.
+    Next: attention kernel probe 3.92-3.96 ms/layer; remaining 0.693 ms/layer
+    epilogue is pass2 0.157 + epack 0.143 + rowsum/rowmax trees ~0.19 + h chain;
+    softmax exp ~1.2 and qk/pv 0.78+0.76 unchanged.

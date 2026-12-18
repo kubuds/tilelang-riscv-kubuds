@@ -19,7 +19,6 @@ enum { BM64E = 64 };
 static int32_t g_offE[64];
 static uint32_t g_ixbc[64];
 static int32_t g_rowIx[64];
-static uint16_t g_scIx[64];
 
 // wave 13: row max over the 8 lanes of each row (lane = row*8 + col), the same
 // XOR-shuffle tree as rowsum8. Replaces the wave-5 scalar per-row max loop,
@@ -135,7 +134,6 @@ static void init_idxE() {
     for (int i = 0; i < 64; i++) {
         g_offE[i] = (i % 8) - (i / 8);
         g_rowIx[i] = i / 8;
-        g_scIx[i] = (uint16_t)(i / 8);
     }
 }
 
@@ -581,9 +579,6 @@ struct WkE {
     float fb[BM64E * HD] __attribute__((aligned(64)));
     // wave 63: direct A16 epilogue scratch (8 rows x 128 dims)
     uint8_t a16blk[128];
-    float a16inv[64];
-    float a16qinv[64];
-    float a16mx[64];
     int8_t a16q[16 * 64];
 };
 static WkE g_wkE[8];
@@ -884,14 +879,15 @@ const int nqb = N / BM64E;
                 for (int hh = 0; hh < 2; hh++) {
                     const int g = b * 2 + hh;
                     const float *acc = ot + g * 1024;
+                    // wave 69: all-vector epilogue scale.  rowsum8_t and rowmax8_s
+                    // already replicate each row value across its 8 lanes, so the
+                    // per-row 1/sum and f16 max/127/1/h chain run directly on the
+                    // 64-lane m2 vectors (vfrdiv.vf reproduces scalar fdiv.s RNE
+                    // bitwise) and the f16 scale vector stores straight from h16.
+                    // Removes the scalar memory round trips and the two vrgather
+                    // broadcasts of the wave-63 path; A16 bytes bitwise equal.
                     vfloat32m2_t lvv = rowsum8_t(__riscv_vle32_v_f32m2(lv_all + g * 64, vl), ixbc, vl);
-                    st32(w.a16mx, lvv, vl);
-                    for (int q = 0; q < 8; q++) invl[q] = 1.0f / w.a16mx[q * 8];
-                    for (int q = 0; q < 8; q++) w.a16inv[q] = invl[q];
-                    vuint32m2_t rix = __riscv_vreinterpret_v_i32m2_u32m2(
-                        __riscv_vle32_v_i32m2(g_rowIx, vl));
-                    vfloat32m2_t invv = __riscv_vrgather_vv_f32m2(
-                        __riscv_vle32_v_f32m2(w.a16inv, vl), rix, vl);
+                    vfloat32m2_t invv = __riscv_vfrdiv_vf_f32m2(lvv, 1.0f, vl);
                     const int rbase = q0 + g * 8;
                     const int nval = a.nreal - rbase;
                     const int partial = nval < 8;
@@ -907,17 +903,15 @@ const int nqb = N / BM64E;
                         amax = __riscv_vfmax_vv_f32m2(amax, __riscv_vfabs_v_f32m2(x, vl), vl);
                     }
                     vfloat32m2_t rmax = rowmax8_s(amax, ixbc, vl);
-                    st32(w.a16mx, rmax, vl);
-                    _Float16 hsc[8];
-                    for (int q = 0; q < 8; q++) {
-                        float mx = w.a16mx[q * 8];
-                        _Float16 h = (_Float16)(mx > 1e-12f ? mx / 127.0f : 1.0f);
-                        if ((float)h <= 0.f) h = (_Float16)1.0f;
-                        hsc[q] = h;
-                        w.a16qinv[q] = 1.0f / (float)h;
-                    }
-                    vfloat32m2_t hvec = __riscv_vrgather_vv_f32m2(
-                        __riscv_vle32_v_f32m2(w.a16qinv, vl), rix, vl);
+                    vfloat32m2_t hv32 = __riscv_vfmul_vf_f32m2(rmax, 1.0f / 127.0f, vl);
+                    hv32 = __riscv_vmerge_vvm_f32m2(__riscv_vfmv_v_f_f32m2(1.0f, vl), hv32,
+                        __riscv_vmfgt_vf_f32m2_b16(rmax, 1e-12f, vl), vl);
+                    vfloat16m1_t h16 = __riscv_vfncvt_f_f_w_f16m1(hv32, vl);
+                    hv32 = __riscv_vfwcvt_f_f_v_f32m2(h16, vl);
+                    hv32 = __riscv_vmerge_vvm_f32m2(__riscv_vfmv_v_f_f32m2(1.0f, vl), hv32,
+                        __riscv_vmfgt_vf_f32m2_b16(hv32, 0.0f, vl), vl);
+                    h16 = __riscv_vfncvt_f_f_w_f16m1(hv32, vl);
+                    vfloat32m2_t hvec = __riscv_vfrdiv_vf_f32m2(hv32, 1.0f, vl);
                     for (int ds = 0; ds < 16; ds++) {
                         vfloat32m2_t y = __riscv_vfmul_vv_f32m2(
                             __riscv_vle32_v_f32m2(acc + ds * 64, vl), invv, vl);
@@ -933,10 +927,7 @@ const int nqb = N / BM64E;
                     }
                     {
                         _Float16 *va = (_Float16 *)(gb + hh * 1152 + 1024);
-                        vfloat16m1_t hv = __riscv_vle16_v_f16m1(hsc, 8);
-                        vuint16m1_t six = __riscv_vle16_v_u16m1(g_scIx, vl);
-                        vfloat16m1_t sv = __riscv_vrgather_vv_f16m1(hv, six, vl);
-                        __riscv_vse16_v_f16m1(va, sv, vl);
+                        __riscv_vse16_v_f16m1(va, h16, vl);
                     }
                     for (int kb = 0; kb < 4; kb++)
                         for (int sub = 0; sub < 2; sub++) {
