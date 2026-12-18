@@ -134,6 +134,7 @@ static int g_siluf = 0;            // wave 29: 1 = fused silu + A16 pack in bloc
 static int g_hfuse = 1;            // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
 static int g_qf16 = 1;             // wave 58: 1 = per-head f16 QKV GEMM direct into head-major homes (block mode)
 static int g_of16 = 1;             // wave 60: 1 = f16 o_proj/down staging (block mode, f16 GEMM epilogue + RVV residual add)
+static int g_nq = 1;               // wave 67: fused rmsnorm + A16 pack for prefill norms (bitwise)
 // q workers per KV head: fill the worker slots. nkvg need not divide qs
 // (wave 24: nkvg=7, qs=2 -> 4+3 q heads per KV head, all 8 slots busy).
 static int pick_attn_qs(int workers, int nkvh, int nkvg) {
@@ -196,6 +197,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_OF16")) g_of16 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_COL2")) g_col2 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_OA16")) g_oa16 = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_NQ")) g_nq = atoi(e) ? 1 : 0;
     const int npad = (n + 63) & ~63;
     if (npad > maxT) return -2;
     m16_init_consts();
@@ -339,11 +341,16 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
                 double t0 = now_ms();
-                for (int mi = 0; mi < 16; ++mi) {
-                    if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * HID, a->an[l], g_xs[si][mi], HID, 1e-6f);
-                    else memset(g_xs[si][mi], 0, HID * sizeof(float));
+                if (g_nq) {
+                    norm_qpack16(xb + (size_t)i0 * HID, a->an[l], m, HID,
+                                 pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
+                } else {
+                    for (int mi = 0; mi < 16; ++mi) {
+                        if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * HID, a->an[l], g_xs[si][mi], HID, 1e-6f);
+                        else memset(g_xs[si][mi], 0, HID * sizeof(float));
+                    }
+                    quantize_pack16(g_xs[si][0], HID, nullptr, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
                 }
-                quantize_pack16(g_xs[si][0], HID, nullptr, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
                 double t1 = now_ms();
                 if (wid == 0) g_qb[0] += t1 - t0;
                 t0 = now_ms();
@@ -595,11 +602,16 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                for (int mi = 0; mi < 16; ++mi) {
-                    if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * HID, a->fn[l], g_xs[si][mi], HID, 1e-6f);
-                    else memset(g_xs[si][mi], 0, HID * sizeof(float));
+                if (g_nq) {
+                    norm_qpack16(xb + (size_t)i0 * HID, a->fn[l], m, HID,
+                                 pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
+                } else {
+                    for (int mi = 0; mi < 16; ++mi) {
+                        if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * HID, a->fn[l], g_xs[si][mi], HID, 1e-6f);
+                        else memset(g_xs[si][mi], 0, HID * sizeof(float));
+                    }
+                    quantize_pack16(g_xs[si][0], HID, nullptr, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
                 }
-                quantize_pack16(g_xs[si][0], HID, nullptr, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
                 t1 = now_ms();
                 if (wid == 0) g_fb[2] += t1 - t0;
                 t0 = now_ms();

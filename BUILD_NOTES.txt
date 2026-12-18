@@ -2572,3 +2572,45 @@ variant is the only lever left for the near-tie flips.
       (vfdiv/vfrdiv + vrgather removal, bitwise but +0.18 ms/layer slower); amax on raw O then scale
       (bitwise, +0.2 ms slower from codegen shift); 2x unrolled quant loop (no gain).  Engine attn
       bimodality was the calloc Q/K/V alignment.
+
+97. wave 67 (2026-12-18): fused rmsnorm + A16 pack for prefill norms (qwen06 + ds1b/ds7b/dense) +
+    32-byte memcpy scatter in the A16 pack group (bitwise).
+    Motivation (wave 66 hand-off): prefill attention kernel 4.04 ms/layer; engine TTFT N=1024 658-662 ms
+    with qkv norm+quant 20 ms and ffn norm+quant 13 ms per worker.  Each 16-token block rmsnorm_v()'d
+    16 rows into the 64 KB g_xs staging buffer, then quantize_pack16() read that buffer back twice
+    (absmax pass and quant pass).  Change (a): new norm_qpack16(x, w, m, K, out) in
+    riscv/qwen_graph.cpp and riscv/prefill_m16.h: pass 1 computes each row's rstd with the exact
+    rmsnorm_v vfredusum chain; then per 128-element k group it loads x directly, does the same two
+    multiplies as rmsnorm_v pass 2, and feeds the result straight into absmax / scale / int8 rounding /
+    A16 pack (same ops and order as m16_qpack128).  Two rows are interleaved per iteration so the
+    vfredmax and scalar scale chains overlap (only when both rows < m; tail rows >= m emit the same
+    zero bytes and scale 1.0 as the zeroed staging rows did).  Call sites: qwen_prefill_fwd qkv and
+    ffn kernels, ds1b/ds7b/dense prefill qkv and ffn kernels; TL_PREFILL_NQ=0 restores the old two-step
+    path in each engine.  Change (b): the 4x32-byte scatter inside m16_qpack128 / m16_qpack_group
+    (qwen_graph.cpp and prefill_m16.h) is now memcpy(blk + r*32, src, 32) instead of a byte loop (pure
+    data movement; A100 probe qpack128 27.2 -> 25.7 us/call).
+    Microbench (A100 spert probe, 4 workers, warm): norm_qpack16 1-row 34.2 us vs 2-row 29.6 us
+    (-13.5 percent, byte-identical output); old rmsnorm16 + qpack128 40.3 us.
+    Correctness: Qwen3-0.6B prefill logits npy byte-identical at N=128/256/512/1024/445/130 (445/130
+    exercise odd and small tail m); DS-1.5B and DS-7B N=128/1024 logits and greedy ids byte-identical;
+    dense Qwen3-1.7B prefill logits byte-identical; attention engine tests unchanged (rel 1.595e-4 at
+    128, 1.813e-4 at 1024; smt2/qsplit/qbs bitwise).
+    Timings (independent processes, warm, 3 alternating pairs):
+      Qwen3-0.6B prefill TTFT med ms (load 4.8-6.2): N=128 82.7 -> 80.4, N=256 160.8 -> 155.6,
+        N=512 322.5 -> 311.3, N=1024 671.6 -> 650.0 (-21.6 ms, -3.2 percent).  qkv phase N=1024
+        152.2 -> 140.5 (-7.7 percent), ffn 398.2 -> 390.0 (-2.1 percent).  Earlier 1-row pilot
+        (load 2.9-3.6): N=1024 min 647.4 -> 635.4, qkv 151.5 -> 141.2.
+      Phase buckets (single regress run): qwen06 qkv split norm+quant 20 -> 9 ms, ffn norm+quant
+        13 -> 8 ms; ds1b N=1024 qkv norm 24.5 -> 13.7, ffn norm 21.5 -> 14.2; ds7b N=1024 qkv norm
+        56.1 -> 40.2, ffn norm 60.9 -> 37.9; dense qwen17 prefill med 320.8 -> 315.7 ms.
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed, llvm 5 files 18 passed;
+      ds1b smoke N=128 418.5 ms; ds7b smoke N=128 1688.0 ms; qwen06 prefill 1024 pass; dense qwen17
+      smoke prefill 285.0 ms, decode 45.48 ms/tok, output coherent.
+    Installed: libime2bridge.so <- w67 faae835219ed3a6c47d42ec5cc7e2804; libds7b.so <- w67
+      9706d05a8d8479ffb3c207bb6699b927; libdense.so <- w67 09bf710cefa9b1247d9472ed49082328.
+      Rollbacks .pre-w67.so = wave 66 53f1cdd1 (libime2bridge) / cd8552a2 (libds7b) / a49f81fb
+      (libdense).
+    Harness: /work/mahiru/tl-campaign/work/w67/ (build_w67t.sh, verify67_a/b.sh, timing67.sh,
+      regress67.sh, timing_ds.sh, results67.txt); probes /tmp/w67 (mbs4..mbs7, mb*.cpp).
+    Next: prefill attention kernel 4.04 ms/layer unchanged; remaining levers softmax exp and
+      epilogue/pack; qwen06 norm+quant buckets are now 9+8 ms.

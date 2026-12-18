@@ -159,6 +159,7 @@ static int g_attn_qs_used = 1;
 static int g_hfuse = 1;   // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
 static int g_qf16 = 1;      // wave 58: 1 = per-head f16 QKV GEMM direct into head-major homes (block mode)
 static int g_of16 = 0;      // wave 60: 1 = f16 o_proj/down staging (block mode, f16 GEMM epilogue + RVV residual add); default off: dense A/B mixed (-1.0..+1.6%)
+static int g_nq = 1;        // wave 67: fused rmsnorm + A16 pack for prefill norms (bitwise)
 static double g_attn_ms = 0.0, g_total_ms = 0.0, g_qkv_ms = 0.0, g_ffn_ms = 0.0;
 static double g_fb[8] = {0};
 static double g_qb[8] = {0};
@@ -342,6 +343,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     if (const char * e = getenv("TL_PREFILL_OF16")) g_of16 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_COL2")) g_col2 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_OA16")) g_oa16 = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_NQ")) g_nq = atoi(e) ? 1 : 0;
     if (g_xor_want && ensure_xor(a) != 0 && !g_xor_built) {
         fprintf(stderr, "dense_prefill: pre-XOR weights unavailable, in-kernel XOR kept\n");
         g_xor_want = 0;
@@ -418,13 +420,18 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
                 double t0 = now_ms();
-                for (int mi = 0; mi < 16; ++mi) {
-                    float * xr = g_xs + ((size_t)si * 16 + mi) * hid;
-                    if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * hid, a->an[l], xr, hid, 1e-6f);
-                    else memset(xr, 0, hid * sizeof(float));
+                if (g_nq) {
+                    norm_qpack16(xb + (size_t)i0 * hid, a->an[l], m, hid,
+                                 pick_a16(ctx, wid, (size_t)(ff / 128) * 2304));
+                } else {
+                    for (int mi = 0; mi < 16; ++mi) {
+                        float * xr = g_xs + ((size_t)si * 16 + mi) * hid;
+                        if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * hid, a->an[l], xr, hid, 1e-6f);
+                        else memset(xr, 0, hid * sizeof(float));
+                    }
+                    quantize_pack16(g_xs + (size_t)si * 16 * hid, hid, nullptr,
+                                    pick_a16(ctx, wid, (size_t)(ff / 128) * 2304));
                 }
-                quantize_pack16(g_xs + (size_t)si * 16 * hid, hid, nullptr,
-                                pick_a16(ctx, wid, (size_t)(ff / 128) * 2304));
                 double t1 = now_ms();
                 if (wid == 0) g_qb[0] += t1 - t0;
                 t0 = now_ms();
@@ -723,13 +730,18 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                for (int mi = 0; mi < 16; ++mi) {
-                    float * xr = g_xs + ((size_t)si * 16 + mi) * hid;
-                    if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * hid, a->fn[l], xr, hid, 1e-6f);
-                    else memset(xr, 0, hid * sizeof(float));
+                if (g_nq) {
+                    norm_qpack16(xb + (size_t)i0 * hid, a->fn[l], m, hid,
+                                 pick_a16(ctx, wid, (size_t)(ff / 128) * 2304));
+                } else {
+                    for (int mi = 0; mi < 16; ++mi) {
+                        float * xr = g_xs + ((size_t)si * 16 + mi) * hid;
+                        if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * hid, a->fn[l], xr, hid, 1e-6f);
+                        else memset(xr, 0, hid * sizeof(float));
+                    }
+                    quantize_pack16(g_xs + (size_t)si * 16 * hid, hid, nullptr,
+                                    pick_a16(ctx, wid, (size_t)(ff / 128) * 2304));
                 }
-                quantize_pack16(g_xs + (size_t)si * 16 * hid, hid, nullptr,
-                                pick_a16(ctx, wid, (size_t)(ff / 128) * 2304));
                 t1 = now_ms();
                 if (wid == 0) g_fb[2] += t1 - t0;
                 t0 = now_ms();

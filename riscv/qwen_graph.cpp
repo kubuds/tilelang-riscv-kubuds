@@ -497,7 +497,7 @@ static void m16_qpack128(const float * a, int K, uint8_t * out) {
                 for (int sub = 0; sub < 2; ++sub) {
                     for (int r = 0; r < 4; ++r) {
                         const int8_t * src = tmp + (g * 8 + sub * 4 + r) * 128 + kb * 32;
-                        for (int j = 0; j < 32; ++j) blk[r * 32 + j] = (uint8_t)src[j];
+                        memcpy(blk + r * 32, src, 32);
                     }
                     m16_pack128(blk, gb + g * 1152 + kb * 128 + sub * 64,
                                 gb + g * 1152 + 512 + kb * 128 + sub * 64);
@@ -525,7 +525,7 @@ static inline void m16_qpack_group(const int8_t * tmp, const float * sc, uint8_t
             for (int sub = 0; sub < 2; ++sub) {
                 for (int r = 0; r < 4; ++r) {
                     const int8_t * src = tmp + (g * 8 + sub * 4 + r) * 128 + kb * 32;
-                    for (int j = 0; j < 32; ++j) blk[r * 32 + j] = (uint8_t)src[j];
+                    memcpy(blk + r * 32, src, 32);
                 }
                 m16_pack128(blk, gb + g * 1152 + kb * 128 + sub * 64,
                             gb + g * 1152 + 512 + kb * 128 + sub * 64);
@@ -536,6 +536,107 @@ static inline void m16_qpack_group(const int8_t * tmp, const float * sc, uint8_t
             _Float16 h = (_Float16)sc[g * 8 + r];
             for (int j = 0; j < 8; ++j) va[r * 8 + j] = h;
         }
+    }
+}
+
+// wave 67: fused rmsnorm + A16 pack.  Replaces the per-block staging loop
+// (rmsnorm_v over 16 rows into g_xs, then quantize_pack16 reading the 64 KB
+// staging buffer back) with one pass: per-row rstd uses the exact rmsnorm_v
+// vfredusum chain, then every 128-element k group is normalised straight from
+// x (same two multiplies as rmsnorm_v pass 2) and quantised/packed into A16
+// (same absmax, scale and rounding ops as m16_qpack128).  Rows >= m of a tail
+// block are zero, exactly like the zeroed staging rows were.  Output bytes are
+// identical to the two-step path.
+// wave 67: fused rmsnorm + A16 pack.  Replaces the per-block staging loop
+// (rmsnorm_v over 16 rows into g_xs, then quantize_pack16 reading the 64 KB
+// staging buffer back) with one pass: per-row rstd uses the exact rmsnorm_v
+// vfredusum chain, then every 128-element k group is normalised straight from
+// x (same two multiplies as rmsnorm_v pass 2) and quantised/packed into A16
+// (same absmax, scale and rounding ops as m16_qpack128).  Pairs of rows are
+// interleaved so the vfredmax and scalar scale chains overlap; every per-row
+// operation is unchanged, so the output bytes are identical.  Rows >= m of a
+// tail block are zero, exactly like the zeroed staging rows were.
+static void norm_qpack16(const float * __restrict x, const float * __restrict w, int m,
+                         int K, uint8_t * out) {
+    const int ng = K / 128;
+    int8_t tmp[16 * 128] __attribute__((aligned(64)));
+    float rstd[16];
+    for (int r = 0; r < 16; ++r) {
+        if (r >= m) { rstd[r] = 0.0f; continue; }
+        const float * xr = x + (size_t)r * K;
+        vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+        int i = 0;
+        while (i < K) {
+            size_t vl = __riscv_vsetvl_e32m4((size_t)(K - i));
+            vfloat32m4_t v = __riscv_vle32_v_f32m4(xr + i, vl);
+            red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, vl), red, vl);
+            i += (int)vl;
+        }
+        rstd[r] = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)K + 1e-6f);
+    }
+    for (int gi = 0; gi < ng; ++gi) {
+        uint8_t * gb = out + (size_t)gi * 2304;
+        float sc[16];
+        const size_t vl = __riscv_vsetvl_e32m4(128);
+        vfloat32m4_t wv = __riscv_vle32_v_f32m4(w + (size_t)gi * 128, vl);
+        for (int r = 0; r < 16; r += 2) {
+            if (r + 1 >= m) {
+                for (int k = 0; k < 2 && r + k < 16; ++k) {
+                    const int rr = r + k;
+                    if (rr >= m) {
+                        sc[rr] = 1.0f;
+                        __riscv_vse8_v_i8m1(tmp + rr * 128, __riscv_vmv_v_x_i8m1((int8_t)0, vl), vl);
+                        continue;
+                    }
+                    vfloat32m4_t v = __riscv_vle32_v_f32m4(x + (size_t)rr * K + (size_t)gi * 128, vl);
+                    vfloat32m4_t y = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(v, rstd[rr], vl), wv, vl);
+                    vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
+                    vfloat32m1_t mm = __riscv_vfredmax_vs_f32m4_f32m1(__riscv_vfabs_v_f32m4(y, vl), seed, vl);
+                    float mx = __riscv_vfmv_f_s_f32m1_f32(mm);
+                    _Float16 h = (_Float16)(mx > 1e-12f ? mx / 127.0f : 1.0f);
+                    if ((float)h <= 0.f) h = (_Float16)1.0f;
+                    sc[rr] = (float)h;
+                    vfloat32m4_t q = __riscv_vfmul_vf_f32m4(y, 1.0f / (float)h, vl);
+                    vint32m4_t qi = __riscv_vfcvt_x_f_v_i32m4(q, vl);
+                    qi = __riscv_vmax_vx_i32m4(qi, -127, vl);
+                    qi = __riscv_vmin_vx_i32m4(qi, 127, vl);
+                    vint16m2_t q16 = __riscv_vncvt_x_x_w_i16m2(qi, vl);
+                    vint8m1_t q8 = __riscv_vncvt_x_x_w_i8m1(q16, vl);
+                    __riscv_vse8_v_i8m1(tmp + rr * 128, q8, vl);
+                }
+                continue;
+            }
+            vfloat32m4_t v0 = __riscv_vle32_v_f32m4(x + (size_t)r * K + (size_t)gi * 128, vl);
+            vfloat32m4_t v1 = __riscv_vle32_v_f32m4(x + (size_t)(r + 1) * K + (size_t)gi * 128, vl);
+            vfloat32m4_t y0 = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(v0, rstd[r], vl), wv, vl);
+            vfloat32m4_t y1 = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(v1, rstd[r + 1], vl), wv, vl);
+            vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
+            vfloat32m1_t m0 = __riscv_vfredmax_vs_f32m4_f32m1(__riscv_vfabs_v_f32m4(y0, vl), seed, vl);
+            vfloat32m1_t m1 = __riscv_vfredmax_vs_f32m4_f32m1(__riscv_vfabs_v_f32m4(y1, vl), seed, vl);
+            float mx0 = __riscv_vfmv_f_s_f32m1_f32(m0);
+            float mx1 = __riscv_vfmv_f_s_f32m1_f32(m1);
+            _Float16 h0 = (_Float16)(mx0 > 1e-12f ? mx0 / 127.0f : 1.0f);
+            _Float16 h1 = (_Float16)(mx1 > 1e-12f ? mx1 / 127.0f : 1.0f);
+            if ((float)h0 <= 0.f) h0 = (_Float16)1.0f;
+            if ((float)h1 <= 0.f) h1 = (_Float16)1.0f;
+            sc[r] = (float)h0;
+            sc[r + 1] = (float)h1;
+            vfloat32m4_t q0 = __riscv_vfmul_vf_f32m4(y0, 1.0f / (float)h0, vl);
+            vfloat32m4_t q1 = __riscv_vfmul_vf_f32m4(y1, 1.0f / (float)h1, vl);
+            vint32m4_t i0 = __riscv_vfcvt_x_f_v_i32m4(q0, vl);
+            vint32m4_t i1 = __riscv_vfcvt_x_f_v_i32m4(q1, vl);
+            i0 = __riscv_vmax_vx_i32m4(i0, -127, vl);
+            i1 = __riscv_vmax_vx_i32m4(i1, -127, vl);
+            i0 = __riscv_vmin_vx_i32m4(i0, 127, vl);
+            i1 = __riscv_vmin_vx_i32m4(i1, 127, vl);
+            vint16m2_t a0 = __riscv_vncvt_x_x_w_i16m2(i0, vl);
+            vint16m2_t a1 = __riscv_vncvt_x_x_w_i16m2(i1, vl);
+            vint8m1_t b0 = __riscv_vncvt_x_x_w_i8m1(a0, vl);
+            vint8m1_t b1 = __riscv_vncvt_x_x_w_i8m1(a1, vl);
+            __riscv_vse8_v_i8m1(tmp + r * 128, b0, vl);
+            __riscv_vse8_v_i8m1(tmp + (r + 1) * 128, b1, vl);
+        }
+        m16_qpack_group(tmp, sc, gb);
     }
 }
 
@@ -1631,6 +1732,7 @@ static int     g_of16 = 1;           // wave 59: 1 = f16 o_proj/down staging (bl
 static int     g_directkv = 1;       // wave 43: 1 = attention reads K/V from the decode fp16 mirror directly
 static int     g_lm8 = 1;            // wave 43: 1 = lm_head split over 8 workers (two streams)
 static int     g_col2 = 1;           // wave 52: two-stream column mode for 2..4 token blocks (bitwise)
+static int     g_nq = 1;             // wave 67: fused rmsnorm + A16 pack for prefill norms (bitwise)
 static int     g_oa16 = 1;           // wave 53: attention epilogue writes A16 for o_proj (bitwise)
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
@@ -1715,6 +1817,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     }
     if (const char * e = getenv("TL_PREFILL_COL2")) {
         g_col2 = atoi(e) ? 1 : 0;
+    }
+    if (const char * e = getenv("TL_PREFILL_NQ")) {
+        g_nq = atoi(e) ? 1 : 0;
     }
     if (const char * e = getenv("TL_PREFILL_OA16")) {
         g_oa16 = atoi(e) ? 1 : 0;
@@ -1868,11 +1973,16 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
                 double t0 = now_ms();
-                for (int mi = 0; mi < 16; ++mi) {
-                    if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * HID, a->an[l], g_xs[si][mi], HID, 1e-6f);
-                    else memset(g_xs[si][mi], 0, HID * sizeof(float));
+                if (g_nq) {
+                    norm_qpack16(xb + (size_t)i0 * HID, a->an[l], m, HID,
+                                 pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
+                } else {
+                    for (int mi = 0; mi < 16; ++mi) {
+                        if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * HID, a->an[l], g_xs[si][mi], HID, 1e-6f);
+                        else memset(g_xs[si][mi], 0, HID * sizeof(float));
+                    }
+                    quantize_pack16(g_xs[si][0], HID, qai, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
                 }
-                quantize_pack16(g_xs[si][0], HID, qai, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
                 double t1 = now_ms();
                 if (wid == 0) g_qb[0] += t1 - t0;
                 t0 = now_ms();
@@ -2154,11 +2264,16 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                for (int mi = 0; mi < 16; ++mi) {
-                    if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * HID, a->fn[l], g_xs[si][mi], HID, 1e-6f);
-                    else memset(g_xs[si][mi], 0, HID * sizeof(float));
+                if (g_nq) {
+                    norm_qpack16(xb + (size_t)i0 * HID, a->fn[l], m, HID,
+                                 pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
+                } else {
+                    for (int mi = 0; mi < 16; ++mi) {
+                        if (mi < m) rmsnorm_v(xb + (size_t)(i0 + mi) * HID, a->fn[l], g_xs[si][mi], HID, 1e-6f);
+                        else memset(g_xs[si][mi], 0, HID * sizeof(float));
+                    }
+                    quantize_pack16(g_xs[si][0], HID, qai, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
                 }
-                quantize_pack16(g_xs[si][0], HID, qai, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
                 t1 = now_ms();
                 if (wid == 0) g_fb[2] += t1 - t0;
                 t0 = now_ms();
