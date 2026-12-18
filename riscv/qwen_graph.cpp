@@ -1791,13 +1791,20 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     const size_t qneed = (size_t)NH * npad * HD, kvneed = (size_t)NKV * npad * HD;
     if (qneed > g_qh_cap) {
         free(g_qh);
-        g_qh = (_Float16 *)calloc(qneed, sizeof(_Float16));
+        size_t qbytes = qneed * sizeof(_Float16);
+        qbytes = (qbytes + 63) & ~(size_t)63;
+        g_qh = (_Float16 *)aligned_alloc(64, qbytes);
+        memset(g_qh, 0, qbytes);
         g_qh_cap = qneed;
     }
     if (kvneed > g_kvh_cap) {
         free(g_kh); free(g_vh);
-        g_kh = (_Float16 *)calloc(kvneed, sizeof(_Float16));
-        g_vh = (_Float16 *)calloc(kvneed, sizeof(_Float16));
+        size_t kvbytes = kvneed * sizeof(_Float16);
+        kvbytes = (kvbytes + 63) & ~(size_t)63;
+        g_kh = (_Float16 *)aligned_alloc(64, kvbytes);
+        g_vh = (_Float16 *)aligned_alloc(64, kvbytes);
+        memset(g_kh, 0, kvbytes);
+        memset(g_vh, 0, kvbytes);
         g_kvh_cap = kvneed;
     }
     if (npad > n)

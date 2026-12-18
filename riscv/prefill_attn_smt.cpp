@@ -362,6 +362,9 @@ static inline void qk_block_m32(const f16 *q, const f16 *k, long kstride, float 
 // wave 16: 32-row PV. P tiles [kg][half4][64]; two Vt tiles per pass (one ds
 // pair), 8 passes cover 16 ds. Eight accumulators = 4 halves x 2 ds; O layout
 // per half is unchanged ([ds][q][8], 1024 floats per 8-row group).
+// wave 66: pv_block_m32_first is the same kernel with the eight accumulator
+// loads replaced by zero fills, used for a qblock's first key block so the
+// 32 KB O buffer no longer needs a separate zero pass and its first read.
 static inline void pv_block_m32(const f16 *p, const f16 *v, float *o0, float *o1,
                                 float *o2, float *o3, int nkg) {
     const f16 *pp = p, *vv;
@@ -382,6 +385,65 @@ static inline void pv_block_m32(const f16 *p, const f16 *v, float *o0, float *o1
             "vle32.v v26, (%[o2])\n\t" "addi %[o2], %[o2], -256\n\t"
             "vle32.v v28, (%[o3])\n\t" "addi %[o3], %[o3], 256\n\t"
             "vle32.v v30, (%[o3])\n\t" "addi %[o3], %[o3], -256\n\t"
+            "1:\n\t"
+            "vsetvli t0, zero, e16, m2\n\t"
+            "vle16.v v8, (%[v])\n\t"
+            "vsetvli t0, zero, e16, m1\n\t"
+            "vle16.v v2, (%[p])\n\t"
+            "addi t1, %[p], 128\n\t" "vle16.v v3, (t1)\n\t"
+            "addi t1, %[p], 256\n\t" "vle16.v v4, (t1)\n\t"
+            "addi t1, %[p], 384\n\t" "vle16.v v5, (t1)\n\t"
+            "smt.vfwmadot v16, v2, v8\n\t"
+            "smt.vfwmadot v18, v2, v9\n\t"
+            "smt.vfwmadot v20, v3, v8\n\t"
+            "smt.vfwmadot v22, v3, v9\n\t"
+            "smt.vfwmadot v24, v4, v8\n\t"
+            "smt.vfwmadot v26, v4, v9\n\t"
+            "smt.vfwmadot v28, v5, v8\n\t"
+            "smt.vfwmadot v30, v5, v9\n\t"
+            "addi %[v], %[v], 1024\n\t" "addi %[v], %[v], 1024\n\t"
+            "addi %[p], %[p], 512\n\t"
+            "addi %[cnt], %[cnt], -1\n\t"
+            "bnez %[cnt], 1b\n\t"
+            "vsetvli t0, zero, e32, m2\n\t"
+            "vse32.v v16, (%[o0])\n\t" "addi %[o0], %[o0], 256\n\t"
+            "vse32.v v18, (%[o0])\n\t"
+            "vse32.v v20, (%[o1])\n\t" "addi %[o1], %[o1], 256\n\t"
+            "vse32.v v22, (%[o1])\n\t"
+            "vse32.v v24, (%[o2])\n\t" "addi %[o2], %[o2], 256\n\t"
+            "vse32.v v26, (%[o2])\n\t"
+            "vse32.v v28, (%[o3])\n\t" "addi %[o3], %[o3], 256\n\t"
+            "vse32.v v30, (%[o3])\n\t"
+            : [v]"+r"(vv), [p]"+r"(pp), [cnt]"+r"(cnt),
+              [o0]"+r"(a0), [o1]"+r"(a1), [o2]"+r"(a2), [o3]"+r"(a3)
+            :
+            : "cc","memory","t0","t1",
+              "v2","v3","v4","v5","v8","v9","v10","v11","v12","v13","v14","v15",
+              "v16","v17","v18","v19","v20","v21","v22","v23",
+              "v24","v25","v26","v27","v28","v29","v30","v31");
+    }
+}
+
+static inline void pv_block_m32_first(const f16 *p, const f16 *v, float *o0, float *o1,
+                                float *o2, float *o3, int nkg) {
+    const f16 *pp = p, *vv;
+    float *a0 = o0, *a1 = o1, *a2 = o2, *a3 = o3;
+    for (int pass = 0; pass < 8; pass++) {
+        vv = v + pass * 128;
+        pp = p;
+        a0 = o0 + pass * 128; a1 = o1 + pass * 128;
+        a2 = o2 + pass * 128; a3 = o3 + pass * 128;
+        long cnt = nkg;
+        __asm__ volatile(
+            "vsetvli t0, zero, e32, m2\n\t"
+            "vmv.v.i v16, 0\n\t"
+            "vmv.v.i v18, 0\n\t"
+            "vmv.v.i v20, 0\n\t"
+            "vmv.v.i v22, 0\n\t"
+            "vmv.v.i v24, 0\n\t"
+            "vmv.v.i v26, 0\n\t"
+            "vmv.v.i v28, 0\n\t"
+            "vmv.v.i v30, 0\n\t"
             "1:\n\t"
             "vsetvli t0, zero, e16, m2\n\t"
             "vle16.v v8, (%[v])\n\t"
@@ -604,8 +666,6 @@ const int nqb = N / BM64E;
         const int nkb = (q0 + BM64E - 1 + BN) / BN;
         float msmin[2][8];
         for (int hi = 0; hi < nh; hi++) {
-            float *ot0 = ots[hi];
-            for (int t = 0; t < BM64E * HD; t++) ot0[t] = 0.0f;
             for (int g = 0; g < BM64E / 8; g++)
                 for (int t = 0; t < 64; t++) lvs[hi][g * 64 + t] = 0.0f;
             for (int t = 0; t < 8 * 64; t++) mss[hi][t] = -1e30f;
@@ -781,7 +841,10 @@ const int nqb = N / BM64E;
                 }
                 {
                     float *ob = ot + g * 4096;
-                    pv_block_m32(w.pt, w.vtcm, ob, ob + 1024, ob + 2048, ob + 3072, nkg);
+                    if (kb == 0)
+                        pv_block_m32_first(w.pt, w.vtcm, ob, ob + 1024, ob + 2048, ob + 3072, nkg);
+                    else
+                        pv_block_m32(w.pt, w.vtcm, ob, ob + 1024, ob + 2048, ob + 3072, nkg);
                 }
                 }
             }

@@ -2527,3 +2527,48 @@ variant is the only lever left for the near-tie flips.
     Next: prefill attention kernel is 4.10 ms/layer at N=1024; remaining phases softmax exp ~1.1,
       qk/pv 0.78+0.78, epilogue 0.57, packq 0.29, packv 0.25, packk 0.17, copykv 0.19.  Engine attn
       bimodality (116-122 vs 132 ms across processes) is still unexplained; kernel probe is stable.
+
+96. wave 66 (2026-12-18): prefill Q/K/V fp16 buffer 64-byte alignment + first-keyblock PV zero-init (bitwise).
+    Motivation (wave 65 hand-off): prefill attention kernel 4.10 ms/layer at N=1024; engine attn phase
+    was bimodal across processes (116-122 vs 132 ms) while the kernel probe stayed stable, and the
+    Q/K/V fp16 staging buffers g_qh/g_kh/g_vh came from calloc.  An LD_PRELOAD allocator log on K3
+    (glibc) showed calloc returns 16 mod 64 addresses: at N=1024 g_qh base mod128 = 16 or 80,
+    g_kh 32/96, g_vh 48/112; every 128-byte vector load in pack_q/pack_k then crosses two cache
+    lines.  Change (a): riscv/qwen_graph.cpp, ds1b_prefill.cpp, ds7b_prefill.cpp allocate the
+    prefill Q/K/V fp16 buffers (and zero them) with aligned_alloc(64) + memset instead of calloc.
+    No arithmetic change.
+    Change (b): riscv/prefill_attn_smt.cpp adds pv_block_m32_first, the pv_block_m32 micro kernel
+    with the eight O accumulator loads replaced by vmv.v.i zero, and attn_pair_e calls it for
+    kb == 0 of each qblock; the per-qblock 32 KB O zero loop is removed.  The first key block
+    always runs for both 32-row halves, and smt.vfwmadot accumulation starts from exact 0.0f
+    exactly as it did from the zero-filled buffer, so A16/O output is byte-identical.
+    Correctness: kernel A16 dumps byte-identical to wave 65 at N=64/128/256/512/1024/1088/2048 and
+    O dump at N=1024 a16=0; attention engine tests rel 1.595e-4 (128) / 1.813e-4 (1024), smt2 256
+    bitwise, qsplit 128 bitwise, qbs 1024 DS1/DS7 bitwise; Qwen3-0.6B prefill logits npy
+    byte-identical at N=128/256/512/1024/445/130; DS-1.5B and DS-7B logits/ids byte-identical at
+    N=128/1024; dense qwen17 prefill logits byte-identical.
+    Timings (independent processes, warm):
+      Kernel probe N=1024 a16=1, 12 reps, 3 alternating pairs: wave 65 4.09-4.12 ms/layer min
+        (mean 4.19-4.21) -> 4.04-4.08 min (mean 4.09-4.13), -0.08..-0.10 mean (~-2 percent);
+        a16=0 neutral (3.99-4.00 vs 4.00-4.03 min).
+      Qwen3-0.6B prefill (3 alternating process pairs, steps 8, load 3.2-5.6): attn phase N=128
+        7.7-7.9 -> 7.5, N=256 17.3-18.2 -> 16.7-16.8, N=512 43.7-43.9 -> 40.8, N=1024 118.9-122.0
+        -> 116.2-116.8 ms; qkv N=1024 153.0-153.8 -> 149.9-151.0 ms; TTFT N=128 82.4-82.9 -> 81.4-81.6,
+        N=256 158.7-160.1 -> 158.1-158.7, N=512 318.8-320.8 -> 314.8-316.5, N=1024 662.1-671.5 ->
+        658.7-662.5 ms.  The alignment alone (before change b, 3 pairs at load 2.8-3.6) gave attn
+        N=1024 121.3-122.0 -> 118.8-119.7, qkv 152.4-153.1 -> 148.9-150.5, TTFT 649.2-657.6 ->
+        646.4-654.4 ms.
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed, llvm 5 files 18 passed;
+      ds1b smoke N=128 400.3 ms; ds7b smoke N=128 1766.5 ms; qwen06 prefill 1024 pass; dense qwen17
+      smoke prefill 292.9 ms, decode 45.45 ms/tok, output coherent.
+    Installed: libime2bridge.so <- w66 53f1cdd1f92b2d90c2a9b50cb8a0cbd6; libds7b.so <- w66
+      cd8552a2df2c3c5ea154d3970c6ae0c2; libdense.so <- w66 a49f81fb361f565376f90ff37f504428.
+      Rollbacks .pre-w66.so = wave 65 b1dff28f (libime2bridge) / 0b0c9269 (libds7b) / 6b635ab0
+      (libdense).
+    Harness: /work/mahiru/tl-campaign/work/w66/ (build_w66.sh, verify66_a/b.sh, timing66.sh,
+      regress66.sh); probes /tmp/w66 (base_probe/v1/v2/v3/v5_probe, ph_probe, dumps).
+    Next: prefill attention kernel 4.04-4.08 ms/layer min at N=1024; remaining levers softmax exp
+      and epilogue/pack in the attention kernel.  Tried and rejected: vectorized epilogue scale path
+      (vfdiv/vfrdiv + vrgather removal, bitwise but +0.18 ms/layer slower); amax on raw O then scale
+      (bitwise, +0.2 ms slower from codegen shift); 2x unrolled quant loop (no gain).  Engine attn
+      bimodality was the calloc Q/K/V alignment.
