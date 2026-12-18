@@ -2482,3 +2482,48 @@ variant is the only lever left for the near-tie flips.
       packv 0.25, packk 0.17. Also stopped the K3 sddm-session bianbu-update-backend socket
       (ExecCondition loop every second, ~1 X100 core) - reversible with systemctl --user -M
       sddm@.host start bianbu-update-backend.socket.
+
+95. wave 65 (2026-12-18): prefill attention head-pair V block sharing and causal-diagonal tile skip (bitwise).
+    Motivation (wave 64 hand-off): prefill attention kernel 4.44 ms/layer at N=1024 (a16=1); phase probe:
+    softmax exp ~1.1, qk/pv 0.78+0.78 (vmadot issue floor), epilogue 0.57, copykv 0.38, packq 0.29,
+    packv 0.25, packk 0.17.  The V block copy (16 KB heap->TCM) ran once per (kb, query head), so the
+    two GQA query heads of a KV head copied the same block twice, and the causal-diagonal key block
+    ran mask/exp over all 8 key tiles for every 8-row group even though tiles j > u are fully masked.
+    Change (a), riscv/prefill_attn_smt.cpp: attn_head_e -> attn_pair_e, which runs one or two query
+    heads of a KV head together.  Worker launch adds a shared-pair TCM layout (ot2 at 0, qp/qp2 65536/
+    81920, s 98304, pt 106496, vtcm 110592, kp 126976; requires both head O buffers + full K pack in
+    TCM, i.e. N <= 1024 on the 384 KB TCM; N > 1024 keeps the wave-64 layout and the single-head
+    loop, verified bitwise at N=1088/1280/2048).  Both heads share one V block copy per key block;
+    q-block pairing and every per-head arithmetic step are unchanged, so the output is bitwise equal.
+    Change (b): causal-diagonal block (kb*BN == q0) per 8-row group only runs the mask loop, tmax tree
+    and exp loop over tiles j < jlim = u+1 (u = group index inside the block), zeroes the skipped P
+    tiles that pv still reads, and the g=0 diagonal half uses qk_block_m32 with npass=2 and
+    pv_block_m32 with nkg=4 (tiles 4-7 are masked for rows q0..q0+31).  Skipped tiles would only
+    have added ~2^-120 to psum (below f32 resolution of every row sum) and their f16 P was zero; an
+    odd jlim runs one single-tile exp tail with the same operation order.  O and A16 dumps are
+    byte-identical to wave 64 at N=64/128/192/256/512/1024/1088/1280/2048.
+    Correctness: attention engine tests rel 1.595e-4 (128) / 1.813e-4 (1024), smt2 N=256 bitwise,
+    qsplit 128 bitwise (qs=1/2/3, odd and even head counts), qbs 1024 DS1/DS7 bitwise; Qwen3-0.6B
+    prefill logits and greedy ids npy byte-identical at N=128/256/512/1024/445/130; DS-1.5B and
+    DS-7B logits/ids byte-identical at N=128/1024; dense qwen17 smoke output identical.
+    Timings (independent processes, warm; load 2.2-2.7 probes, 3.4-3.6 engine):
+      Kernel probe (bench/w39_main shape, N=1024, a16=1, 12 reps, 4 alternating pairs): wave 64
+        4.41-4.51 ms/layer min (mean 4.52-4.60) -> 4.09-4.18 min (mean 4.17-4.23), -0.30..-0.35
+        ms/layer (-7..-8 percent); engine-stride hs probe 4.40-4.45 -> 4.10-4.11; N=128/256/512
+        0.24/0.60/1.54 -> 0.23/0.54/1.38 ms/layer (-10 percent at 256/512).
+      Qwen3-0.6B prefill (3 alternating process pairs, steps 8): attn phase med N=128 8.0 -> 7.8,
+        N=256 19.0 -> 18.2, N=512 46.9 -> 43.9, N=1024 131.6 -> 118.1 ms (old still bimodal
+        122.9/132.8/131.6, new 116.6/122.2/118.1); TTFT med N=128 82.9 -> 82.5, N=256 161.7 ->
+        159.3, N=512 324.1 -> 320.4, N=1024 669.7 -> 659.7 ms (-10.0 ms, -1.5 percent).
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed, llvm 5 files 18 passed;
+      ds1b smoke N=128 401.6 ms; ds7b smoke N=128 1714.1 ms; qwen06 prefill 1024 pass; dense qwen17
+      smoke prefill 291.4 ms, decode 45.32 ms/tok, output coherent.
+    Installed: libime2bridge.so <- w65 b1dff28fbfbc9a510dd47cf01407b852; libds7b.so <- w65
+      0b0c926935e4c12cc77b9286f872f00a; libdense.so <- w65 6b635ab0113f7bddeb62f41b09ede30c.
+      Rollbacks .pre-w65.so = wave 64 03fe5fc1 (libime2bridge) / ccfd5287 (libds7b) / b89d05de
+      (libdense).
+    Harness: /work/mahiru/tl-campaign/work/w65/ (build_w65.sh, w65_verify*.sh, timing_w65.sh,
+      regress65.log, w65_kernel_tests.sh); probes /tmp/w65 (base/cand _probe/_hs, dumps).
+    Next: prefill attention kernel is 4.10 ms/layer at N=1024; remaining phases softmax exp ~1.1,
+      qk/pv 0.78+0.78, epilogue 0.57, packq 0.29, packv 0.25, packk 0.17, copykv 0.19.  Engine attn
+      bimodality (116-122 vs 132 ms across processes) is still unexplained; kernel probe is stable.
