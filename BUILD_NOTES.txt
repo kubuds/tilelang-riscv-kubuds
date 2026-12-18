@@ -2614,3 +2614,49 @@ variant is the only lever left for the near-tie flips.
       regress67.sh, timing_ds.sh, results67.txt); probes /tmp/w67 (mbs4..mbs7, mb*.cpp).
     Next: prefill attention kernel 4.04 ms/layer unchanged; remaining levers softmax exp and
       epilogue/pack; qwen06 norm+quant buckets are now 9+8 ms.
+
+98. wave 68 (2026-12-18): silu + A16 pack on f16 gate/up staging via exp2 degree-3
+    polynomial with scalar-broadcast Horner (qwen06 prefill block mode; TL_PREFILL_SILU2=0
+    restores the wave-42 rec7 path, bitwise equal to wave 67).
+    Motivation: silu is ~51 ms of the 0.6B N=1024 TTFT (8 percent). The wave-42 rec7 path
+    evaluates exp(-x) with a degree-6 Taylor on rr = t - round(t/LN2)*LN2 after clamping
+    -x to +-80; replacing it with the attention softmax's degree-3 minimax 2^f polynomial
+    (max rel error 1.76e-4, f = z - ni, z = -x*log2(e) clamped to +-80*log2(e), same
+    saturation point) and the unchanged vfrec7 + 2 Newton reciprocal cuts 8 of the 27
+    m4 vector ops in the row loop. The polynomial uses mul/add with scalar broadcasts,
+    not vfmadd with vector constants: with vector constants GCC hoisted three
+    vfloat32m4_t and spilled them to a vlenb-indexed stack slot (3 x vl4re32 512 B
+    reloads and 2 csrr vlenb per row), which measured 10-25 percent SLOWER in the engine
+    (silu 49 -> 56-70 ms) although the same source was 10-16 percent faster in an
+    isolated single-core probe. With scalar-broadcast mul/add and no live constant
+    vectors the clone has no 4-register spills (2 single-register spill ops total, vs 3
+    v4 spills in the naive form). absmax + quant also read the result register directly
+    (same intrinsics and order as m16_absmax128 / m16_quant128, no row[128] round trip).
+    Probe (one A100 core, 16x3072, 8 workers): old rec7 180-193 us per call -> 151-161 us
+    (-9.5..-16 percent); A16 output bytes identical to rec7 on uniform and edge-case
+    datasets (0/884736 bytes). Engine logits move maxdiff 0.47-0.95 (rel 1.8-4.3 percent:
+    the 1.76e-4 polynomial rounding flips a handful of int8 boundaries), argmax equal,
+    greedy 16 ids identical at N=128/256/512/1024/445/130, same-process repeat 0.0.
+    Engine same-process A/B (TL_PREFILL_SILU2=0/1, load 2.9): silu bucket N=1024
+    46 -> 44.5 ms, gate+up 187 -> 184.5, TTFT 646.5 -> 639.3-641.2 ms; TL_PREFILL_SILU2=0
+    logits bitwise equal to wave 67 (N=1024 npy cmp).
+    Independent processes, 3 alternating pairs (load 3.3-5.1), medians old -> new:
+    N=128 79.6 -> 79.5, N=256 153.9 -> 152.8, N=512 307.4 -> 303.9, N=1024 647.9 -> 636.7 ms
+    (min 644.0 -> 634.6; -1.1 percent at 512, -1.7 percent at 1024).
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed, llvm 5 files
+    18 passed; attention engine tests rel 1.595e-4 (128) / 1.813e-4 (1024), TCM 393216;
+    ds1b smoke N=128 395.5 ms; ds7b smoke 1724.9 ms; dense qwen17 smoke prefill 290.1 ms,
+    decode 45.32 ms/tok coherent.
+    Installed: libime2bridge.so <- w68 05e65bde03ae4ec716a15d92b4f5599d; ds7b/dense
+    sources untouched (libds7b.so / libdense.so stay wave 67 9706d05a / 09bf710c).
+    Rollback .pre-w68.so = wave 67 faae835219ed3a6c47d42ec5cc7e2804.
+    Harness: /work/mahiru/tl-campaign/work/w68/ (build_w68t.sh, verify68_a/b.sh,
+      timing68.sh, regress68.sh, ab_silu2.py, ab_silu2b.py, ab_silu2c.py, results68.txt);
+      probes /tmp/w68 (silu2.cpp, silu2b/c/d/e.cpp, silu3.cpp, silu3b.cpp).
+    Tried and rejected: 1 Newton step (probe 151.6 vs 161.4 us, 0.009 percent of probe
+    A16 bytes differ by one int8 LSB; 2NR was byte-identical and kept); vector-constant
+    fma polynomial (spill slowdown above); delayed u load + register quant with vector
+    constants (v2, same spill problem).
+    Next: prefill attention kernel 4.04 ms/layer unchanged; qwen06 silu is now ~44 ms
+    (absmax vfredmax 57 ns + scalar h/fdiv chain + exp chain); remaining attention levers
+    softmax exp and epilogue/pack.
