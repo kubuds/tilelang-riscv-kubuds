@@ -2873,3 +2873,46 @@ variant is the only lever left for the near-tie flips.
     probes in /tmp/w72.
     Next: kernel probe 3.77-3.82 ms/layer (a16=1); softmax exp ~1.0 ms,
     pack_q ~0.28, pack_v ~0.25, copykv ~0.19, epilogue pass2 ~0.16.
+103. wave 73 (2026-12-19): prefill attention m32 GEMM k-loop runs under one vtype (bitwise)
+    qk_block_m32, pv_block_m32 and pv_block_m32_first switched vtype twice
+    per k step: one e16,m2 load for the K (or Vt) register pair, then back to
+    e16,m1 for the Q (or P) tile loads.  The K/Vt pair is now two e16,m1
+    128 B loads (v8 at +0, v9 at +128, same bytes and same register halves)
+    and e16,m1 is set once before the loop, so the inner loop emits no
+    vsetvli at all; vmadot operands, arithmetic and stores are unchanged.
+    Timing: kernel probe (attn_ab.py, full libs, N=1024 a16=1, 4 alternating
+    pairs, independent processes, load 3.63): dense layout old min
+    3.777-3.829 (avg 3.809) / mean 3.838-3.881 (avg 3.861) -> new min
+    3.692-3.785 (avg 3.741) / mean 3.739-3.809 (avg 3.773) ms/layer
+    (min -1.8 percent, mean -2.3 percent).  Standalone tm probe 4 pairs
+    (load 4.58): min avg 3.769 -> 3.707 (-1.6 percent), mean 3.815-3.846 ->
+    3.718-3.770 (one old outlier 4.130; avg -2.1 percent excluding it).
+    Engine 3 alternating pairs independent processes: attention phase
+    N=1024 avg 107.17 -> 105.53 ms (-1.5 percent), N=128 6.70 -> 6.70 ms;
+    TTFT medians 128 78.5 -> 78.2, 256 151.0 -> 151.1, 512 301.0 -> 300.7,
+    1024 631.9 -> 625.1 ms (FFN/load noise).
+    Correctness: standalone O/A16 dumps bitwise equal at N=64/128/256/512/
+    1024/2048; Qwen3-0.6B prefill logits npy byte-identical at N=128/256/512/
+    1024/445/130 and decode16 greedy ids equal at 128/512/1024; attention
+    engine tests rel 1.595e-4 (128) / 1.813e-4 (1024), TCM 393216; DS-1.5B
+    N=128/1024 and DS-7B N=128 logits and ids byte-identical; DS-7B N=1024
+    logits showed DIFFER once in the verify batch when a FlagGems job
+    started mid-run (19:04 on the board); clean re-run of four processes
+    (old x2, new x2) N=1024 logits bitwise equal (maxdiff 0.0) and ids equal;
+    dense Qwen3-1.7B prefill logits byte-identical, decode 46.36-46.59 ms/tok.
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+    llvm 5 files 18 passed; attention engine rel unchanged; ds1b smoke
+    N=128 394.0 ms; ds7b smoke N=128 1614.8 ms; qwen06 prefill 1024 pass;
+    dense qwen17 smoke prefill 287.1 ms, decode 45.49 ms/tok coherent.
+    Installed: libime2bridge.so <- w73 97fa514e662afe63725a876e6ea16147
+    (rollback .pre-w73.so = wave 72 b2fdd37db34a95e81d3578858b88f836);
+    libds7b.so <- w73 248fcb4ff0adaf084c842438be0ed9d5 (rollback
+    7508f1997fd3308f8d2112eebd10ca8b); libdense.so <- w73
+    fea65c55da33d7e823dd33dcf92f63a8 (rollback 80becf6eececc44455d18f0e811d4ebf).
+    Harness: /work/mahiru/tl-campaign/work/w73/ (build_w73t.sh, verify73.sh,
+    timing73.sh, regress73.sh, verify73.out, timing73.out, regress73.out);
+    probes in /tmp/w73.
+    Next: kernel probe 3.69-3.79 ms/layer (a16=1); softmax exp ~1.0 ms,
+    pack_q ~0.28, pack_v ~0.25, copykv ~0.19, epilogue pass2 ~0.16; the same
+    vtype-toggle removal applies to the exp pair loop and epilogue pass2
+    conversion blocks (group two chunks per vfncvt/vse block).

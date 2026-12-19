@@ -319,10 +319,13 @@ static inline void qk_block_m32(const f16 *q, const f16 *k, long kstride, float 
             "vsetvli t0, zero, e32, m2\n\t"
             "vmv.v.i v16, 0\n\t vmv.v.i v18, 0\n\t vmv.v.i v20, 0\n\t vmv.v.i v22, 0\n\t"
             "vmv.v.i v24, 0\n\t vmv.v.i v26, 0\n\t vmv.v.i v28, 0\n\t vmv.v.i v30, 0\n\t"
-            "1:\n\t"
-            "vsetvli t0, zero, e16, m2\n\t"
-            "vle16.v v8, (%[k])\n\t"
+            // wave 73: keep e16,m1 for the whole k loop: two m1 loads for the
+            // K pair instead of one e16,m2 load removes both vsetvli toggles
+            // from every k step (same 256 B, same register halves v8/v9).
             "vsetvli t0, zero, e16, m1\n\t"
+            "1:\n\t"
+            "vle16.v v8, (%[k])\n\t"
+            "addi t1, %[k], 128\n\t" "vle16.v v9, (t1)\n\t"
             "vle16.v v2, (%[q])\n\t"
             "addi t1, %[q], 128\n\t" "vle16.v v3, (t1)\n\t"
             "addi t1, %[q], 256\n\t" "vle16.v v4, (t1)\n\t"
@@ -383,10 +386,12 @@ static inline void pv_block_m32(const f16 *p, const f16 *v, float *o0, float *o1
             "vle32.v v26, (%[o2])\n\t" "addi %[o2], %[o2], -256\n\t"
             "vle32.v v28, (%[o3])\n\t" "addi %[o3], %[o3], 256\n\t"
             "vle32.v v30, (%[o3])\n\t" "addi %[o3], %[o3], -256\n\t"
-            "1:\n\t"
-            "vsetvli t0, zero, e16, m2\n\t"
-            "vle16.v v8, (%[v])\n\t"
+            // wave 73: two e16,m1 Vt loads replace the e16,m2 load; the k loop
+            // now runs under one e16,m1 vtype with no vsetvli toggles.
             "vsetvli t0, zero, e16, m1\n\t"
+            "1:\n\t"
+            "vle16.v v8, (%[v])\n\t"
+            "addi t1, %[v], 128\n\t" "vle16.v v9, (t1)\n\t"
             "vle16.v v2, (%[p])\n\t"
             "addi t1, %[p], 128\n\t" "vle16.v v3, (t1)\n\t"
             "addi t1, %[p], 256\n\t" "vle16.v v4, (t1)\n\t"
@@ -442,10 +447,12 @@ static inline void pv_block_m32_first(const f16 *p, const f16 *v, float *o0, flo
             "vmv.v.i v26, 0\n\t"
             "vmv.v.i v28, 0\n\t"
             "vmv.v.i v30, 0\n\t"
-            "1:\n\t"
-            "vsetvli t0, zero, e16, m2\n\t"
-            "vle16.v v8, (%[v])\n\t"
+            // wave 73: two e16,m1 Vt loads replace the e16,m2 load; the k loop
+            // now runs under one e16,m1 vtype with no vsetvli toggles.
             "vsetvli t0, zero, e16, m1\n\t"
+            "1:\n\t"
+            "vle16.v v8, (%[v])\n\t"
+            "addi t1, %[v], 128\n\t" "vle16.v v9, (t1)\n\t"
             "vle16.v v2, (%[p])\n\t"
             "addi t1, %[p], 128\n\t" "vle16.v v3, (t1)\n\t"
             "addi t1, %[p], 256\n\t" "vle16.v v4, (t1)\n\t"
