@@ -714,7 +714,11 @@ const int nqb = N / BM64E;
                             // below f32 resolution of every row sum, and their f16 P
                             // is zero either way.
                             jlim = ((rh - kb * BN) >> 3) + 1;
-                            for (int j = 0; j < jlim; j++) {
+                            // wave 71: only the diagonal tile j = u has any masked
+                            // lane (tiles j < u have max key = kb*BN + u*8 - 1 < rh,
+                            // so their mask is empty); skip the no-op stores.
+                            {
+                                const int j = jlim - 1;
                                 float *sj = w.s + (j >> 1) * 512 + H * 128 + (j & 1) * 64;
                                 vint32m2_t kv = __riscv_vadd_vx_i32m2(__riscv_vle32_v_i32m2(g_offE, vl), kb * BN + j * 8, vl);
                                 vbool16_t msk = __riscv_vmsgt_vx_i32m2_b16(kv, rh, vl);
@@ -784,12 +788,15 @@ const int nqb = N / BM64E;
                             vfloat32m2_t z1 = __riscv_vfmadd_vv_f32m2(ld32(sj1, vl), vsc2, negmv, vl);
                             z0 = __riscv_vfmax_vf_f32m2(z0, -120.0f, vl);
                             z1 = __riscv_vfmax_vf_f32m2(z1, -120.0f, vl);
-                            vint32m2_t ni0 = __riscv_vfcvt_x_f_v_i32m2(z0, vl);
-                            vint32m2_t ni1 = __riscv_vfcvt_x_f_v_i32m2(z1, vl);
-                            vfloat32m2_t f0 = __riscv_vfsub_vv_f32m2(z0, __riscv_vfcvt_f_x_v_f32m2(ni0, vl), vl);
-                            vfloat32m2_t f1 = __riscv_vfsub_vv_f32m2(z1, __riscv_vfcvt_f_x_v_f32m2(ni1, vl), vl);
-                            vint32m2_t e0 = __riscv_vsll_vx_i32m2(__riscv_vadd_vx_i32m2(ni0, 127, vl), 23, vl);
-                            vint32m2_t e1 = __riscv_vsll_vx_i32m2(__riscv_vadd_vx_i32m2(ni1, 127, vl), 23, vl);
+                            // wave 71: round to integer via the 1.5*2^23 magic add
+                            // (RNE, bitwise equal to vfcvt.x.f + vfcvt.f.x); t's low
+                            // mantissa bits are ni, so (t << 23) is ni << 23.
+                            vfloat32m2_t t0 = __riscv_vfadd_vf_f32m2(z0, 12582912.0f, vl);
+                            vfloat32m2_t t1 = __riscv_vfadd_vf_f32m2(z1, 12582912.0f, vl);
+                            vfloat32m2_t f0 = __riscv_vfsub_vv_f32m2(z0, __riscv_vfsub_vf_f32m2(t0, 12582912.0f, vl), vl);
+                            vfloat32m2_t f1 = __riscv_vfsub_vv_f32m2(z1, __riscv_vfsub_vf_f32m2(t1, 12582912.0f, vl), vl);
+                            vint32m2_t e0 = __riscv_vsll_vx_i32m2(__riscv_vreinterpret_v_f32m2_i32m2(t0), 23, vl);
+                            vint32m2_t e1 = __riscv_vsll_vx_i32m2(__riscv_vreinterpret_v_f32m2_i32m2(t1), 23, vl);
                             vfloat32m2_t p0 = __riscv_vfmv_v_f_f32m2(TL_C0, vl);
                             vfloat32m2_t p1 = __riscv_vfmv_v_f_f32m2(TL_C0, vl);
                             p0 = __riscv_vfmadd_vv_f32m2(p0, f0, vc1, vl);
@@ -798,8 +805,10 @@ const int nqb = N / BM64E;
                             p1 = __riscv_vfmadd_vv_f32m2(p1, f1, vc2, vl);
                             p0 = __riscv_vfmadd_vv_f32m2(p0, f0, vc3, vl);
                             p1 = __riscv_vfmadd_vv_f32m2(p1, f1, vc3, vl);
-                            p0 = __riscv_vfmul_vv_f32m2(p0, __riscv_vreinterpret_v_i32m2_f32m2(e0), vl);
-                            p1 = __riscv_vfmul_vv_f32m2(p1, __riscv_vreinterpret_v_i32m2_f32m2(e1), vl);
+                            p0 = __riscv_vreinterpret_v_i32m2_f32m2(__riscv_vadd_vv_i32m2(
+                                __riscv_vreinterpret_v_f32m2_i32m2(p0), e0, vl));
+                            p1 = __riscv_vreinterpret_v_i32m2_f32m2(__riscv_vadd_vv_i32m2(
+                                __riscv_vreinterpret_v_f32m2_i32m2(p1), e1, vl));
                             // wave 70: psum adds first, then one e16 block converts and
                             // stores both tiles (halves the vsetvli toggles per pair;
                             // same per-j psum order and P bits, O/A16 bitwise equal).
@@ -815,14 +824,15 @@ const int nqb = N / BM64E;
                             float *sj0 = w.s + (j >> 1) * 512 + H * 128;
                             vfloat32m2_t z0 = __riscv_vfmadd_vv_f32m2(ld32(sj0, vl), vsc2, negmv, vl);
                             z0 = __riscv_vfmax_vf_f32m2(z0, -120.0f, vl);
-                            vint32m2_t ni0 = __riscv_vfcvt_x_f_v_i32m2(z0, vl);
-                            vfloat32m2_t f0 = __riscv_vfsub_vv_f32m2(z0, __riscv_vfcvt_f_x_v_f32m2(ni0, vl), vl);
-                            vint32m2_t e0 = __riscv_vsll_vx_i32m2(__riscv_vadd_vx_i32m2(ni0, 127, vl), 23, vl);
+                            vfloat32m2_t t0 = __riscv_vfadd_vf_f32m2(z0, 12582912.0f, vl);
+                            vfloat32m2_t f0 = __riscv_vfsub_vv_f32m2(z0, __riscv_vfsub_vf_f32m2(t0, 12582912.0f, vl), vl);
+                            vint32m2_t e0 = __riscv_vsll_vx_i32m2(__riscv_vreinterpret_v_f32m2_i32m2(t0), 23, vl);
                             vfloat32m2_t p0 = __riscv_vfmv_v_f_f32m2(TL_C0, vl);
                             p0 = __riscv_vfmadd_vv_f32m2(p0, f0, vc1, vl);
                             p0 = __riscv_vfmadd_vv_f32m2(p0, f0, vc2, vl);
                             p0 = __riscv_vfmadd_vv_f32m2(p0, f0, vc3, vl);
-                            p0 = __riscv_vfmul_vv_f32m2(p0, __riscv_vreinterpret_v_i32m2_f32m2(e0), vl);
+                            p0 = __riscv_vreinterpret_v_i32m2_f32m2(__riscv_vadd_vv_i32m2(
+                                __riscv_vreinterpret_v_f32m2_i32m2(p0), e0, vl));
                             psum = __riscv_vfadd_vv_f32m2(psum, p0, vl);
                             __riscv_vse16_v_f16m1(w.pt + j * 256 + H * 64, __riscv_vfncvt_f_f_w_f16m1(p0, vl), vl);
                         }
@@ -928,18 +938,37 @@ const int nqb = N / BM64E;
                         __riscv_vmfgt_vf_f32m2_b16(hv32, 0.0f, vl), vl);
                     h16 = __riscv_vfncvt_f_f_w_f16m1(hv32, vl);
                     vfloat32m2_t hvec = __riscv_vfrdiv_vf_f32m2(hv32, 1.0f, vl);
-                    for (int ds = 0; ds < 16; ds++) {
-                        vfloat32m2_t y = __riscv_vfmul_vv_f32m2(
-                            __riscv_vle32_v_f32m2(acc + ds * 64, vl), invv, vl);
-                        vfloat32m2_t x = __riscv_vfmul_vv_f32m2(y, hvec, vl);
-                        if (partial)
+                    if (!partial) {
+                        float sbuf[128] __attribute__((aligned(64)));
+                        st32(sbuf, invv, vl);
+                        st32(sbuf + 64, invv, vl);
+                        const size_t vq4 = __riscv_vsetvl_e32m4(128);
+                        vfloat32m4_t invv4 = __riscv_vle32_v_f32m4(sbuf, vq4);
+                        st32(sbuf, hvec, vl);
+                        st32(sbuf + 64, hvec, vl);
+                        vfloat32m4_t hvec4 = __riscv_vle32_v_f32m4(sbuf, vq4);
+                        for (int d2 = 0; d2 < 8; d2++) {
+                            vfloat32m4_t y = __riscv_vfmul_vv_f32m4(
+                                __riscv_vle32_v_f32m4(acc + d2 * 128, vq4), invv4, vq4);
+                            vfloat32m4_t x = __riscv_vfmul_vv_f32m4(y, hvec4, vq4);
+                            vint16m2_t q16 = __riscv_vfncvt_x_f_w_i16m2(x, vq4);
+                            q16 = __riscv_vmax_vx_i16m2(q16, -127, vq4);
+                            q16 = __riscv_vmin_vx_i16m2(q16, 127, vq4);
+                            vint8m1_t q8 = __riscv_vncvt_x_x_w_i8m1(q16, vq4);
+                            __riscv_vse8_v_i8m1(w.a16q + d2 * 128, q8, vq4);
+                        }
+                    } else {
+                        for (int ds = 0; ds < 16; ds++) {
+                            vfloat32m2_t y = __riscv_vfmul_vv_f32m2(
+                                __riscv_vle32_v_f32m2(acc + ds * 64, vl), invv, vl);
+                            vfloat32m2_t x = __riscv_vfmul_vv_f32m2(y, hvec, vl);
                             x = __riscv_vmerge_vvm_f32m2(__riscv_vfmv_v_f_f32m2(0.0f, vl), x, rmask, vl);
-                        vint32m2_t qi = __riscv_vfcvt_x_f_v_i32m2(x, vl);
-                        qi = __riscv_vmax_vx_i32m2(qi, -127, vl);
-                        qi = __riscv_vmin_vx_i32m2(qi, 127, vl);
-                        vint16m1_t q16 = __riscv_vncvt_x_x_w_i16m1(qi, vl);
-                        vint8mf2_t q8 = __riscv_vncvt_x_x_w_i8mf2(q16, vl);
-                        __riscv_vse8_v_i8mf2(w.a16q + ds * 64, q8, vl);
+                            vint16m1_t q16 = __riscv_vfncvt_x_f_w_i16m1(x, vl);
+                            q16 = __riscv_vmax_vx_i16m1(q16, -127, vl);
+                            q16 = __riscv_vmin_vx_i16m1(q16, 127, vl);
+                            vint8mf2_t q8 = __riscv_vncvt_x_x_w_i8mf2(q16, vl);
+                            __riscv_vse8_v_i8mf2(w.a16q + ds * 64, q8, vl);
+                        }
                     }
                     {
                         _Float16 *va = (_Float16 *)(gb + hh * 1152 + 1024);

@@ -2767,3 +2767,66 @@ variant is the only lever left for the near-tie flips.
     0.171, packv 0.250; softmax sub-buckets (a16=0 instrumented) smask 0.292,
     stmax 0.573, sexp 1.019, srescale 0.305; engine silu 41 ms and norm+quant
     16 ms are the remaining non-attention levers.
+
+101. wave 71 (2026-12-19): prefill attention exp/softmax/epilogue micro-ops (bitwise)
+    Four bitwise changes in riscv/prefill_attn_smt.cpp:
+    (a) exp loop applies 2^ni by adding (ni << 23) to p's exponent field
+        (vsll + vadd on reinterpreted i32) instead of vadd(ni,127), vsll and
+        vfmul by a float power of two: p is in [0.71,1.42] and ni in [-120,8]
+        after the clamp, so the integer add is the exact same scaling, one
+        vector op less per tile (pair loop and odd tail).
+    (b) round-to-integer via the 1.5*2^23 magic add/sub (RNE, same bits as
+        vfcvt.x.f + vfcvt.f.x); t's low mantissa bits are ni, so (t << 23) is
+        ni << 23 exactly.
+    (c) causal-diagonal mask only on the diagonal tile j = jlim-1; tiles
+        j < u have max key = kb*64 + u*8 - 1 < rh, so their mask is empty and
+        the load/merge/store was a no-op.
+    (d) A16 epilogue pass2 for full 8-row groups processes two ds chunks per
+        m4 vector (128 lanes): vle32 m4, two f32m4 muls, vfncvt.x.f.w to
+        i16m2 (RNE/saturating, same as vfcvt+vmax/vmin), clamp +-127 in i16,
+        vncvt to i8m1, one 128-byte vse8 store.  invv and hvec are duplicated
+        64->128 through a 64-byte-aligned stack buffer.  Partial row groups
+        keep the m2 path (now using vfncvt.x.f.w i16m1).  O and A16 byte-
+        identical, including partial rows at N=445/130.
+    Timing: kernel probe (attn_ab.py, full libs, dense layout N=1024 a16=1,
+    4 alternating pairs, independent processes, load 3.04): wave 70 min
+    3.908-3.978 (mean 3.974-4.027) -> min 3.796-3.846 (mean 3.874-3.912)
+    ms/layer, mean about -0.10 ms (-2.5 percent); standalone tm probe 4 pairs
+    at load 2.36: mean 3.898-3.974 -> 3.829-3.851 (min 3.832-3.918 ->
+    3.758-3.800).  Engine 3 alternating pairs, independent processes (load
+    3.6-5.2): attention phase N=1024 110.4-110.7 -> 108.0-108.5 ms (-2.5 ms
+    over 28 layers), N=128 6.9 -> 6.8; TTFT medians 128 77.5 -> 77.3,
+    256 149.4 -> 149.7, 512 298.0 -> 298.3, 1024 624.2 -> 625.7 ms (FFN and
+    load variance dominate the TTFT delta).
+    Correctness: standalone O/A16 dumps bitwise equal at N=64/128/256/512/
+    1024/2048; Qwen3-0.6B prefill logits npy byte-identical at N=128/256/512/
+    1024/445/130 and decode16 greedy ids equal at 128/512/1024; attention
+    engine tests rel 1.595e-4 (128) / 1.813e-4 (1024) unchanged; DS-1.5B and
+    DS-7B N=128/1024 logits and ids byte-identical; dense Qwen3-1.7B prefill
+    logits byte-identical, decode 45.3-45.5 ms/tok.
+    Tried and rejected (all correct but slower or neutral): e16m2 slide+merge
+    butterfly for pack_q (3 stages), pack_k (3 stages) and pack_v (6 stages):
+    correct bitwise, but GCC shuffled registers/masks around v0 and spilled
+    or serialized vsetvli; pack_q 0.40 -> 0.34 ms, pack_v 0.37 -> 0.46 ms
+    (worse), pack_k neutral; scalar u64 pack_q copy neutral (2.6 GB/s per
+    core, memory-path bound); pv reading the packed V block directly from
+    heap instead of the TCM copy +0.25 ms (copy stays); m4 pass1 amax loop
+    miscompiled by g++ 15.2 after register spills (A16 differed by up to 8
+    percent on scales; m2 pass1 kept).  Ablation costs (tm probe, ms/layer):
+    pack_q ~0.40, pack_v ~0.37, epilogue ~0.48 (A16 pack 0.17, pass1 0.06),
+    V-block copy ~0.25, pack_k ~0.10.
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+    llvm 5 files 18 passed; attention engine rel unchanged; ds1b smoke
+    N=128 388.5 ms; ds7b smoke N=128 1808.7 ms; qwen06 prefill 1024 pass;
+    dense qwen17 smoke prefill 284.8 ms, decode 45.48 ms/tok coherent.
+    Installed: libime2bridge.so <- w71 7ed4af1333b121ccf1f0928d84bed73f
+    (rollback .pre-w71.so = wave 70 d7a06ea8c7a03ed04efcba4ae5aabb2e);
+    libds7b.so <- w71 9eebe1910d63194208fef425339f067e (rollback
+    f3ddb60dfb2f2ea963c89f67b6cd2f9d); libdense.so <- w71
+    ff0935cf5127af9c67d62f87c52285ad (rollback b02655e56a8b11b64b23a4c9b89271cd).
+    Harness: /work/mahiru/tl-campaign/work/w71/ (build_w71t.sh, verify71.sh,
+    timing71.sh, kp71.sh, regress71.sh, results71.txt, logs); probes in /tmp/w71.
+    Next: kernel probe 3.80-3.85 ms/layer (a16=1); pack_q/pack_v/copykv are
+    memory/instruction-path bound (~1.0 ms combined, ablations above); epilogue
+    A16 pack transpose 0.17 ms (128 8-byte copies per 8-row group) is the
+    largest single scalar block left; softmax exp remains ~1.0 ms.
