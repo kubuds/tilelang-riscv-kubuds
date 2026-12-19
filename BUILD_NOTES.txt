@@ -2916,3 +2916,47 @@ variant is the only lever left for the near-tie flips.
     pack_q ~0.28, pack_v ~0.25, copykv ~0.19, epilogue pass2 ~0.16; the same
     vtype-toggle removal applies to the exp pair loop and epilogue pass2
     conversion blocks (group two chunks per vfncvt/vse block).
+104. wave 74 (2026-12-20): prefill attention pack_q/pack_v via smt.vpack.vv layout network (bitwise)
+    pack_q64_e mode 2 and pack_v_e rebuilt around the SMT layout-transform
+    instruction smt.vpack.vv (VLEN=1024 A100).  pack_q: each 8-row x
+    64-dim block loads as eight m1 registers (one 64-half row = eight
+    128-bit blocks each) and is transposed by three stages of four
+    vpack.vv (imm2=1: 128-bit block interleave; pairings on logical row
+    bits r2/r1/r0); the eight 64-half results kk 0..7 are stored as 128 B
+    vectors at qp[kk][row block][8] (was 128 slidedown + 128 16 B stores
+    per block).  pack_v_e runs the same three-stage network at SEW=16
+    element granularity (imm2=0) on [token k][ds][dim r] -> [ds][r][k]:
+    register ds ends holding [r 0..7][k 0..7] = packed Vt (was a scalar
+    8x8 transpose; wave-4 note: narrow strided vector loads are 145 ns
+    each).  Output bytes unchanged; g_packmode 0/1 paths untouched.
+    Rejected: vrgather.vv m4 gather pack (72 ns/gather; tm kernel 5.08 vs
+    3.67 ms/layer), vslideup/vslidedown block transpose (pack_q hot probe
+    15.2 -> 9.8 us, kernel only ~0.5 percent), vssseg8e16 segment-store
+    pack_v (0.178 -> 0.082 ms/head); the vpack network is ~10x/9x on both.
+    Also found: GCC 15.2 -O3 auto-vectorizes trivial runtime index-table
+    init loops to wrong constants (drops low bits of rr); use static const
+    tables or no-tree-vectorize init if such tables are ever needed.
+    Timing (independent processes, warm): standalone probes (A100 single
+    worker, bitwise): pack_q 16.4 -> 1.56 us per 64-row call; pack_v 0.177 -> 0.020 ms/head.
+    Kernel probe (attn_ab.py full libs, N=1024 a16=1, 4 alternating pairs):
+    old min 3.759 mean 3.784 -> new min 3.488 mean 3.522 ms/layer
+    (min -7.2, mean -6.9 percent).  Standalone tm probe 4 pairs: old min 3.710 mean 3.763 ->
+    new min 3.474 mean 3.514 ms/layer (min -6.4, mean -6.6 percent).  Engine prefill 3 pairs:
+    attn phase N=1024 105.6 -> 100.0 ms (-5.3 percent; N=512 36.4 -> 34.4, N=256 15.0 -> 14.3, N=128 6.7 -> 6.2) ms; TTFT medians N=128 78.5 -> 77.2, 256 150.7 -> 149.4, 512 299.8 -> 297.6, 1024 626.3 -> 621.6 ms.
+    Correctness: standalone O/A16 dumps bitwise equal at N=64/128/256/512/
+    1024/2048; Qwen3-0.6B prefill logits npy byte-identical at N=128/256/512/
+    1024/445/130, decode16 greedy ids equal at 128/512/1024; attn engine rel
+    1.595e-4 (128) / 1.813e-4 (1024), TCM 393216; DS-1.5B N=128/1024 and
+    DS-7B smoke N=128; dense Qwen3-1.7B prefill logits byte-identical.
+    Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+    llvm 5 files 18 passed; attn engine rel unchanged; smokes ds1b smoke 128 403.0 ms; ds7b smoke 128 1628.6 ms; qwen06 prefill 1024 pass.
+    Installed: libime2bridge.so <- w74 1fc643efc00b4745b30b8d5ee7f23f1a (rollback .pre-w74.so = wave 73
+    97fa514e662afe63725a876e6ea16147); libds7b.so <- w74 5db3cc24b3d4a520e56d64fbd7a05211 (rollback
+    248fcb4ff0adaf084c842438be0ed9d5); libdense.so <- w74 d847cf0178ca284cc64eb12c4a0b6ebc (rollback
+    fea65c55da33d7e823dd33dcf92f63a8).
+    Harness: /work/mahiru/tl-campaign/work/w74/ (build_w74t.sh, verify74.sh,
+    timing74.sh, regress74.sh, clean74.sh, outputs); probes in /tmp/w74
+    (tim74d tim74e pack_q/pack_v vpack probes, q74 dumps/timing).
+    Next: kernel probe 3.44-3.52 ms/layer (a16=1); pack_q/pack_v now ~0.05 +
+    0.02 ms of the layer; remaining softmax exp ~1.0, copykv ~0.19,
+    epilogue pass2 ~0.16, m32 GEMM at two-chain issue floor.

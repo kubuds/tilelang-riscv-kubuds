@@ -505,18 +505,53 @@ static void pack_q64_e(const f16 *Q, int N, int h, int q0, f16 *qp) {
         return;
     }
     if (g_packmode == 2) {
-        const size_t vl64 = __riscv_vsetvl_e16m1(64);
-        for (int r = 0; r < BM64E; r++) {
-            const f16 *row = Q + ((size_t)h * N + q0 + r) * HD;
-            vfloat16m1_t va = __riscv_vle16_v_f16m1(row, vl64);
-            vfloat16m1_t vb = __riscv_vle16_v_f16m1(row + 64, vl64);
-            f16 *dst = qp + r * 8;
-            for (int k = 0; k < 8; k++) {
-                size_t vl8 = __riscv_vsetvl_e16m1(8);
-                __riscv_vse16_v_f16m1(dst + k * 512,
-                    __riscv_vslidedown_vx_f16m1(va, (size_t)(k * 8), vl64), vl8);
-                __riscv_vse16_v_f16m1(dst + (8 + k) * 512,
-                    __riscv_vslidedown_vx_f16m1(vb, (size_t)(k * 8), vl64), vl8);
+        // wave 74: 8x8 128-bit block transpose with smt.vpack.vv (imm2=1 =
+        // 128-bit blocks; VLEN=1024 / A100).  Eight rows x 64 dims load as
+        // eight m1 registers (one 64-half row = eight 128-bit blocks each);
+        // three vpack stages (4 instructions each, pairing the logical row
+        // bits r2 / r1 / r0) transpose the 8x8 block matrix into eight
+        // 64-half registers kk 0..7, each stored as a 128 B vector at
+        // qp[kk][row block][8].  Bitwise equal to mode 1; probe 15.2 -> 1.6 us
+        // per 64-row call.
+        for (int r0 = 0; r0 < BM64E; r0 += 8) {
+            const f16 *p = Q + ((size_t)h * N + q0 + r0) * HD;
+            for (int dh = 0; dh < 2; dh++) {
+                const f16 *q = p + dh * 64;
+                f16 *d = qp + dh * 4096 + r0 * 8;
+                __asm__ volatile(
+                    "vsetvli t0, zero, e16, m1\n\t"
+                    "vle16.v v8, (%[p])\n\t"
+                    "addi t1, %[p], 256\n\t vle16.v v9, (t1)\n\t"
+                    "addi t1, %[p], 512\n\t vle16.v v10, (t1)\n\t"
+                    "addi t1, %[p], 768\n\t vle16.v v11, (t1)\n\t"
+                    "addi t1, %[p], 1024\n\t vle16.v v12, (t1)\n\t"
+                    "addi t1, %[p], 1280\n\t vle16.v v13, (t1)\n\t"
+                    "addi t1, %[p], 1536\n\t vle16.v v14, (t1)\n\t"
+                    "addi t1, %[p], 1792\n\t vle16.v v15, (t1)\n\t"
+                    "smt.vpack.vv v16, v8, v12, 1\n\t"
+                    "smt.vpack.vv v18, v9, v13, 1\n\t"
+                    "smt.vpack.vv v20, v10, v14, 1\n\t"
+                    "smt.vpack.vv v22, v11, v15, 1\n\t"
+                    "smt.vpack.vv v24, v16, v20, 1\n\t"
+                    "smt.vpack.vv v26, v17, v21, 1\n\t"
+                    "smt.vpack.vv v28, v18, v22, 1\n\t"
+                    "smt.vpack.vv v30, v19, v23, 1\n\t"
+                    "smt.vpack.vv v8, v24, v28, 1\n\t"
+                    "smt.vpack.vv v10, v25, v29, 1\n\t"
+                    "smt.vpack.vv v12, v26, v30, 1\n\t"
+                    "smt.vpack.vv v14, v27, v31, 1\n\t"
+                    "mv t1, %[d]\n\t vse16.v v8, (t1)\n\t"
+                    "addi t1, t1, 1024\n\t vse16.v v9, (t1)\n\t"
+                    "addi t1, t1, 1024\n\t vse16.v v10, (t1)\n\t"
+                    "addi t1, t1, 1024\n\t vse16.v v11, (t1)\n\t"
+                    "addi t1, t1, 1024\n\t vse16.v v12, (t1)\n\t"
+                    "addi t1, t1, 1024\n\t vse16.v v13, (t1)\n\t"
+                    "addi t1, t1, 1024\n\t vse16.v v14, (t1)\n\t"
+                    "addi t1, t1, 1024\n\t vse16.v v15, (t1)\n\t"
+                    : : [p]"r"(q), [d]"r"(d)
+                    : "memory", "t0", "t1", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+                      "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+                      "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
             }
         }
         return;
@@ -558,20 +593,59 @@ static void pack_k_e(const f16 *K, int N, long hs, int kh, f16 *kp) {
         }
 }
 
-// Scalar 8x8 transpose: an 8-element strided vector load costs about 145 ns on
-// this core, so vectorizing this loop is 26x slower (wave-4 measurement).
-__attribute__((optimize("no-tree-vectorize")))
+// wave 74: 8x8 element transpose with smt.vpack.vv (imm2=0 = interleave at
+// SEW=16 bits; VLEN=1024 / A100).  The same three-stage network as
+// pack_q64_e but at element granularity: [token k][ds][dim r] -> [ds][r][k].
+// Eight token rows x 64 dims load as eight m1 registers; after the three
+// stages (pairings k2 / k1 / k0 of the logical token bits) register ds holds
+// [r 0..7][k 0..7] = the packed Vt layout.  Replaces the scalar 8x8
+// transpose (wave-4 measurement: vectorizing it with narrow strided loads is
+// 26x slower); bitwise equal; probe 0.177 -> 0.020 ms/head.
 // wave 43: hs = KV head stride in elements, same convention as pack_k_e.
 static void pack_v_e(const f16 *V, int N, long hs, int kh, f16 *vt) {
     const int nkg = N / 8;
-    for (int kg = 0; kg < nkg; kg++)
-        for (int ds = 0; ds < 16; ds++) {
-            f16 *dst = vt + ((size_t)kg * 16 + ds) * 64;
-            const f16 *src = V + (size_t)kh * (size_t)hs + (size_t)(kg * 8) * HD + ds * 8;
-            for (int r = 0; r < 8; r++)
-                for (int k = 0; k < 8; k++)
-                    dst[r * 8 + k] = src[(size_t)k * HD + r];
+    for (int kg = 0; kg < nkg; kg++) {
+        const f16 *base = V + (size_t)kh * (size_t)hs + (size_t)(kg * 8) * HD;
+        f16 *dst = vt + (size_t)kg * 1024;
+        for (int h = 0; h < 2; h++) {
+            const f16 *p = base + h * 64;
+            f16 *d = dst + h * 512;
+            __asm__ volatile(
+                "vsetvli t0, zero, e16, m1\n\t"
+                "vle16.v v8, (%[p])\n\t"
+                "addi t1, %[p], 256\n\t vle16.v v9, (t1)\n\t"
+                "addi t1, %[p], 512\n\t vle16.v v10, (t1)\n\t"
+                "addi t1, %[p], 768\n\t vle16.v v11, (t1)\n\t"
+                "addi t1, %[p], 1024\n\t vle16.v v12, (t1)\n\t"
+                "addi t1, %[p], 1280\n\t vle16.v v13, (t1)\n\t"
+                "addi t1, %[p], 1536\n\t vle16.v v14, (t1)\n\t"
+                "addi t1, %[p], 1792\n\t vle16.v v15, (t1)\n\t"
+                "smt.vpack.vv v16, v8, v12, 0\n\t"
+                "smt.vpack.vv v18, v9, v13, 0\n\t"
+                "smt.vpack.vv v20, v10, v14, 0\n\t"
+                "smt.vpack.vv v22, v11, v15, 0\n\t"
+                "smt.vpack.vv v24, v16, v20, 0\n\t"
+                "smt.vpack.vv v26, v17, v21, 0\n\t"
+                "smt.vpack.vv v28, v18, v22, 0\n\t"
+                "smt.vpack.vv v30, v19, v23, 0\n\t"
+                "smt.vpack.vv v8, v24, v28, 0\n\t"
+                "smt.vpack.vv v10, v25, v29, 0\n\t"
+                "smt.vpack.vv v12, v26, v30, 0\n\t"
+                "smt.vpack.vv v14, v27, v31, 0\n\t"
+                "mv t1, %[d]\n\t vse16.v v8, (t1)\n\t"
+                "addi t1, t1, 128\n\t vse16.v v9, (t1)\n\t"
+                "addi t1, t1, 128\n\t vse16.v v10, (t1)\n\t"
+                "addi t1, t1, 128\n\t vse16.v v11, (t1)\n\t"
+                "addi t1, t1, 128\n\t vse16.v v12, (t1)\n\t"
+                "addi t1, t1, 128\n\t vse16.v v13, (t1)\n\t"
+                "addi t1, t1, 128\n\t vse16.v v14, (t1)\n\t"
+                "addi t1, t1, 128\n\t vse16.v v15, (t1)\n\t"
+                : : [p]"r"(p), [d]"r"(d)
+                : "memory", "t0", "t1", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+                  "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+                  "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
         }
+    }
 }
 
 struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead; int qs; long khs, vhs; int qbs;
