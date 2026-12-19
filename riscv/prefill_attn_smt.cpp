@@ -572,10 +572,63 @@ static void pack_q64_e(const f16 *Q, int N, int h, int q0, f16 *qp) {
 // wave 43: hs is the element stride between KV heads (N*HD for the dense
 // prefill buffers, maxT*HD when reading the decode fp16 mirror in place).
 static void pack_k_e(const f16 *K, int N, long hs, int kh, f16 *kp) {
+    // wave 75: the same three-stage smt.vpack.vv 8x8 128-bit block network as
+    // pack_q64_e mode 2.  One (kt, 64-dim half) block loads eight key rows as
+    // eight m1 registers and produces eight 64-half registers [row 0..7][dim
+    // 0..7] = the kk sub-blocks, stored at stride nkt*64 halves (the
+    // [kk][kt][r][d] layout).  Same bytes as the wave-62 row-outer path, which
+    // stays for g_packmode != 2 (A/B).  Kernel probe: 3.45 -> 3.37 ms/layer at
+    // N=1024 with the pointer-walk tmax/exp-loop changes below.
+    const int nkt = N / 8;
+    if (g_packmode == 2) {
+        const long kst = (long)nkt * 128;   // bytes between kk blocks
+        for (int kt = 0; kt < nkt; kt++) {
+            const f16 *row = K + (size_t)kh * (size_t)hs
+                + (size_t)(kt * 8) * HD;
+            for (int dh = 0; dh < 2; dh++) {
+                const f16 *p = row + dh * 64;
+                f16 *d = kp + ((size_t)(dh * 8) * nkt + kt) * 64;
+                __asm__ volatile(
+                    "vsetvli t0, zero, e16, m1\n\t"
+                    "vle16.v v8, (%[p])\n\t"
+                    "addi t1, %[p], 256\n\t vle16.v v9, (t1)\n\t"
+                    "addi t1, %[p], 512\n\t vle16.v v10, (t1)\n\t"
+                    "addi t1, %[p], 768\n\t vle16.v v11, (t1)\n\t"
+                    "addi t1, %[p], 1024\n\t vle16.v v12, (t1)\n\t"
+                    "addi t1, %[p], 1280\n\t vle16.v v13, (t1)\n\t"
+                    "addi t1, %[p], 1536\n\t vle16.v v14, (t1)\n\t"
+                    "addi t1, %[p], 1792\n\t vle16.v v15, (t1)\n\t"
+                    "smt.vpack.vv v16, v8, v12, 1\n\t"
+                    "smt.vpack.vv v18, v9, v13, 1\n\t"
+                    "smt.vpack.vv v20, v10, v14, 1\n\t"
+                    "smt.vpack.vv v22, v11, v15, 1\n\t"
+                    "smt.vpack.vv v24, v16, v20, 1\n\t"
+                    "smt.vpack.vv v26, v17, v21, 1\n\t"
+                    "smt.vpack.vv v28, v18, v22, 1\n\t"
+                    "smt.vpack.vv v30, v19, v23, 1\n\t"
+                    "smt.vpack.vv v8, v24, v28, 1\n\t"
+                    "smt.vpack.vv v10, v25, v29, 1\n\t"
+                    "smt.vpack.vv v12, v26, v30, 1\n\t"
+                    "smt.vpack.vv v14, v27, v31, 1\n\t"
+                    "mv t1, %[d]\n\t vse16.v v8, (t1)\n\t"
+                    "add t1, t1, %[st]\n\t vse16.v v9, (t1)\n\t"
+                    "add t1, t1, %[st]\n\t vse16.v v10, (t1)\n\t"
+                    "add t1, t1, %[st]\n\t vse16.v v11, (t1)\n\t"
+                    "add t1, t1, %[st]\n\t vse16.v v12, (t1)\n\t"
+                    "add t1, t1, %[st]\n\t vse16.v v13, (t1)\n\t"
+                    "add t1, t1, %[st]\n\t vse16.v v14, (t1)\n\t"
+                    "add t1, t1, %[st]\n\t vse16.v v15, (t1)\n\t"
+                    : : [p]"r"(p), [d]"r"(d), [st]"r"(kst)
+                    : "memory", "t0", "t1", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+                      "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+                      "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+            }
+        }
+        return;
+    }
     // wave 62: row-outer loads (two 64-half vector loads per row, 8-half
     // chunks written with vslidedown) instead of 16-byte strided loads per
     // (kk, row); same bytes in the same layout (O bitwise equal).
-    const int nkt = N / 8;
     const size_t vl64 = __riscv_vsetvl_e16m1(64);
     for (int kt = 0; kt < nkt; kt++)
         for (int r = 0; r < 8; r++) {
@@ -818,9 +871,21 @@ const int nqb = N / BM64E;
                             for (int j = jlim; j < nkg; j++)
                                 __riscv_vse16_v_f16m1(w.pt + j * 256 + H * 64, vz, vl);
                         }
+                        // wave 75: walk the s tiles by pointer in pairs instead of
+                        // rebuilding (j>>1)*512 + (j&1)*64 each step.  Same tiles in
+                        // the same order; max is exact.
                         vfloat32m2_t tmax = ld32(sh, vl);
-                        for (int j = 1; j < jlim; j++)
-                            tmax = __riscv_vfmax_vv_f32m2(tmax, ld32(w.s + (j >> 1) * 512 + H * 128 + (j & 1) * 64, vl), vl);
+                        {
+                            const float *sp = sh;
+                            int j = 1;
+                            for (; j + 1 < jlim; j += 2) {
+                                tmax = __riscv_vfmax_vv_f32m2(tmax, ld32(sp + 64, vl), vl);
+                                tmax = __riscv_vfmax_vv_f32m2(tmax, ld32(sp + 512, vl), vl);
+                                sp += 512;
+                            }
+                            if (j < jlim)
+                                tmax = __riscv_vfmax_vv_f32m2(tmax, ld32(sp + 64, vl), vl);
+                        }
                         float *ms = ms_all + g8 * 64;
                         // wave 64: exact fast path for the lazy block max.  The lazy
                         // rule needs a row's block max > its own reference + 8; the
@@ -869,11 +934,11 @@ const int nqb = N / BM64E;
                         // chain; per-j operation order and the psum accumulation order
                         // are unchanged, so P and the row sums stay bitwise equal.
                         const int jpair = jlim & ~1;
-                        for (int j = 0; j < jpair; j += 2) {
-                            float *sj0 = w.s + (j >> 1) * 512 + H * 128;
-                            float *sj1 = sj0 + 64;
-                            vfloat32m2_t z0 = __riscv_vfmadd_vv_f32m2(ld32(sj0, vl), vsc2, negmv, vl);
-                            vfloat32m2_t z1 = __riscv_vfmadd_vv_f32m2(ld32(sj1, vl), vsc2, negmv, vl);
+                        const float *sjp = w.s + H * 128;
+                        f16 *ptp = w.pt + H * 64;
+                        for (int j = 0; j < jpair; j += 2, sjp += 512, ptp += 512) {
+                            vfloat32m2_t z0 = __riscv_vfmadd_vv_f32m2(ld32(sjp, vl), vsc2, negmv, vl);
+                            vfloat32m2_t z1 = __riscv_vfmadd_vv_f32m2(ld32(sjp + 64, vl), vsc2, negmv, vl);
                             z0 = __riscv_vfmax_vf_f32m2(z0, -120.0f, vl);
                             z1 = __riscv_vfmax_vf_f32m2(z1, -120.0f, vl);
                             // wave 71: round to integer via the 1.5*2^23 magic add
@@ -904,8 +969,8 @@ const int nqb = N / BM64E;
                             psum = __riscv_vfadd_vv_f32m2(psum, p1, vl);
                             vfloat16m1_t q0 = __riscv_vfncvt_f_f_w_f16m1(p0, vl);
                             vfloat16m1_t q1 = __riscv_vfncvt_f_f_w_f16m1(p1, vl);
-                            __riscv_vse16_v_f16m1(w.pt + j * 256 + H * 64, q0, vl);
-                            __riscv_vse16_v_f16m1(w.pt + (j + 1) * 256 + H * 64, q1, vl);
+                            __riscv_vse16_v_f16m1(ptp, q0, vl);
+                            __riscv_vse16_v_f16m1(ptp + 256, q1, vl);
                         }
                         if (jlim & 1) {
                             const int j = jlim - 1;
