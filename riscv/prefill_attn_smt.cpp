@@ -577,9 +577,9 @@ struct WkE {
     int pid; float *ot; float ms[8 * 64]; float lv[8][64];
     f16 *qp2; float *ot2; float ms2[8 * 64]; float lv2[8][64];  // wave 65 pair head
     float fb[BM64E * HD] __attribute__((aligned(64)));
-    // wave 63: direct A16 epilogue scratch (8 rows x 128 dims)
-    uint8_t a16blk[128];
-    int8_t a16q[16 * 64];
+    // wave 63: direct A16 epilogue scratch (8 rows x 128 dims); wave 72
+    // packs it with a 256 B vector load + nibble split + u32 gather.
+    int8_t a16q[16 * 64] __attribute__((aligned(64)));
 };
 static WkE g_wkE[8];
 static f16 *g_kbuf[8], *g_vbuf[8];
@@ -600,6 +600,13 @@ extern "C" void tl_prefill_attn_set_a16(void * a16, int nreal) {
     g_a16_out = (uint8_t *)a16;
     g_a16_nreal = a16 ? nreal : 0;
 }
+// wave 72: per-kb u32 gather index for the A16 pack.  After nibble splitting a
+// contiguous kb slice of a16q ([ds 4][row 8][8 dims] -> 128 bytes) the u32
+// lanes are [ds][row]; the output layout wants [row][ds] (row*4 + ds).
+static const uint32_t g_a16pk32[32] = {
+    0, 8, 16, 24, 1, 9, 17, 25, 2, 10, 18, 26, 3, 11, 19, 27,
+    4, 12, 20, 28, 5, 13, 21, 29, 6, 14, 22, 30, 7, 15, 23, 31
+};
 static inline void a16_pack128(const uint8_t * src, uint8_t * dlo, uint8_t * dhi) {
     size_t vl8 = __riscv_vsetvl_e8m1(128);
     vuint8m1_t vb = __riscv_vle8_v_u8m1(src, vl8);
@@ -974,16 +981,37 @@ const int nqb = N / BM64E;
                         _Float16 *va = (_Float16 *)(gb + hh * 1152 + 1024);
                         __riscv_vse16_v_f16m1(va, h16, vl);
                     }
-                    for (int kb = 0; kb < 4; kb++)
-                        for (int sub = 0; sub < 2; sub++) {
-                            uint8_t *blk = w.a16blk;
-                            for (int r = 0; r < 4; r++)
-                                for (int k = 0; k < 4; k++)
-                                    memcpy(blk + r * 32 + k * 8,
-                                           w.a16q + (kb * 4 + k) * 64 + (sub * 4 + r) * 8, 8);
-                            a16_pack128(blk, gb + hh * 1152 + kb * 128 + sub * 64,
-                                        gb + hh * 1152 + 512 + kb * 128 + sub * 64);
+                    // wave 72: 256 B kb slice (4 ds x 8 rows x 8 dims) is one
+                    // contiguous e8m2 load from a16q; nibble split on e16m2
+                    // gives 128 B lo and 128 B hi in [ds][row][4 packed B]
+                    // order, then a 32-lane u32 vrgather (src = ds*8 + row,
+                    // dst = row*4 + ds) produces both sub blocks at once.
+                    {
+                        const size_t vq8g = __riscv_vsetvl_e8m2(256);
+                        const size_t vq16g = __riscv_vsetvl_e16m2(128);
+                        const size_t vq32g = __riscv_vsetvl_e32m1(32);
+                        const vuint32m1_t pkix = __riscv_vle32_v_u32m1(g_a16pk32, vq32g);
+                        for (int kb = 0; kb < 4; kb++) {
+                            uint8_t *dlo = gb + hh * 1152 + kb * 128;
+                            uint8_t *dhi = dlo + 512;
+                            vuint8m2_t vb = __riscv_vle8_v_u8m2((const uint8_t *)(w.a16q + kb * 256), vq8g);
+                            vuint16m2_t u = __riscv_vreinterpret_v_u8m2_u16m2(vb);
+                            vuint16m2_t lo16 = __riscv_vor_vv_u16m2(
+                                __riscv_vand_vx_u16m2(u, 0x000F, vq16g),
+                                __riscv_vand_vx_u16m2(__riscv_vsrl_vx_u16m2(u, 4, vq16g), 0x00F0, vq16g), vq16g);
+                            vuint16m2_t hi16 = __riscv_vor_vv_u16m2(
+                                __riscv_vand_vx_u16m2(__riscv_vsrl_vx_u16m2(u, 4, vq16g), 0x000F, vq16g),
+                                __riscv_vand_vx_u16m2(__riscv_vsrl_vx_u16m2(u, 8, vq16g), 0x00F0, vq16g), vq16g);
+                            vuint8m1_t lo8 = __riscv_vnsrl_wx_u8m1(lo16, 0, vq16g);
+                            vuint8m1_t hi8 = __riscv_vnsrl_wx_u8m1(hi16, 0, vq16g);
+                            vuint32m1_t lo32 = __riscv_vrgather_vv_u32m1(
+                                __riscv_vreinterpret_v_u8m1_u32m1(lo8), pkix, vq32g);
+                            vuint32m1_t hi32 = __riscv_vrgather_vv_u32m1(
+                                __riscv_vreinterpret_v_u8m1_u32m1(hi8), pkix, vq32g);
+                            __riscv_vse32_v_u32m1((uint32_t *)dlo, lo32, vq32g);
+                            __riscv_vse32_v_u32m1((uint32_t *)dhi, hi32, vq32g);
                         }
+                    }
                 }
             }
         }
