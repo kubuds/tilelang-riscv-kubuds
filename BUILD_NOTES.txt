@@ -3112,3 +3112,55 @@ variant is the only lever left for the near-tie flips.
      neutral), exp math 0.45, epilogue 0.45 (pass2/pass1 scheduling is tightly
      coupled to GCC's cross-statement hoisting; hand rewrites lose 4-6 pct),
      slow path 0.13 (per-row threshold precompute is neutral), copy ~0.17.
+
+108. wave 78 (2026-12-20): prefill silu A16 pack via smt.vpack.vv 8x8 128-bit
+     block network (bitwise).
+     Motivation: silu is ~42 ms of the 0.6B N=1024 TTFT (~7 pct); probe
+     ablation put m16_qpack_group at 24.8 us of the 139 us silu block (18 pct),
+     most of it the scalar 4x32 B row gather feeding m16_pack128.
+     Change: riscv/silu_w78.h adds m16_qpack_vpack and
+     silu_qpack16_f16_exp2_w78.  Each row is nibble-split with the same 16-bit
+     math as m16_pack128 into [lo packed 64 B | hi packed 64 B]; three
+     smt.vpack.vv stages transpose the 8x8 16-byte block matrix into eight
+     output registers that are exactly the kb/plane blocks across rows 0..7 and
+     store straight into the A16 layout (scale broadcast unchanged).
+     riscv/qwen_graph.cpp includes silu_w78.h, adds g_silu3 (env
+     TL_PREFILL_SILU3, default 1, 0 falls back to wave 68 exp2) and
+     set/get_silu3; the w78 function keeps the wave 68 arithmetic verbatim.
+     Probe (8 workers, hot, 139 us base, modes uniform/sparse/extreme):
+     vpack 133.9/132.7/127.8 us (-3.7/-2.2/-4.0 pct); A16 bytes 0/55296 diff
+     in all modes (bitwise).
+     Engine same-process A/B (libime2bridge.w78b.so, alternating 4+4 reps at
+     N=1024, 3+3 at 512, load 2.6): N=1024 silu 42.4 -> 37.1 ms (-12.5 pct),
+     ffn 369.2 -> 362.1, TTFT 606.4 -> 599.4 ms (-7.0 ms, -1.15 pct);
+     N=512 silu 20.5 -> 17.6, ffn 189.5 -> 186.7, TTFT 292.7 -> 289.8
+     (-2.9 ms, -1.0 pct); logits maxdiff silu3 0 vs 1 = 0.0.
+     Independent processes (3 alternating pairs, load 3.5-3.7): N=1024 TTFT
+     median 617.7 -> 608.8 ms (-8.9, -1.44 pct), silu bucket 41 -> 35;
+     N=512 298.7 -> 291.8 ms; silu 21 -> 18.
+     Correctness: Qwen3-0.6B prefill logits npy byte-identical to wave 77 at
+     N=128/256/512/1024/445/130; decode16 greedy ids equal at 128/256/512/1024;
+     attn engine tests rel 1.595e-4 (128) / 1.813e-4 (1024), TCM 393216;
+     ds1b smoke N=128 388.1 ms; libds7b.w78b.so and libdense.w78b.so md5 equal
+     to the installed w77 binaries (29c52533 / ed25d83e), so unchanged.
+     Rejected: single-Newton sigmoid reciprocal (vfrec7 + 1 Newton) gives
+     silu 42.3 -> 35.3 ms and TTFT 615.0 -> 607.4 ms same-process but changes
+     0.7 pct of A16 bytes by one int8 LSB and flips one N=256 greedy id at
+     step 3 (top-2 margin 0.059 under 2 NR), so not enabled; magic-add
+     rounding + integer exponent add (bitwise but +0.4..1.1 pct); Estrin
+     polynomial (+1.5..2.6 pct); deferred u load (neutral); two-row interleave
+     (+2.5..10 pct); all probe only.
+     Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+     llvm 5 files 18 passed.
+     Installed: libime2bridge.so <- w78b 4695b4c66aaa2fa19a381da5980a489b
+     (rollback .pre-w78.so = w77 eef36f01eb3e33b6114ff97a37d12319); libds7b.so
+     and libdense.so unchanged (md5 29c52533f4386a95f5b8b76ea6e4f890 and
+     ed25d83e743859a19889daaf98ac283e; .pre-w78.so copies kept).
+     Harness: /work/mahiru/tl-campaign/work/w78/ (build_w78t.sh, build_w78b.sh,
+     verify78a..d.sh, verify78b_bitwise.sh, timing78_same.sh, timing78_ind.sh,
+     timing78b_ind.sh); probes in /tmp/w78 (silu_probe.cpp, silu_w78.h,
+     ab_silu3.py, margin78.py, build_tm.sh + tm_f* flag variants built but not
+     run: attention flag sweep not reached).
+     Next: same vpack packer into norm_qpack16 (16 groups per block-layer,
+     0.7 ms expected); scale broadcast and tmp row splits are the remaining
+     pack cost; q-head/kv-head ~20 ms.

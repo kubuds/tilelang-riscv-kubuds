@@ -693,6 +693,7 @@ static void silu_qpack16_f16(const _Float16 * g, const _Float16 * u, int K, uint
 
 #include "silu_w42.h"
 #include "silu_w68.h"
+#include "silu_w78.h"
 static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * out) {
     const int ng = K / 128;
     int8_t tmp[16 * 128] __attribute__((aligned(64)));
@@ -1735,6 +1736,7 @@ static int     g_lm8 = 1;            // wave 43: 1 = lm_head split over 8 worker
 static int     g_col2 = 1;           // wave 52: two-stream column mode for 2..4 token blocks (bitwise)
 static int     g_nq = 1;             // wave 67: fused rmsnorm + A16 pack for prefill norms (bitwise)
 static int     g_silu2 = 1;          // wave 68: exp2 degree-3 + rec7 2NR silu (A16 bytes equal on probe)
+static int     g_silu3 = 1;          // wave 78: silu exp2 v78 path (TL_PREFILL_SILU3=0 falls back to wave 68 exp2)
 static int     g_oa16 = 1;           // wave 53: attention epilogue writes A16 for o_proj (bitwise)
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
@@ -1825,6 +1827,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     }
     if (const char * e = getenv("TL_PREFILL_SILU2")) {
         g_silu2 = atoi(e) ? 1 : 0;
+    }
+    if (const char * e = getenv("TL_PREFILL_SILU3")) {
+        g_silu3 = atoi(e) ? 1 : 0;
     }
     if (const char * e = getenv("TL_PREFILL_OA16")) {
         g_oa16 = atoi(e) ? 1 : 0;
@@ -2301,7 +2306,10 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t0 = now_ms();
                 if (siluf) {
                     if (gf16) {
-                        if (g_silu2) silu_qpack16_f16_exp2(g_g16[si], g_u16[si], FF, a16p);
+                        if (g_silu2) {
+                            if (g_silu3) silu_qpack16_f16_exp2_w78(g_g16[si], g_u16[si], FF, a16p);
+                            else silu_qpack16_f16_exp2(g_g16[si], g_u16[si], FF, a16p);
+                        }
                         else if (g_silur) silu_qpack16_f16_rec7(g_g16[si], g_u16[si], FF, a16p);
                         else silu_qpack16_f16(g_g16[si], g_u16[si], FF, a16p);
                     }
@@ -2453,6 +2461,8 @@ extern "C" int qwen_prefill_get_of16() { return qg::g_of16; }
 extern "C" int qwen_prefill_get_siluf() { return qg::g_siluf; }
 extern "C" void qwen_prefill_set_silu2(int m) { qg::g_silu2 = m ? 1 : 0; }
 extern "C" int qwen_prefill_get_silu2() { return qg::g_silu2; }
+extern "C" void qwen_prefill_set_silu3(int m) { qg::g_silu3 = m ? 1 : 0; }
+extern "C" int qwen_prefill_get_silu3() { return qg::g_silu3; }
 extern "C" int qwen_prefill_get_nw() { return qg::g_nw; }
 
 extern "C" void qwen_prefill_get_times(double * attn_ms, double * total_ms,
