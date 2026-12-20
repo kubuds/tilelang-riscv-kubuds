@@ -3164,3 +3164,54 @@ variant is the only lever left for the near-tie flips.
      Next: same vpack packer into norm_qpack16 (16 groups per block-layer,
      0.7 ms expected); scale broadcast and tmp row splits are the remaining
      pack cost; q-head/kv-head ~20 ms.
+
+109. wave 79 (2026-12-20): prefill q/k head stage token-pair interleave and
+     norm_qpack16 two-row rstd chains + vpack packer (bitwise, all engines).
+     Motivation: non-GEMM prefill stages at N=1024: q-head 11.7 ms, kv-head
+     7.2 ms (qkv bucket 19 ms) and norm+quant 9+8 ms, dominated by per-row
+     reduction/scalar chains.  Probe (A100 workers, hot data, 8 workers):
+     qk_head_2pass16_blk 16 rows 2.88 -> 2.27 us (-21 pct, w hoisted once per
+     head block; 2-row interleave alone 2.32 us, 4-row 2.95 us worse);
+     norm_qpack16 16x1024 29.50 -> 26.08 us (-11.6 pct: pass 1 two-row
+     interleaved rstd 7.9 us + vpack packer; vpack alone 28.52, 4-row pass 1
+     neutral 26.07).  All byte-identical in the probe (0 bytes diff after
+     120 in-place passes).
+     Change: riscv/a16_vpack.h holds m16_qpack_vpack (extracted from
+     silu_w78.h, which now includes it); riscv/qwen_graph.cpp and
+     riscv/prefill_m16.h: norm_qpack16 pass 1 runs row pairs interleaved (same
+     per-row vfredusum chain and order, tail rows >= m keep rstd 0) and packs
+     with m16_qpack_vpack; qwen_graph.cpp adds qk_head_2pass16_blk (token
+     pairs, norm weight vle32 hoisted per head block) used by the qf16 q-head
+     and kv-head loops (all m, single-row tail for odd m).  DS/dense prefill
+     engines get the norm change through prefill_m16.h; their head stages are
+     unchanged.
+     Engine A/B (independent processes, 5 pairs alternating, N=1024, steps 8,
+     per-process median of 5 reps, load 2.5-4.3): TTFT 603.1 -> 599.6 ms
+     median (mean 603.5 -> 597.5, -0.6 / -1.0 pct); qkv 140.4 -> 138.2 ms
+     (q-head 11.67 -> 10.86, kv-head 7.20 -> 6.04, qkv norm+quant 8.97 -> 8.68,
+     gemm 111.4 unchanged); ffn norm+quant 7.70 -> 6.08 ms (-21 pct);
+     attention 96.0 -> 95.8 unchanged.  ffn total and TTFT run-to-run drift
+     (+-5 ms in gate+up/silu) is larger than the 3.8 ms bucket saving, so the
+     bucket medians are the primary evidence.
+     Correctness: Qwen3-0.6B prefill logits npy byte-identical to wave 78 at
+     N=128/256/512/1024/445/130; decode16 greedy ids equal at 128/512/1024;
+     attn engine rel 1.595e-4 (128) / 1.813e-4 (1024), TCM 393216; DS-1.5B
+     and DS-7B N=128/1024 logits+ids byte-identical; dense Qwen3-1.7B prefill
+     logits byte-identical, decode 45.43 ms/tok coherent output.
+     Regression (TL_PRELOAD via tlrun, per file): cpu 9 files 88 passed,
+     llvm 5 files 18 passed.
+     Rejected: fused o_proj residual add + norm pass 1 (res_norm_qpack16_16):
+     byte-identical on all 6 prompt lengths but ffn res+norm went 4.7+7.55 ->
+     3.1+9.67 ms (+0.5 ms slower), so reverted before commit.
+     Installed: libime2bridge.so <- w79 f2406ae9848c979c152ad7e311516d01
+     (rollback .pre-w79.so = w78 4695b4c66aaa2fa19a381da5980a489b); libds7b.so
+     <- f39814df8776f0bbbbdc95b1920785c1 (rollback 29c52533f4386a95f5b8b76ea6e4f890);
+     libdense.so <- 3706ba2ee4d04d3bf728d68123337602 (rollback
+     ed25d83e743859a19889daaf98ac283e).
+     Harness: /work/mahiru/tl-campaign/work/w79/; probes and scripts in
+     /tmp/w79 (mb79.cpp, w79b..e.cpp, verify79a..c.sh, timing79.sh,
+     ab_bucket.py, final79.sh, regress79.sh; NUC copy ~/work/tilelang-w79/).
+     Next: q-head/kv-head bucket now 10.9+6.0 ms; dense/ds head stages use the
+     older per-row functions (qk_head_2pass16h / bias_rope_head16); remaining
+     large qwen06 non-GEMM items are silu 36 ms, attention 96 ms (kernel 3.27
+     ms/layer), norm+quant 8.7+6.1 ms.

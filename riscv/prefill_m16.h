@@ -408,6 +408,8 @@ static inline void m16_qpack_group(const int8_t * tmp, const float * sc, uint8_t
     }
 }
 
+#include "a16_vpack.h"
+
 // wave 67: fused rmsnorm + A16 pack (same arithmetic as rmsnorm_v followed by
 // m16_qpack128; the 64 KB staging buffer round trip disappears).  K must be a
 // multiple of 128 and rows >= m of a tail block are zero.
@@ -425,18 +427,43 @@ static void norm_qpack16(const float * __restrict x, const float * __restrict w,
     const int ng = K / 128;
     int8_t tmp[16 * 128] __attribute__((aligned(64)));
     float rstd[16];
-    for (int r = 0; r < 16; ++r) {
-        if (r >= m) { rstd[r] = 0.0f; continue; }
-        const float * xr = x + (size_t)r * K;
-        vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, 32);
-        int i = 0;
-        while (i < K) {
-            size_t vl = __riscv_vsetvl_e32m4((size_t)(K - i));
-            vfloat32m4_t v = __riscv_vle32_v_f32m4(xr + i, vl);
-            red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, vl), red, vl);
-            i += (int)vl;
+    // wave 79: two-row interleaved rstd chains.  Each row runs the exact
+    // wave-67 reduction in the same order; only the two independent chains
+    // overlap (probe: norm_qpack16 29.5 -> 26.1 us per 16x1024 call with the
+    // vpack packer, bytes identical).  Rows >= m keep rstd 0.
+    for (int r = 0; r < 16; r += 2) {
+        if (r + 1 < m) {
+            const float * x0 = x + (size_t)r * K;
+            const float * x1 = x + (size_t)(r + 1) * K;
+            vfloat32m1_t red0 = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+            vfloat32m1_t red1 = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+            int i = 0;
+            while (i < K) {
+                size_t vl = __riscv_vsetvl_e32m4((size_t)(K - i));
+                vfloat32m4_t v0 = __riscv_vle32_v_f32m4(x0 + i, vl);
+                vfloat32m4_t v1 = __riscv_vle32_v_f32m4(x1 + i, vl);
+                red0 = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v0, v0, vl), red0, vl);
+                red1 = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v1, v1, vl), red1, vl);
+                i += (int)vl;
+            }
+            rstd[r] = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red0) / (float)K + 1e-6f);
+            rstd[r + 1] = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red1) / (float)K + 1e-6f);
+        } else {
+            for (int k = 0; k < 2 && r + k < 16; ++k) {
+                const int rr = r + k;
+                if (rr >= m) { rstd[rr] = 0.0f; continue; }
+                const float * xr = x + (size_t)rr * K;
+                vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+                int i = 0;
+                while (i < K) {
+                    size_t vl = __riscv_vsetvl_e32m4((size_t)(K - i));
+                    vfloat32m4_t v = __riscv_vle32_v_f32m4(xr + i, vl);
+                    red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, vl), red, vl);
+                    i += (int)vl;
+                }
+                rstd[rr] = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)K + 1e-6f);
+            }
         }
-        rstd[r] = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)K + 1e-6f);
     }
     for (int gi = 0; gi < ng; ++gi) {
         uint8_t * gb = out + (size_t)gi * 2304;
@@ -500,7 +527,7 @@ static void norm_qpack16(const float * __restrict x, const float * __restrict w,
             __riscv_vse8_v_i8m1(tmp + r * 128, b0, vl);
             __riscv_vse8_v_i8m1(tmp + (r + 1) * 128, b1, vl);
         }
-        m16_qpack_group(tmp, sc, gb);
+        m16_qpack_vpack(tmp, sc, gb);
     }
 }
 

@@ -372,6 +372,94 @@ static inline void qk_head_2pass16(const _Float16 * __restrict x, const float * 
     __riscv_vse16_v_f16m2(out16 + half, ob16, vlh);
 }
 
+// wave 79: token-pair interleaved q/k head stage (HD 128), bitwise equal to
+// qk_head_2pass16 called row by row.  Two rows' reduction and scalar rstd
+// chains overlap, and the 128-element norm weight is loaded once per head
+// block instead of once per token.  Probe (16 rows, A100 worker): 2.88 ->
+// 2.27 us per head block (-21 pct), byte-identical after 120 in-place passes.
+static inline void qk_head_2pass16_blk(_Float16 * __restrict base,
+                                       const float * __restrict w,
+                                       const float * __restrict cosT,
+                                       const float * __restrict sinT,
+                                       int pos0, int m) {
+    const int half = HD / 2;
+    size_t vl = __riscv_vsetvl_e16m2((size_t)HD);
+    vfloat32m4_t wv = __riscv_vle32_v_f32m4(w, vl);
+    for (int mi = 0; mi < m; mi += 2) {
+        if (mi + 1 < m) {
+            _Float16 * p0 = base + (size_t)mi * HD;
+            _Float16 * p1 = base + (size_t)(mi + 1) * HD;
+            vfloat32m1_t red0 = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+            vfloat32m1_t red1 = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+            vfloat32m4_t row0 = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(p0, vl), vl);
+            vfloat32m4_t row1 = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(p1, vl), vl);
+            red0 = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(row0, row0, vl), red0, vl);
+            red1 = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(row1, row1, vl), red1, vl);
+            const float r0 = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red0) / (float)HD + 1e-6f);
+            const float r1 = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red1) / (float)HD + 1e-6f);
+            vfloat32m4_t nw0 = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(row0, r0, vl), wv, vl);
+            vfloat32m4_t nw1 = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(row1, r1, vl), wv, vl);
+            const size_t vlh = __riscv_vsetvl_e32m4((size_t)half);
+            {
+                const float * cs = cosT + (size_t)(pos0 + mi) * half;
+                const float * sn = sinT + (size_t)(pos0 + mi) * half;
+                vfloat32m4_t a = nw0;
+                vfloat32m4_t b = __riscv_vslidedown_vx_f32m4(nw0, (size_t)half, vlh);
+                vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs, vlh);
+                vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn, vlh);
+                vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(a, cc, vlh),
+                                                         __riscv_vfmul_vv_f32m4(b, ss, vlh), vlh);
+                vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(a, ss, vlh),
+                                                         __riscv_vfmul_vv_f32m4(b, cc, vlh), vlh);
+                vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vlh);
+                vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vlh);
+                __riscv_vse16_v_f16m2(p0, oa16, vlh);
+                __riscv_vse16_v_f16m2(p0 + half, ob16, vlh);
+            }
+            {
+                const float * cs = cosT + (size_t)(pos0 + mi + 1) * half;
+                const float * sn = sinT + (size_t)(pos0 + mi + 1) * half;
+                vfloat32m4_t a = nw1;
+                vfloat32m4_t b = __riscv_vslidedown_vx_f32m4(nw1, (size_t)half, vlh);
+                vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs, vlh);
+                vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn, vlh);
+                vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(a, cc, vlh),
+                                                         __riscv_vfmul_vv_f32m4(b, ss, vlh), vlh);
+                vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(a, ss, vlh),
+                                                         __riscv_vfmul_vv_f32m4(b, cc, vlh), vlh);
+                vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vlh);
+                vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vlh);
+                __riscv_vse16_v_f16m2(p1, oa16, vlh);
+                __riscv_vse16_v_f16m2(p1 + half, ob16, vlh);
+            }
+            vl = __riscv_vsetvl_e16m2((size_t)HD);
+        } else {
+            _Float16 * p0 = base + (size_t)mi * HD;
+            vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+            vfloat32m4_t row = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(p0, vl), vl);
+            red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(row, row, vl), red, vl);
+            const float r = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)HD + 1e-6f);
+            vfloat32m4_t nw = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(row, r, vl), wv, vl);
+            const size_t vlh = __riscv_vsetvl_e32m4((size_t)half);
+            const float * cs = cosT + (size_t)(pos0 + mi) * half;
+            const float * sn = sinT + (size_t)(pos0 + mi) * half;
+            vfloat32m4_t a = nw;
+            vfloat32m4_t b = __riscv_vslidedown_vx_f32m4(nw, (size_t)half, vlh);
+            vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs, vlh);
+            vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn, vlh);
+            vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(a, cc, vlh),
+                                                     __riscv_vfmul_vv_f32m4(b, ss, vlh), vlh);
+            vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(a, ss, vlh),
+                                                     __riscv_vfmul_vv_f32m4(b, cc, vlh), vlh);
+            vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vlh);
+            vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vlh);
+            __riscv_vse16_v_f16m2(p0, oa16, vlh);
+            __riscv_vse16_v_f16m2(p0 + half, ob16, vlh);
+            vl = __riscv_vsetvl_e16m2((size_t)HD);
+        }
+    }
+}
+
 // per-worker scratch in global memory (up to 8 workers, wave 19)
 static float g_xn[8][HID];
 static float g_q[NH * HD], g_k[NKV * HD], g_v[NKV * HD], g_att[NH * HD];
@@ -539,6 +627,8 @@ static inline void m16_qpack_group(const int8_t * tmp, const float * sc, uint8_t
     }
 }
 
+#include "a16_vpack.h"
+
 // wave 67: fused rmsnorm + A16 pack.  Replaces the per-block staging loop
 // (rmsnorm_v over 16 rows into g_xs, then quantize_pack16 reading the 64 KB
 // staging buffer back) with one pass: per-row rstd uses the exact rmsnorm_v
@@ -561,18 +651,43 @@ static void norm_qpack16(const float * __restrict x, const float * __restrict w,
     const int ng = K / 128;
     int8_t tmp[16 * 128] __attribute__((aligned(64)));
     float rstd[16];
-    for (int r = 0; r < 16; ++r) {
-        if (r >= m) { rstd[r] = 0.0f; continue; }
-        const float * xr = x + (size_t)r * K;
-        vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, 32);
-        int i = 0;
-        while (i < K) {
-            size_t vl = __riscv_vsetvl_e32m4((size_t)(K - i));
-            vfloat32m4_t v = __riscv_vle32_v_f32m4(xr + i, vl);
-            red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, vl), red, vl);
-            i += (int)vl;
+    // wave 79: two-row interleaved rstd chains.  Each row runs the exact
+    // wave-67 reduction in the same order; only the two independent chains
+    // overlap (probe: norm_qpack16 29.5 -> 26.1 us per 16x1024 call with the
+    // vpack packer, bytes identical).  Rows >= m keep rstd 0.
+    for (int r = 0; r < 16; r += 2) {
+        if (r + 1 < m) {
+            const float * x0 = x + (size_t)r * K;
+            const float * x1 = x + (size_t)(r + 1) * K;
+            vfloat32m1_t red0 = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+            vfloat32m1_t red1 = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+            int i = 0;
+            while (i < K) {
+                size_t vl = __riscv_vsetvl_e32m4((size_t)(K - i));
+                vfloat32m4_t v0 = __riscv_vle32_v_f32m4(x0 + i, vl);
+                vfloat32m4_t v1 = __riscv_vle32_v_f32m4(x1 + i, vl);
+                red0 = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v0, v0, vl), red0, vl);
+                red1 = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v1, v1, vl), red1, vl);
+                i += (int)vl;
+            }
+            rstd[r] = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red0) / (float)K + 1e-6f);
+            rstd[r + 1] = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red1) / (float)K + 1e-6f);
+        } else {
+            for (int k = 0; k < 2 && r + k < 16; ++k) {
+                const int rr = r + k;
+                if (rr >= m) { rstd[rr] = 0.0f; continue; }
+                const float * xr = x + (size_t)rr * K;
+                vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+                int i = 0;
+                while (i < K) {
+                    size_t vl = __riscv_vsetvl_e32m4((size_t)(K - i));
+                    vfloat32m4_t v = __riscv_vle32_v_f32m4(xr + i, vl);
+                    red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, vl), red, vl);
+                    i += (int)vl;
+                }
+                rstd[rr] = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)K + 1e-6f);
+            }
         }
-        rstd[r] = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)K + 1e-6f);
     }
     for (int gi = 0; gi < ng; ++gi) {
         uint8_t * gb = out + (size_t)gi * 2304;
@@ -636,7 +751,7 @@ static void norm_qpack16(const float * __restrict x, const float * __restrict w,
             __riscv_vse8_v_i8m1(tmp + r * 128, b0, vl);
             __riscv_vse8_v_i8m1(tmp + (r + 1) * 128, b1, vl);
         }
-        m16_qpack_group(tmp, sc, gb);
+        m16_qpack_vpack(tmp, sc, gb);
     }
 }
 
@@ -2021,13 +2136,10 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t0 = now_ms();
                 if (qf16) {
                     // wave 57: GEMM wrote each head straight into pqh; norm+rope in place.
-                    for (int h = 0; h < NH; ++h) {
-                        for (int mi = 0; mi < m; ++mi) {
-                            const int i = i0 + mi;
-                            _Float16 * qp = pqh + ((size_t)h * npad + i) * HD;
-                            qk_head_2pass16(qp, a->qn[l], a->cosT, a->sinT, i, qp, nullptr);
-                        }
-                    }
+                    // wave 79: token-pair interleaved head stage (norm weight hoisted per head).
+                    for (int h = 0; h < NH; ++h)
+                        qk_head_2pass16_blk(pqh + ((size_t)h * npad + i0) * HD,
+                                            a->qn[l], a->cosT, a->sinT, i0, m);
                 } else {
                     for (int h = blk ? 0 : (int)pid; h < NH; h += blk ? 1 : 4) {
                         for (int mi = 0; mi < m; ++mi) {
@@ -2047,13 +2159,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (qf16) {
                     // wave 57: K GEMM wrote the fp16 mirror already; norm+rope in place.
                     // V went straight from its GEMM into VC16, nothing left to do.
-                    for (int h = 0; h < NKV; ++h) {
-                        for (int mi = 0; mi < m; ++mi) {
-                            const int i = i0 + mi;
-                            _Float16 * kp = a->KC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD;
-                            qk_head_2pass16(kp, a->kn[l], a->cosT, a->sinT, i, kp, nullptr);
-                        }
-                    }
+                    for (int h = 0; h < NKV; ++h)
+                        qk_head_2pass16_blk(a->KC16 + (((size_t)l * NKV + h) * a->maxT + i0) * HD,
+                                            a->kn[l], a->cosT, a->sinT, i0, m);
                 } else {
                 for (int h = blk ? 0 : (int)pid; h < NKV; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
