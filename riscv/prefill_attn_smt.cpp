@@ -778,6 +778,42 @@ static inline vfloat32m2_t vexp2_m2(vfloat32m2_t z, size_t vl) {
     return __riscv_vfmul_vv_f32m2(p, __riscv_vreinterpret_v_i32m2_f32m2(e), vl);
 }
 
+// wave 76: 16 KB V-block copy (e8m8, VLEN=1024 A100).  Four independent
+// 1024 B register groups per iteration so the loads can overlap; clobbers all
+// vector registers (no vector value is live across the V-block copy).
+static inline void copy_v16k(const uint8_t *cs, uint8_t *cd) {
+    long cnt = 4;
+    const long st = 4096;
+    __asm__ volatile(
+        "vsetvli t0, zero, e8, m8\n\t"
+        "1:\n\t"
+        "addi t1, %[s], 1024\n\t"
+        "addi t2, t1, 1024\n\t"
+        "addi t3, t2, 1024\n\t"
+        "vle8.v v0, (%[s])\n\t"
+        "vle8.v v8, (t1)\n\t"
+        "vle8.v v16, (t2)\n\t"
+        "vle8.v v24, (t3)\n\t"
+        "addi t1, %[d], 1024\n\t"
+        "addi t2, t1, 1024\n\t"
+        "addi t3, t2, 1024\n\t"
+        "vse8.v v0, (%[d])\n\t"
+        "vse8.v v8, (t1)\n\t"
+        "vse8.v v16, (t2)\n\t"
+        "vse8.v v24, (t3)\n\t"
+        "add %[s], %[s], %[st]\n\t"
+        "add %[d], %[d], %[st]\n\t"
+        "addi %[cnt], %[cnt], -1\n\t"
+        "bnez %[cnt], 1b\n\t"
+        : [s]"+r"(cs), [d]"+r"(cd), [cnt]"+r"(cnt)
+        : [st]"r"(st)
+        : "cc","memory","t0","t1","t2","t3",
+          "v0","v1","v2","v3","v4","v5","v6","v7",
+          "v8","v9","v10","v11","v12","v13","v14","v15",
+          "v16","v17","v18","v19","v20","v21","v22","v23",
+          "v24","v25","v26","v27","v28","v29","v30","v31");
+}
+
 // One or two query heads of a KV head over all key blocks (wave 65: h1 >= 0
 // runs a pair that shares each V block copy); the 64-row Q pack and the 8x8
 // subgroup accumulators follow wave 4 exactly. Output is token-major fp32.
@@ -802,21 +838,30 @@ const int nqb = N / BM64E;
         const int nkb = (q0 + BM64E - 1 + BN) / BN;
         float msmin[2][8];
         for (int hi = 0; hi < nh; hi++) {
-            for (int g = 0; g < BM64E / 8; g++)
-                for (int t = 0; t < 64; t++) lvs[hi][g * 64 + t] = 0.0f;
-            for (int t = 0; t < 8 * 64; t++) mss[hi][t] = -1e30f;
+            // wave 76: explicit vector fills for lv (0) and ms (-1e30): GCC
+            // called memset for the zero loop on every head and every qblock.
+            {
+                const size_t v64 = __riscv_vsetvl_e32m2(64);
+                const vfloat32m2_t vz = __riscv_vfmv_v_f_f32m2(0.0f, v64);
+                const vfloat32m2_t vm1 = __riscv_vfmv_v_f_f32m2(-1e30f, v64);
+                for (int g = 0; g < 8; g++)
+                    __riscv_vse32_v_f32m2(lvs[hi] + g * 64, vz, v64);
+                for (int g = 0; g < 8; g++)
+                    __riscv_vse32_v_f32m2(mss[hi] + g * 64, vm1, v64);
+            }
             for (int k = 0; k < 8; k++) msmin[hi][k] = -1e30f;
             pack_q64_e(a.Q, N, hs[hi], q0, qps[hi]);
         }
         for (int kb = 0; kb < nkb; kb++) {
             const f16 *kbase = w.kp + (size_t)kb * 8 * 64;
-            {   // wave 38: 1 KB vector copy (e8m8) instead of glibc memcpy; 2.7x on this loop.
-                const uint8_t *cs = (const uint8_t *)(w.vt + (size_t)kb * 8 * 16 * 64);
-                uint8_t *cd = (uint8_t *)w.vtcm;
-                for (int off = 0; off < 8 * 16 * 64 * 2; off += 1024) {
-                    size_t cvl = __riscv_vsetvl_e8m8(1024);
-                    __riscv_vse8_v_u8m8(cd + off, __riscv_vle8_v_u8m8(cs + off, cvl), cvl);
-                }
+            {   // wave 76: 16 KB V-block copy as a 4-group m8 loop (4 KB per
+                // iteration, groups v0/v8/v16/v24).  GCC unrolled the wave-38
+                // intrinsic loop into 16 serial vle8->vse8 pairs on one group
+                // plus ~370 instructions of address arithmetic; four
+                // independent load groups overlap the load latency and the
+                // pointer walk costs two addi per 4 KB.  Same bytes.
+                copy_v16k((const uint8_t *)(w.vt + (size_t)kb * 8 * 16 * 64),
+                          (uint8_t *)w.vtcm);
             }
             const int diag = (kb * BN == q0);
             for (int g = 0; g < BM64E / 32; g++) {

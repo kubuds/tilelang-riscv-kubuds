@@ -3010,3 +3010,54 @@ variant is the only lever left for the near-tie flips.
     kernel may still repay a pointer walk (check need_scale rescale and
     epilogue pass1/pass2 index math).
 
+106. wave 76 (2026-12-20): prefill attention V-block copy asm loop + vector lv/ms init (bitwise)
+     Two codegen cleanups in riscv/prefill_attn_smt.cpp, both output-bitwise:
+     (a) V-block copy: copy_v16k() replaces the wave-38 1 KB intrinsic loop.
+     Under GCC 15.2 -O3 that loop compiled to 16 serial vle8->vse8 pairs on a
+     single e8m8 register group plus ~370 instructions of address arithmetic.
+     The new inline-asm loop runs eight iterations of 4 KB with four
+     independent e8m8 groups (v0/v8/v16/v24) and a two-add pointer walk; same
+     bytes.  Ablation of the old copy measured 0.213 ms/layer at N=1024; the
+     new copy saves ~0.045 ms/layer at kernel level.
+     (b) lv/ms initialisation: explicit e32m2 vector fills (8 stores of 64
+     floats each for w.lv = 0.0f and w.ms = -1e30f) replace the two scalar
+     init loops; GCC had lowered the zero loop to a memset call per head per
+     qblock.  Same values.
+     Ablation map on the wave-75 kernel (tm probe N=1024 a16=1): copy 0.213,
+     epilogue 0.45 (old A16 pack 0.13, pass2 0.12, pass1 0.045, rest 0.155),
+     exp math 0.45, tmax scan 0.06, slow path 0.13, init 0.06 ms/layer;
+     removing the 6 vle16 loads + 4 addi from the qk/pv k loops saves
+     0.516 ms/layer (m32 vmadot loops are issue-slot bound).  Tried and
+     reverted: e16,m2 loads with vsetvli toggles (neutral; vmadot needs
+     e16,m1 vtype, e16,m2 form is SIGILL), dropping load address addis
+     (+0.15 ms slower), wide A16 pack with one 128-lane m4 vrgather per plane
+     (+0.21 ms slower; confirms wave-74's rejected m4 gather), rescale/pass1
+     4-way pointer loops (neutral).
+     Timing (independent processes, warm, N=1024 a16=1, pairs taken in clean
+     gaps between FlagGems wave259 commands): tm kernel probe 3 alternating
+     pairs old min/mean 3.347/3.395, 3.330/3.366, 3.292/3.372 (avg 3.323/
+     3.378) -> new 3.270/3.294, 3.278/3.299, 3.278/3.309 (avg 3.275/3.301):
+     min -1.4 pct, mean -2.3 pct.  attn_ab full lib 4 pairs: old min avg
+     3.336 -> new 3.309 (-0.8 pct; -1.6 pct excluding one 3.384 new outlier),
+     mean 3.372 -> 3.343 (-0.9 pct; -1.5 pct excluding the outlier).
+     Correctness: standalone O/A16 dumps bitwise equal to wave 75 at N=64/
+     128/256/512/1024/2048; Qwen3-0.6B prefill logits npy byte-identical at
+     N=128/256/512/1024, decode16 greedy ids equal at 128/1024; attn engine
+     rel 1.595e-4 (128) / 1.813e-4 (1024), TCM 393216; DS-1.5B N=128/1024
+     logits+ids bitwise equal; dense Qwen3-1.7B prefill logits byte-identical,
+     decode 45.1-45.3 ms/tok output coherent; DS-7B N=128/1024 and Qwen06 N=445/130 were not rerun: the FlagGems wave259 pytest batches occupied the board from 09:23 through the rest of the shift; kernel O/A16 dumps are bitwise equal and the other three engines (Qwen3-0.6B, DS-1.5B, dense Qwen3-1.7B) are bitwise equal end to end..
+     Regression (TL_PRELOAD=1 via tlrun, per file; run with TL_FORCE=1 during
+     the FlagGems battery CPU phase as in wave 74): cpu 9 files 88 passed,
+     llvm 5 files 18 passed.
+     Installed: libime2bridge.so <- w76 0e3acc1b451057620bb1c566a42346d7
+     (rollback .pre-w76.so = wave 75 4b91dfa73f62089f44b6fdd7d882dd5a);
+     libds7b.so <- w76 156d59e077324217a1f213d00ede385d (rollback
+     1052092dbe7bd8cf6adb9bc52f65025a); libdense.so <- w76
+     f3b8fae5ac3340e9cf6a9aa6496331fd (rollback 8bc5f8792a175f8320b81b56652705d0).
+     Harness: /work/mahiru/tl-campaign/work/w76/ (build_w76t.sh, verify76*.sh,
+     timing76.sh, regress76*.sh); probes in /tmp/w76 (tm_base, tm_v3, tm_final,
+     ablation binaries, gap runners).
+     Next: kernel probe 3.27-3.28 ms/layer (v3).  Remaining: qk+pv vmadot
+     ~1.5-1.6, exp math 0.45, epilogue 0.45 (old A16 pack 0.13 still open but
+     avoid m4 vrgather; maybe an smt.vpack.vv network; pass2 0.12), slow path
+     0.13, copy ~0.17 (4-group m8 near bandwidth).
