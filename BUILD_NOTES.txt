@@ -3061,3 +3061,54 @@ variant is the only lever left for the near-tie flips.
      ~1.5-1.6, exp math 0.45, epilogue 0.45 (old A16 pack 0.13 still open but
      avoid m4 vrgather; maybe an smt.vpack.vv network; pass2 0.12), slow path
      0.13, copy ~0.17 (4-group m8 near bandwidth).
+
+107. wave 77 (2026-12-20): prefill attention m32 accumulator load/store/zero width
+     coalescing (bitwise).
+     riscv/prefill_attn_smt.cpp: qk_block_m32, pv_block_m32 and pv_block_m32_first
+     switch their e32,m2 eight-register accumulator load/store/zero sequences to
+     e32,m4 four-register sequences (v16/v20/v24/v28 = 128 floats = 512 B each),
+     dropping the paired +256/-256 pointer add/sub dance.  Same bytes, same
+     register halves, same bits.
+     Timing (independent processes, warm, N=1024 a16=1, tm probe, 5 alternating
+     pairs, load 2.69): base min avg 3.292 (best 3.264) -> v6 3.273 (best 3.250),
+     ratio 0.9941; mean 3.355 -> 3.320, ratio 0.9896 (base had one 3.534 mean
+     outlier; earlier 3-pair run gave 0.9971 min / 0.9971 mean).  Engine prefill
+     4 alternating pairs at N=512/1024 (load 2.63-2.85): attn phase N=1024
+     avg 97.60 -> 97.70 ms, TTFT avg 612.1 -> 612.1 ms; N=512 attn 33.2 -> 33.1;
+     neutral within noise (attention is ~6 pct of TTFT).  Whole-register
+     vl4r/vl2r variants were neutral or slower (v1 mean 1.0175, v2/v3 1.000).
+     Tried and rejected in this wave: hand-written pass1 asm (v12 +4.5 pct),
+     #pragma GCC unroll 1 on pass1/pass2 (+6 pct, and A16 changed), manual
+     4-accumulator C pass1 (+5.6 pct), moving qp/qp2 to BSS (+11 pct) or
+     s/pt to BSS (+50 pct), __builtin_expect on partial (+0.7-1 pct), per-row
+     lazy-max threshold (v23/v27 neutral in engine at N=512/1024), handwritten
+     exp-loop asm v9/v9b (built, dumps bitwise equal, no gain recorded).
+     Compiler caveat found: removing the msmin update loop in attn_pair_e (dead
+     under a per-row threshold test) made GCC 15.2 -O3 -ffast-math -fPIC emit
+     code that produces NaN on real layer-0 data (3328 NaNs in O, captured via
+     qwen_prefill_capture), while random-data O/A16 dumps stayed bitwise equal.
+     Any kernel source change must be checked on captured real data, not just
+     random dumps.
+     Correctness: standalone O/A16 dumps bitwise equal to wave 76 at N=64/128/
+     256/512/1024/2048; captured real layer-0 Q/K/V at N=128 and N=512 bitwise
+     equal for a16=0 (O) and a16=1 (O and A16); Qwen3-0.6B prefill logits npy
+     byte-identical at N=128/256/512/1024/445/130, decode16 greedy ids equal at
+     128/512/1024; attn engine rel 1.595e-4 (128) / 1.813e-4 (1024), TCM 393216;
+     DS-1.5B and DS-7B N=128/1024 logits+ids bitwise equal; dense Qwen3-1.7B
+     prefill logits byte-identical, decode 45.65 ms/tok output coherent.
+     Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+     llvm 5 files 18 passed.
+     Installed: libime2bridge.so <- w77 eef36f01eb3e33b6114ff97a37d12319
+     (rollback .pre-w77.so = w76 0e3acc1b451057620bb1c566a42346d7); libds7b.so
+     <- w77 29c52533f4386a95f5b8b76ea6e4f890 (rollback 156d59e077324217a1f213d00ede385d);
+     libdense.so <- w77 ed25d83e743859a19889daaf98ac283e (rollback
+     f3b8fae5ac3340e9cf6a9aa6496331fd).
+     Harness: /work/mahiru/tl-campaign/work/w77/ (build_w77t.sh, verify77*.sh,
+     timing6.sh, timing27.sh, regress77*.sh); probes and variants in /tmp/w77
+     (tm_base, tm_v1..v28, cap.py/cap512.py/probe_hs2.py captured-real checks).
+     Next: kernel probe 3.27-3.28 ms/layer.  Remaining: qk+pv vmadot ~1.5-1.6
+     (issue-slot and 96 B/vmadot TCM-read bound; offset-addressed vle16 is
+     rejected by this binutils, e16,m2/m4 loads need vsetvli toggles and are
+     neutral), exp math 0.45, epilogue 0.45 (pass2/pass1 scheduling is tightly
+     coupled to GCC's cross-statement hoisting; hand rewrites lose 4-6 pct),
+     slow path 0.13 (per-row threshold precompute is neutral), copy ~0.17.

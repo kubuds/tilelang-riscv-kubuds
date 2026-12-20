@@ -316,9 +316,8 @@ static inline void qk_block_m32(const f16 *q, const f16 *k, long kstride, float 
         float *sp = s + pass * 512;
         long cnt = 16;
         __asm__ volatile(
-            "vsetvli t0, zero, e32, m2\n\t"
-            "vmv.v.i v16, 0\n\t vmv.v.i v18, 0\n\t vmv.v.i v20, 0\n\t vmv.v.i v22, 0\n\t"
-            "vmv.v.i v24, 0\n\t vmv.v.i v26, 0\n\t vmv.v.i v28, 0\n\t vmv.v.i v30, 0\n\t"
+            "vsetvli t0, zero, e32, m4\n\t"
+            "vmv.v.i v16, 0\n\t vmv.v.i v20, 0\n\t vmv.v.i v24, 0\n\t vmv.v.i v28, 0\n\t"
             // wave 73: keep e16,m1 for the whole k loop: two m1 loads for the
             // K pair instead of one e16,m2 load removes both vsetvli toggles
             // from every k step (same 256 B, same register halves v8/v9).
@@ -342,15 +341,11 @@ static inline void qk_block_m32(const f16 *q, const f16 *k, long kstride, float 
             "addi %[q], %[q], 1024\n\t"
             "addi %[cnt], %[cnt], -1\n\t"
             "bnez %[cnt], 1b\n\t"
-            "vsetvli t0, zero, e32, m2\n\t"
-            "vse32.v v16, (%[s])\n\t" "addi %[s], %[s], 256\n\t"
-            "vse32.v v18, (%[s])\n\t" "addi %[s], %[s], 256\n\t"
-            "vse32.v v20, (%[s])\n\t" "addi %[s], %[s], 256\n\t"
-            "vse32.v v22, (%[s])\n\t" "addi %[s], %[s], 256\n\t"
-            "vse32.v v24, (%[s])\n\t" "addi %[s], %[s], 256\n\t"
-            "vse32.v v26, (%[s])\n\t" "addi %[s], %[s], 256\n\t"
-            "vse32.v v28, (%[s])\n\t" "addi %[s], %[s], 256\n\t"
-            "vse32.v v30, (%[s])\n\t"
+            "vsetvli t0, zero, e32, m4\n\t"
+            "vse32.v v16, (%[s])\n\t" "addi %[s], %[s], 512\n\t"
+            "vse32.v v20, (%[s])\n\t" "addi %[s], %[s], 512\n\t"
+            "vse32.v v24, (%[s])\n\t" "addi %[s], %[s], 512\n\t"
+            "vse32.v v28, (%[s])\n\t"
             : [k]"+r"(kp), [q]"+r"(qp), [cnt]"+r"(cnt), [s]"+r"(sp)
             : [ks]"r"(kstride)
             : "cc","memory","t0","t1",
@@ -377,15 +372,11 @@ static inline void pv_block_m32(const f16 *p, const f16 *v, float *o0, float *o1
         a2 = o2 + pass * 128; a3 = o3 + pass * 128;
         long cnt = nkg;
         __asm__ volatile(
-            "vsetvli t0, zero, e32, m2\n\t"
-            "vle32.v v16, (%[o0])\n\t" "addi %[o0], %[o0], 256\n\t"
-            "vle32.v v18, (%[o0])\n\t" "addi %[o0], %[o0], -256\n\t"
-            "vle32.v v20, (%[o1])\n\t" "addi %[o1], %[o1], 256\n\t"
-            "vle32.v v22, (%[o1])\n\t" "addi %[o1], %[o1], -256\n\t"
-            "vle32.v v24, (%[o2])\n\t" "addi %[o2], %[o2], 256\n\t"
-            "vle32.v v26, (%[o2])\n\t" "addi %[o2], %[o2], -256\n\t"
-            "vle32.v v28, (%[o3])\n\t" "addi %[o3], %[o3], 256\n\t"
-            "vle32.v v30, (%[o3])\n\t" "addi %[o3], %[o3], -256\n\t"
+            "vsetvli t0, zero, e32, m4\n\t"
+            "vle32.v v16, (%[o0])\n\t"
+            "vle32.v v20, (%[o1])\n\t"
+            "vle32.v v24, (%[o2])\n\t"
+            "vle32.v v28, (%[o3])\n\t"
             // wave 73: two e16,m1 Vt loads replace the e16,m2 load; the k loop
             // now runs under one e16,m1 vtype with no vsetvli toggles.
             "vsetvli t0, zero, e16, m1\n\t"
@@ -408,15 +399,11 @@ static inline void pv_block_m32(const f16 *p, const f16 *v, float *o0, float *o1
             "addi %[p], %[p], 512\n\t"
             "addi %[cnt], %[cnt], -1\n\t"
             "bnez %[cnt], 1b\n\t"
-            "vsetvli t0, zero, e32, m2\n\t"
-            "vse32.v v16, (%[o0])\n\t" "addi %[o0], %[o0], 256\n\t"
-            "vse32.v v18, (%[o0])\n\t"
-            "vse32.v v20, (%[o1])\n\t" "addi %[o1], %[o1], 256\n\t"
-            "vse32.v v22, (%[o1])\n\t"
-            "vse32.v v24, (%[o2])\n\t" "addi %[o2], %[o2], 256\n\t"
-            "vse32.v v26, (%[o2])\n\t"
-            "vse32.v v28, (%[o3])\n\t" "addi %[o3], %[o3], 256\n\t"
-            "vse32.v v30, (%[o3])\n\t"
+            "vsetvli t0, zero, e32, m4\n\t"
+            "vse32.v v16, (%[o0])\n\t"
+            "vse32.v v20, (%[o1])\n\t"
+            "vse32.v v24, (%[o2])\n\t"
+            "vse32.v v28, (%[o3])\n\t"
             : [v]"+r"(vv), [p]"+r"(pp), [cnt]"+r"(cnt),
               [o0]"+r"(a0), [o1]"+r"(a1), [o2]"+r"(a2), [o3]"+r"(a3)
             :
@@ -438,15 +425,11 @@ static inline void pv_block_m32_first(const f16 *p, const f16 *v, float *o0, flo
         a2 = o2 + pass * 128; a3 = o3 + pass * 128;
         long cnt = nkg;
         __asm__ volatile(
-            "vsetvli t0, zero, e32, m2\n\t"
+            "vsetvli t0, zero, e32, m4\n\t"
             "vmv.v.i v16, 0\n\t"
-            "vmv.v.i v18, 0\n\t"
             "vmv.v.i v20, 0\n\t"
-            "vmv.v.i v22, 0\n\t"
             "vmv.v.i v24, 0\n\t"
-            "vmv.v.i v26, 0\n\t"
             "vmv.v.i v28, 0\n\t"
-            "vmv.v.i v30, 0\n\t"
             // wave 73: two e16,m1 Vt loads replace the e16,m2 load; the k loop
             // now runs under one e16,m1 vtype with no vsetvli toggles.
             "vsetvli t0, zero, e16, m1\n\t"
@@ -469,15 +452,11 @@ static inline void pv_block_m32_first(const f16 *p, const f16 *v, float *o0, flo
             "addi %[p], %[p], 512\n\t"
             "addi %[cnt], %[cnt], -1\n\t"
             "bnez %[cnt], 1b\n\t"
-            "vsetvli t0, zero, e32, m2\n\t"
-            "vse32.v v16, (%[o0])\n\t" "addi %[o0], %[o0], 256\n\t"
-            "vse32.v v18, (%[o0])\n\t"
-            "vse32.v v20, (%[o1])\n\t" "addi %[o1], %[o1], 256\n\t"
-            "vse32.v v22, (%[o1])\n\t"
-            "vse32.v v24, (%[o2])\n\t" "addi %[o2], %[o2], 256\n\t"
-            "vse32.v v26, (%[o2])\n\t"
-            "vse32.v v28, (%[o3])\n\t" "addi %[o3], %[o3], 256\n\t"
-            "vse32.v v30, (%[o3])\n\t"
+            "vsetvli t0, zero, e32, m4\n\t"
+            "vse32.v v16, (%[o0])\n\t"
+            "vse32.v v20, (%[o1])\n\t"
+            "vse32.v v24, (%[o2])\n\t"
+            "vse32.v v28, (%[o3])\n\t"
             : [v]"+r"(vv), [p]"+r"(pp), [cnt]"+r"(cnt),
               [o0]"+r"(a0), [o1]"+r"(a1), [o2]"+r"(a2), [o3]"+r"(a3)
             :
