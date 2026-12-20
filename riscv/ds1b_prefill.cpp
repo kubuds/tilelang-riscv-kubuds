@@ -132,6 +132,7 @@ static int g_attn_qs_used = 1;
 static int g_attn_qbs = -1;        // wave 50: -1 auto, 0 off, >1 q-block pair split factor
 static int g_attn_qbs_used = 1;
 static int g_siluf = 0;            // wave 29: 1 = fused silu + A16 pack in block mode (measured neutral on 1.5B, slower on 7B; default off)
+static int g_silu80 = 1;            // wave 80: fused row-major silu+quant+vpack (block mode, exp2/rec7 arithmetic)
 static int g_hfuse = 1;            // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
 static int g_qf16 = 1;             // wave 58: 1 = per-head f16 QKV GEMM direct into head-major homes (block mode)
 static int g_of16 = 1;             // wave 60: 1 = f16 o_proj/down staging (block mode, f16 GEMM epilogue + RVV residual add)
@@ -192,6 +193,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     using namespace dsp;
     if (n <= 0 || n > maxT) return -2;
     if (const char * e = getenv("TL_PREFILL_SILUF")) g_siluf = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_SILU80")) g_silu80 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_ATTN_QBS")) g_attn_qbs = atoi(e);
     if (const char * e = getenv("TL_PREFILL_HFUSE")) g_hfuse = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_QF16")) g_qf16 = atoi(e) ? 1 : 0;
@@ -632,7 +634,10 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 // split owns FF ranges that are not 128-aligned and must keep
                 // the shared-staging path)
                 const bool siluf = blk && g_siluf;
-                if (siluf) {
+                const bool silu80 = blk && g_silu80 && (FF % 128 == 0);
+                if (silu80) {
+                    silu_qpack16_f32_w80(g_g4[si], g_u4[si], FF, a16p, g_silu_sc[si]);
+                } else if (siluf) {
                     silu_qpack16_f32(g_g4[si], g_u4[si], FF, a16p);
                 } else {
                     for (int mi = 0; mi < m; ++mi)
@@ -645,7 +650,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_fb[6] += t1 - t0;
                 t0 = now_ms();
-                if (!siluf) quantize_pack16(g_g4[si], FF, nullptr, a16p);
+                if (!siluf && !silu80) quantize_pack16(g_g4[si], FF, nullptr, a16p);
                 if (of16)
                     gemm16_slice16(Bp(a->wd[l], l, 6), a16p, g_d16[si], HID, FF);
                 else
@@ -738,6 +743,7 @@ extern "C" void ds1b_prefill_set_attn_qs(int qs) { dsp::g_attn_qs = qs > 0 ? qs 
 extern "C" void ds1b_prefill_set_xor(int m) { dsp::g_xor_want = m ? 1 : 0; }
 extern "C" int ds1b_prefill_get_xor() { return dsp::g_xor_on() ? 1 : 0; }
 extern "C" void ds1b_prefill_set_siluf(int m) { dsp::g_siluf = m ? 1 : 0; }
+extern "C" void ds1b_prefill_set_silu80(int m) { dsp::g_silu80 = m ? 1 : 0; }
 extern "C" void ds1b_prefill_set_hfuse(int m) { dsp::g_hfuse = m ? 1 : 0; }
 extern "C" void ds1b_prefill_set_qf16(int m) { dsp::g_qf16 = m ? 1 : 0; }
 extern "C" int ds1b_prefill_get_qf16() { return dsp::g_qf16; }
@@ -745,6 +751,7 @@ extern "C" int ds1b_prefill_get_hfuse() { return dsp::g_hfuse; }
 extern "C" void ds1b_prefill_set_of16(int m) { dsp::g_of16 = m ? 1 : 0; }
 extern "C" int ds1b_prefill_get_of16() { return dsp::g_of16; }
 extern "C" int ds1b_prefill_get_siluf() { return dsp::g_siluf; }
+extern "C" int ds1b_prefill_get_silu80() { return dsp::g_silu80; }
 extern "C" void ds1b_prefill_set_attn_qbs(int b) { dsp::g_attn_qbs = b; }
 extern "C" int ds1b_prefill_get_attn_qbs() { return dsp::g_attn_qbs_used; }
 extern "C" int ds1b_prefill_get_attn_qs() { return dsp::g_attn_qs_used; }

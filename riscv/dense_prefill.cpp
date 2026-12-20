@@ -160,6 +160,7 @@ static int g_hfuse = 1;   // wave 51: 1 = single-pass bias+rope+f16 head stage (
 static int g_qf16 = 1;      // wave 58: 1 = per-head f16 QKV GEMM direct into head-major homes (block mode)
 static int g_of16 = 0;      // wave 60: 1 = f16 o_proj/down staging (block mode, f16 GEMM epilogue + RVV residual add); default off: dense A/B mixed (-1.0..+1.6%)
 static int g_nq = 1;        // wave 67: fused rmsnorm + A16 pack for prefill norms (bitwise)
+static int g_silu80 = 1;            // wave 80: fused row-major silu+quant+vpack (block mode, exp2/rec7 arithmetic)
 static double g_attn_ms = 0.0, g_total_ms = 0.0, g_qkv_ms = 0.0, g_ffn_ms = 0.0;
 static double g_fb[8] = {0};
 static double g_qb[8] = {0};
@@ -253,6 +254,8 @@ extern "C" void dense_prefill_set_kv16(void * k, void * v) { dpf::g_kc16 = (_Flo
 extern "C" void dense_prefill_set_xor(int m) { dpf::g_xor_want = m ? 1 : 0; }
 extern "C" int dense_prefill_get_xor() { return dpf::g_xor_on() ? 1 : 0; }
 extern "C" void dense_prefill_set_blk(int mode) { dpf::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
+extern "C" void dense_prefill_set_silu80(int m) { dpf::g_silu80 = m ? 1 : 0; }
+extern "C" int dense_prefill_get_silu80() { return dpf::g_silu80; }
 extern "C" void dense_prefill_set_col2(int m) { dpf::g_col2 = m ? 1 : 0; }
 extern "C" int dense_prefill_get_col2() { return dpf::g_col2; }
 extern "C" void dense_prefill_set_oa16(int m) { dpf::g_oa16 = m ? 1 : 0; }
@@ -344,6 +347,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     if (const char * e = getenv("TL_PREFILL_COL2")) g_col2 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_OA16")) g_oa16 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_NQ")) g_nq = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_SILU80")) g_silu80 = atoi(e) ? 1 : 0;
     if (g_xor_want && ensure_xor(a) != 0 && !g_xor_built) {
         fprintf(stderr, "dense_prefill: pre-XOR weights unavailable, in-kernel XOR kept\n");
         g_xor_want = 0;
@@ -757,8 +761,13 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 t1 = now_ms();
                 if (wid == 0) g_fb[6] += t1 - t0;
                 t0 = now_ms();
-                for (int mi = 0; mi < m; ++mi)
-                    silu_mul_v(g4 + (size_t)mi * ff + f0, u4 + (size_t)mi * ff + f0, f1 - f0);
+                const bool silu80 = blk && g_silu80 && (ff % 128 == 0);
+                if (silu80) {
+                    silu_qpack16_f32_w80(g4, u4, ff, a16p, g_silu_sc[si]);
+                } else {
+                    for (int mi = 0; mi < m; ++mi)
+                        silu_mul_v(g4 + (size_t)mi * ff + f0, u4 + (size_t)mi * ff + f0, f1 - f0);
+                }
                 t1 = now_ms();
                 if (wid == 0) g_fb[4] += t1 - t0;
                 t0 = now_ms();
@@ -766,7 +775,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 t1 = now_ms();
                 if (wid == 0) g_fb[6] += t1 - t0;
                 t0 = now_ms();
-                quantize_pack16(g4, ff, nullptr, a16p);
+                if (!silu80) quantize_pack16(g4, ff, nullptr, a16p);
                 if (of16)
                     gemm16_slice16(Bp(a->wd[l], l, 6), a16p, d16, hid, ff);
                 else

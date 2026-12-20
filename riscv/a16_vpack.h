@@ -4,11 +4,11 @@
 // permutation: output bytes are identical to m16_qpack_group.
 #ifndef TL_A16_VPACK_H
 #define TL_A16_VPACK_H
-static inline void m16_qpack_vpack(const int8_t * tmp, const float * sc, uint8_t * gb) {
+static inline void m16_qpack_vpack_s(const int8_t * tmp, size_t stride, const float * sc, uint8_t * gb) {
     uint8_t rows[8 * 128] __attribute__((aligned(64)));
     for (int g = 0; g < 2; ++g) {
         for (int r = 0; r < 8; ++r) {
-            const uint8_t * src = (const uint8_t *)tmp + (g * 8 + r) * 128;
+            const uint8_t * src = (const uint8_t *)tmp + ((size_t)g * 8 + r) * stride;
             size_t vl8 = __riscv_vsetvl_e8m1(128);
             vuint8m1_t q = __riscv_vle8_v_u8m1(src, vl8);
             size_t vl16 = __riscv_vsetvl_e16m1(64);
@@ -65,5 +65,10 @@ static inline void m16_qpack_vpack(const int8_t * tmp, const float * sc, uint8_t
             for (int j = 0; j < 8; ++j) va[r * 8 + j] = h;
         }
     }
+}
+// wave 80: contiguous-row wrapper (stride 128 bytes) used by the qwen_graph
+// packers; the strided form serves the DS/dense fused silu path.
+static inline void m16_qpack_vpack(const int8_t * tmp, const float * sc, uint8_t * gb) {
+    m16_qpack_vpack_s(tmp, 128, sc, gb);
 }
 #endif

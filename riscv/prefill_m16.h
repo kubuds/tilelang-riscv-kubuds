@@ -301,6 +301,9 @@ static uint8_t g_c88[128];
 // 128 bytes as 64 u16 lanes and doing shifts/masks plus one vnsrl narrowing
 // per output half is 2.9x faster for the whole pack group and bitwise equal
 // (bench/w46_packfast.cpp: 0/64 block mismatches, full qpack K=1024/2048 EQUAL).
+// wave 80: shared A16 pack network (a16_vpack.h) is used by m16_qpack128 now.
+#include "a16_vpack.h"
+
 static inline void m16_pack128(const uint8_t * src, uint8_t * dlo, uint8_t * dhi) {
     size_t vl8 = __riscv_vsetvl_e8m1(128);
     vuint8m1_t vb = __riscv_vle8_v_u8m1(src, vl8);
@@ -348,7 +351,6 @@ static inline void m16_quant128(const float * src, float scale, int8_t * dst) {
 static void m16_qpack128(const float * a, int K, uint8_t * out) {
     const int ng = K / 128;
     int8_t tmp[16 * 128] __attribute__((aligned(64)));
-    uint8_t blk[128] __attribute__((aligned(64)));
     for (int gi = 0; gi < ng; ++gi) {
         uint8_t * gb = out + (size_t)gi * 2304;
         float sc[16];
@@ -361,23 +363,8 @@ static void m16_qpack128(const float * a, int K, uint8_t * out) {
             sc[r] = s;
             m16_quant128(row, s, tmp + r * 128);
         }
-        for (int g = 0; g < 2; ++g) {
-            for (int kb = 0; kb < 4; ++kb) {
-                for (int sub = 0; sub < 2; ++sub) {
-                    for (int r = 0; r < 4; ++r) {
-                        const int8_t * src = tmp + (g * 8 + sub * 4 + r) * 128 + kb * 32;
-                        memcpy(blk + r * 32, src, 32);
-                    }
-                    m16_pack128(blk, gb + g * 1152 + kb * 128 + sub * 64,
-                                gb + g * 1152 + 512 + kb * 128 + sub * 64);
-                }
-            }
-            _Float16 * va = (_Float16 *)(gb + g * 1152 + 1024);
-            for (int r = 0; r < 8; ++r) {
-                _Float16 h = (_Float16)sc[g * 8 + r];
-                for (int j = 0; j < 8; ++j) va[r * 8 + j] = h;
-            }
-        }
+        // wave 80: vpack network (bitwise equal to the old memcpy/m16_pack128 group)
+        m16_qpack_vpack(tmp, sc, gb);
     }
 }
 
@@ -408,7 +395,6 @@ static inline void m16_qpack_group(const int8_t * tmp, const float * sc, uint8_t
     }
 }
 
-#include "a16_vpack.h"
 
 // wave 67: fused rmsnorm + A16 pack (same arithmetic as rmsnorm_v followed by
 // m16_qpack128; the 64 KB staging buffer round trip disappears).  K must be a
@@ -528,6 +514,76 @@ static void norm_qpack16(const float * __restrict x, const float * __restrict w,
             __riscv_vse8_v_i8m1(tmp + (r + 1) * 128, b1, vl);
         }
         m16_qpack_vpack(tmp, sc, gb);
+    }
+}
+
+// wave 80: per-worker row-scale scratch for silu_qpack16_f32_w80.
+static float g_silu_sc[8][16 * (FF / 128)];
+
+// wave 80: fused row-major silu + int8 quant + A16 pack for the DS/dense
+// prefill engines (block mode, K multiple of 128).  Arithmetic is the 0.6B
+// wave-68 silu path (exp2 degree-3 minimax polynomial + vfrec7 two-Newton),
+// the A16 pack is the smt.vpack.vv network (a16_vpack.h).  The f32 gate/up
+// staging rows are read sequentially; the int8 row output is written in place
+// into the first 16*K bytes of g (row r's q8 slice falls inside f32 row
+// floor(r/4) <= r and rows are consumed in ascending order; row 0's own chunk
+// is loaded before it is overwritten), then each 128-element group is packed
+// with a K-byte row stride.  A16 bytes differ from the old vfrdiv/Taylor path
+// only in a handful of int8 LSBs from the reciprocal (probe: 9/161280 bytes at
+// FF=8960; same numerics class as the 0.6B wave 42/68 silu change).
+static void silu_qpack16_f32_w80(float * g, const float * __restrict u, int K,
+                                 uint8_t * __restrict out, float * __restrict scs) {
+    const int ng = K / 128;
+    int8_t * q8 = (int8_t *)g;
+    const float NL2E = -1.4426950408889634f;
+    const float EC0 = 0.054602537f, EC1 = 0.241924296f, EC2 = 0.693316513f;
+    const size_t vl = __riscv_vsetvl_e32m4((size_t)128);
+    for (int r = 0; r < 16; ++r) {
+        const float * gr = g + (size_t)r * K;
+        const float * ur = u + (size_t)r * K;
+        int8_t * qr = q8 + (size_t)r * K;
+        float * sr = scs + (size_t)r * ng;
+        for (int gi = 0; gi < ng; ++gi) {
+            const int i = gi * 128;
+            vfloat32m4_t x = __riscv_vle32_v_f32m4(gr + i, vl);
+            vfloat32m4_t uu = __riscv_vle32_v_f32m4(ur + i, vl);
+            vfloat32m4_t z = __riscv_vfmul_vf_f32m4(x, NL2E, vl);
+            z = __riscv_vfmax_vf_f32m4(z, -115.4156f, vl);
+            z = __riscv_vfmin_vf_f32m4(z, 115.4156f, vl);
+            vint32m4_t ni = __riscv_vfcvt_x_f_v_i32m4(z, vl);
+            vfloat32m4_t f = __riscv_vfsub_vv_f32m4(z, __riscv_vfcvt_f_x_v_f32m4(ni, vl), vl);
+            vfloat32m4_t p = __riscv_vfmul_vf_f32m4(f, EC0, vl);
+            p = __riscv_vfadd_vf_f32m4(p, EC1, vl);
+            p = __riscv_vfmul_vv_f32m4(p, f, vl);
+            p = __riscv_vfadd_vf_f32m4(p, EC2, vl);
+            p = __riscv_vfmul_vv_f32m4(p, f, vl);
+            p = __riscv_vfadd_vf_f32m4(p, 1.0f, vl);
+            vint32m4_t eb = __riscv_vsll_vx_i32m4(__riscv_vadd_vx_i32m4(ni, 127, vl), 23, vl);
+            vfloat32m4_t e = __riscv_vfmul_vv_f32m4(p, __riscv_vreinterpret_v_i32m4_f32m4(eb), vl);
+            vfloat32m4_t den = __riscv_vfadd_vf_f32m4(e, 1.0f, vl);
+            vfloat32m4_t sig = __riscv_vfrec7_v_f32m4(den, vl);
+            sig = __riscv_vfmul_vv_f32m4(sig, __riscv_vfrsub_vf_f32m4(__riscv_vfmul_vv_f32m4(den, sig, vl), 2.0f, vl), vl);
+            sig = __riscv_vfmul_vv_f32m4(sig, __riscv_vfrsub_vf_f32m4(__riscv_vfmul_vv_f32m4(den, sig, vl), 2.0f, vl), vl);
+            vfloat32m4_t o = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vv_f32m4(x, sig, vl), uu, vl);
+            vfloat32m1_t seed = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1(32));
+            vfloat32m1_t mm = __riscv_vfredmax_vs_f32m4_f32m1(__riscv_vfabs_v_f32m4(o, vl), seed, vl);
+            float mx = __riscv_vfmv_f_s_f32m1_f32(mm);
+            _Float16 hh = (_Float16)(mx > 1e-12f ? mx / 127.0f : 1.0f);
+            if ((float)hh <= 0.f) hh = (_Float16)1.0f;
+            sr[gi] = (float)hh;
+            vfloat32m4_t q = __riscv_vfmul_vf_f32m4(o, 1.0f / (float)hh, vl);
+            vint32m4_t qi = __riscv_vfcvt_x_f_v_i32m4(q, vl);
+            qi = __riscv_vmax_vx_i32m4(qi, -127, vl);
+            qi = __riscv_vmin_vx_i32m4(qi, 127, vl);
+            vint16m2_t q16 = __riscv_vncvt_x_x_w_i16m2(qi, vl);
+            vint8m1_t q8v = __riscv_vncvt_x_x_w_i8m1(q16, vl);
+            __riscv_vse8_v_i8m1(qr + i, q8v, vl);
+        }
+    }
+    for (int gi = 0; gi < ng; ++gi) {
+        float sc16[16];
+        for (int r = 0; r < 16; ++r) sc16[r] = scs[(size_t)r * ng + gi];
+        m16_qpack_vpack_s(q8 + (size_t)gi * 128, (size_t)K, sc16, out + (size_t)gi * 2304);
     }
 }
 

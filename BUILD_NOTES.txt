@@ -3215,3 +3215,59 @@ variant is the only lever left for the near-tie flips.
      older per-row functions (qk_head_2pass16h / bias_rope_head16); remaining
      large qwen06 non-GEMM items are silu 36 ms, attention 96 ms (kernel 3.27
      ms/layer), norm+quant 8.7+6.1 ms.
+
+110. Wave 80 (2026-12-20 evening, cron): DS-1.5B/DS-7B/dense prefill silu
+     fused into the A16 pack with the wave-68 exp2 silu arithmetic and the
+     smt.vpack.vv packer (numerics change, 7 models verified).
+     Change: riscv/a16_vpack.h factors the packer as m16_qpack_vpack_s(tmp,
+     stride, sc, gb); m16_qpack_vpack is the stride-128 wrapper (bytes
+     identical, Qwen3-0.6B prefill logits unchanged).  riscv/prefill_m16.h
+     m16_qpack128 now packs with m16_qpack_vpack (bitwise equal to the old
+     memcpy/m16_pack128 group: 0/161280 probe bytes) and adds
+     silu_qpack16_f32_w80: row-major f32 silu (wave-68 exp2 degree-3
+     polynomial + vfrec7 two-Newton) -> absmax and int8 quant per 128-element
+     group written in place into the first 16*K bytes of the g staging buffer
+     (row r's q8 slice lies inside f32 row floor(r/4) < r, rows consumed in
+     ascending order) -> per-group A16 pack with a K-byte row stride;
+     g_silu_sc[8][16*(FF/128)] per-worker scale scratch.  ds1b_prefill /
+     ds7b_prefill / dense_prefill use it in block mode (g_silu80 default 1,
+     TL_PREFILL_SILU80=0 falls back, set/get_silu80; column-split path
+     unchanged).
+     Probe (A100 workers, hot, 8 workers, us per 16-row block-layer, old
+     silu+quant -> new fused): FF=3072 317.4 -> 187.6 (-41 pct); FF=6144
+     648.2 -> 438.9 (-32 pct); FF=8960 973.7 -> 671.3 (-31 pct); FF=18944
+     2092.9 -> 1405.1 (-33 pct).  vpack-only swap 0 bytes diff; fused old-math
+     variant 976.1 us (neutral) and unfused exp2 770.9 us (slower than fused)
+     rejected.  A16 bytes vs old path: 4-17 int8 LSB flips of 55-341k bytes
+     (vfrec7 vs vfrdiv 1-ulp reciprocal).
+     Engine A/B (independent processes, alternating, warm): DS-1.5B N=1024
+     4 pairs: TTFT median 1666.4 -> 1623.5 ms (-42.9, -2.6 pct; mean -42.3),
+     ffn median 1291.4 -> 1247.6, silu+down median 521.9 -> 462.0 (-60 ms);
+     dense Qwen3-1.7B N=445 3 pairs: 809.7 -> 792.1 ms (-17.6, -2.2 pct),
+     ffn 660.5 -> 642.2, silu+down 220.8 -> 195.5 (-25 ms); Qwen2.5-3B N=445
+     1467.1 -> 1440.1 (-27 ms), N=98 367.0 -> 353.4 (-13.6); DS-7B N=1024 two
+     pairs -222 / +186 ms TTFT run-to-run drift, silu+down -76 / 0 ms, not
+     claimed.
+     Correctness: DS-1.5B N=32 bitwise equal old (column path); N=128/256/512/
+     1024/130 logits maxdiff 0.33-0.45 (rel 1.4-2.7 pct), greedy 16 ids equal;
+     DS-7B N=128/1024 0.55/0.65, ids 8 equal; dense Qwen3-1.7B 0.638, 4B 0.429,
+     8B 0.521, Llama-3.2-3B 1.038 (ids 16 equal each); Qwen2.5-3B 0.160, ids
+     flip at generated step 4 where old top-2 margin is 0.0067 (138282 vs
+     121107, new margin 0.078), steps 0-3 equal; Qwen3-0.6B prefill logits
+     byte-identical at N=128/256/512/1024/445/130.
+     Regression (TL_PRELOAD via tlrun, per file): cpu 9 files 88 passed,
+     llvm 5 files 18 passed; attn engine rel 1.595e-4 (128) / 1.813e-4 (1024)
+     TCM 393216.
+     Installed: libime2bridge.so <- w80 76f1ef46ca179c206e796a039a0022a3 (rollback
+     .pre-w80.so = w79 f2406ae9848c979c152ad7e311516d01); libds7b.so <- w80
+     a3ff9ffce6ac5855fc0a601b3c8ecc61 (rollback f39814df8776f0bbbbdc95b1920785c1);
+     libdense.so <- w80 bf7c4dc702991331a1f33d8e15133851 (rollback
+     3706ba2ee4d04d3bf728d68123337602).
+     Harness: /work/mahiru/tl-campaign/work/w80/; probes and scripts in
+     /tmp/w80 (mb80.cpp, verify80a..b.sh, timing80_*.sh, dense_time.py,
+     regress80.sh; NUC copy ~/work/tilelang-w80/).
+     Next: dense/DS head stages still use the per-row qk_head_2pass16h /
+     bias_rope_head16 (wave-79 two-row interleave not ported; ~8 ms of DS-1.5B
+     qkv 103 ms); dense/DS FFN is weight-stream bound, attention is 73/158 ms
+     (DS-1.5B/DS-7B) and 27 ms (dense qwen17), qwen06 unchanged at silu 37 /
+     attention 96 ms.
