@@ -3271,3 +3271,87 @@ variant is the only lever left for the near-tie flips.
      qkv 103 ms); dense/DS FFN is weight-stream bound, attention is 73/158 ms
      (DS-1.5B/DS-7B) and 27 ms (dense qwen17), qwen06 unchanged at silu 37 /
      attention 96 ms.
+
+111. Wave 81 (2026-12-21 early, cron): DS-1.5B/DS-7B/dense prefill Q/K/V head
+     stages token-pair block interleave for the qf16 block path (bitwise, all
+     engines).
+     Motivation: wave 80 hand-off; the DS/dense qf16 block path still called
+     bias_rope_head16 / bias_head_f16_16 / qk_head_2pass16h once per token,
+     reloading the 128-element bias or norm weight per row and running one
+     reduction/scalar rstd chain at a time; dense K/V also memcpy'd every row
+     (256 B) to the pkh/pvh attention buffers.
+     Change: riscv/prefill_m16.h adds bias_rope_head16_blk,
+     bias_head_f16_16_blk and qk_head_2pass16h_blk: rows of one head are
+     contiguous at stride hd; pairs of rows are processed per iteration with
+     the per-row arithmetic, op order and stores unchanged (single-row tail
+     for odd m), the bias / norm vector is loaded once per head block, and an
+     optional out16b mirrors each stored row into a second f16 home.  hd ==
+     128 takes the block body (the qf16 gate requires hd == 128); other hd
+     falls back to the per-row function.  ds1b_prefill / ds7b_prefill: Q uses
+     bias_rope_head16_blk (single in-place out), V uses bias_head_f16_16_blk
+     (vo + vc16 dual out), K stays per-row bias_rope_head16 (isolation below).
+     dense_prefill: qk-norm Q uses qk_head_2pass16h_blk and qk-norm K writes
+     the pkh mirror straight from the narrowed register (out16b, no per-row
+     memcpy); dense V mirrors with one contiguous m*hd*2-byte memcpy per head;
+     the bias branch uses bias_rope_head16_blk for Q, per-row for K, and
+     bias_head_f16_16_blk for V.  Column/col2 paths unchanged.
+     Probe (A100 workers, vlenb 128, 8-worker mean, us per 16-row head block,
+     old row loop -> new block; fresh single-shot compare byte-identical on
+     all 8 output buffers): bias Q 1.067 -> 0.812 (-23.9 pct); bias K+V dual
+     2.557 -> 1.578 (-38.3 pct); qk-norm K + pkh mirror 3.863 -> 2.390
+     (-38.1 pct); qk-norm Q 2.852 -> 2.266 (-20.6 pct).
+     Engine isolation that shaped the final mix (DS-1.5B N=1024, 2 pairs per
+     variant, worker-0 kvhead bucket ms): K row + V row 2.0/2.1/2.3;
+     K blk + V row 2.6/2.6; K row + V blk 1.8/2.0; K blk + V blk 2.2-2.9.
+     The bias K dual-output pair block is slower in the engine buckets
+     although faster on the hot probe (cold dual-write stream suspected), so
+     bias K keeps the row loop; Q and V keep the block functions.
+     Engine A/B (independent processes, alternating, warm, 10 s-quiet windows
+     enforced by a gate script, load 2.5-4.3; final hybrid vs wave 80):
+       dense Qwen2.5-3B N=445 2 pairs (bias path): TTFT 1440.5 -> 1441.2 ms
+         (ffn +5..9 ms drift), qkv 100.0 -> 98.5 (-1.5 pct), qhead 4.51 ->
+         3.30 (-1.21, -27 pct), kvhead 1.36 -> 1.21 (-11 pct), qgemm 82.35 ->
+         82.25, qnorm 10.4 -> 10.65.
+       dense Qwen3-1.7B N=445 2 pairs final (3-pair full-block build run
+         agreed: TTFT 794.8 -> 786.3, qhead 5.93 -> 5.41, kvhead 5.82 ->
+         4.36): TTFT 792.2 -> 787.9 ms, qkv 122.2 -> 120.5 (-1.7, -1.4 pct),
+         qhead 5.95 -> 5.46 (-8 pct), kvhead 5.94 -> 4.35 (-1.6, -27 pct),
+         qgemm 100.1 -> 100.3, qnorm 9.3 -> 9.3, ffn 642.3 -> 639.9.
+       DS-1.5B N=1024 3 pairs: qkv 102.9 -> 102.3, qhead 5.6 -> 5.1
+         (-9 pct), kvhead 1.9 -> 1.8; ffn (source untouched) 1253.7 ->
+         1235.9 and norm 13.4 -> 14.5 are rebuild layout drift (also seen
+         across the dbg/kvK/kvV test binaries), so the TTFT median 1627.4 ->
+         1607.2 ms (-20.2) is not claimed as head-stage gain.
+       DS-7B N=1024 (full-block build, 2 pairs; hybrid differs only in
+         byte-identical call sites): qhead 19.0 -> 15.25 (-20 pct), qkv 453.0
+         -> 443.1; ffn drift +-500 ms, TTFT not claimed.
+     Correctness (all byte-identical, no numerics change): Qwen3-0.6B prefill
+     logits N=128/256/512/1024/445/130 identical; DS-1.5B N=32/128/256/512/
+     1024/130 logits maxdiff 0.000 ids 16 equal (final hybrid re-verified at
+     all six lengths); DS-7B N=128/1024 maxdiff 0.000 ids 8 equal; dense
+     qwen17/qwen4/qwen8/qwen25/llama logits maxdiff 0.000 ids 16 equal
+     (full-block build; final hybrid qwen17/qwen25 re-verified).
+     Regression (TL_PRELOAD via tlrun, per file): cpu 9 files 88 passed, llvm
+     5 files 18 passed; attn engine rel 1.595e-4 (128) / 1.813e-4 (1024) TCM
+     393216; smokes ds1b 128 375.1 ms (final 377.2), ds7b 128 1587.3 ms,
+     qwen06 prefill 1024 602.7 ms first 311, dense qwen17 prefill 274.8 ms /
+     decode 45.65 ms/tok (final 45.08) coherent.
+     Caution: running these engines while a FlagGems/triton313 job holds the
+     board corrupts spert TCM (one run returned all-zero logits and ~2x
+     phases).  All numbers above come from runs bracketed by a qrun gate that
+     waits for 10 s with no flagos/triton313 process and discards tainted
+     runs.
+     Installed: libime2bridge.so <- w81 5de45d09e4c2826836edb2ddb73ece5f
+     (rollback .pre-w81.so = w80 76f1ef46ca179c206e796a039a0022a3); libds7b.so
+     <- w81 c06646176c92ad45ce05eb520e864fde (rollback a3ff9ffce6ac5855fc0a601b3c8ecc61);
+     libdense.so <- w81 49327b131d2a37707a5b366edc1d0a0b (rollback
+     bf7c4dc702991331a1f33d8e15133851).
+     Harness: /work/mahiru/tl-campaign/work/w81/; probes/scripts in /tmp/w81
+     (mb81.cpp, verify81*.sh, timing81_*.sh, dense_time81.py, qrun.sh; NUC
+     copy ~/work/tilelang-w81/).
+     Next: head-stage buckets are now ~6.2 ms DS-1.5B, 9.8 ms dense qwen17,
+     8.6 ms dense qwen25; remaining non-GEMM: DS-1.5B silu 155 ms (10 pct of
+     TTFT), dense qwen17 silu 48 ms, attention 72 ms DS-1.5B / 27 ms dense
+     qwen17 (kernel 3.27 ms/layer unchanged), qwen06 600 ms unchanged (silu
+     37 / attention 96 / GEMM ~350).  Dense/DS FFN GEMM is weight-stream
+     bound.

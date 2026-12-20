@@ -381,12 +381,9 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t0 = now_ms();
                 if (qf16) {
                     for (int h = 0; h < NH; ++h) {
-                        for (int mi = 0; mi < m; ++mi) {
-                            const int i = i0 + mi;
-                            _Float16 * qp = pqh + ((size_t)h * npad + i) * HD;
-                            bias_rope_head16(qp, a->bq[l] + (size_t)h * HD, a->cosT, a->sinT, i, HD,
-                                             qp, nullptr);
-                        }
+                        _Float16 * qp = pqh + ((size_t)h * npad + i0) * HD;
+                        bias_rope_head16_blk(qp, a->bq[l] + (size_t)h * HD, a->cosT, a->sinT,
+                                             i0, m, HD, qp, nullptr);
                     }
                 } else for (int h = blk ? 0 : (int)pid; h < NH; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {
@@ -413,10 +410,10 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                             _Float16 * ko = pkh + ((size_t)h * npad + i) * HD;
                             bias_rope_head16(kc16, a->bk[l] + (size_t)h * HD, a->cosT, a->sinT, i, HD,
                                              ko, kc16);
-                            _Float16 * vc16 = a->VC16 + (((size_t)l * NKV + h) * a->maxT + i) * HD;
-                            _Float16 * vo = pvh + ((size_t)h * npad + i) * HD;
-                            bias_head_f16_16(vc16, a->bv[l] + (size_t)h * HD, HD, vo, vc16);
                         }
+                        _Float16 * vc16 = a->VC16 + (((size_t)l * NKV + h) * a->maxT + i0) * HD;
+                        _Float16 * vo = pvh + ((size_t)h * npad + i0) * HD;
+                        bias_head_f16_16_blk(vc16, a->bv[l] + (size_t)h * HD, m, HD, vo, vc16);
                     }
                 } else for (int h = blk ? 0 : (int)pid; h < NKV; h += blk ? 1 : 4) {
                     for (int mi = 0; mi < m; ++mi) {

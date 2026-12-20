@@ -284,6 +284,251 @@ static inline void qk_head_2pass16h(const _Float16 * __restrict x, const float *
     __riscv_vse16_v_f16m2(out16 + half, ob16, vlh);
 }
 
+// wave 81: token-pair interleaved block head stages for the DS/dense prefill
+// engines' qf16 block path (rows of one head are contiguous at stride hd; two
+// rows' reduction / scalar rstd chains overlap and the norm weight or bias
+// vector is loaded once per head block).  Bitwise equal to the per-row
+// functions above called row by row (same per-row arithmetic and order; bytes
+// verified in the wave-81 probe and engine logits).  Only hd == 128 takes the
+// block body (the qf16 gate requires hd == 128); other hd falls back to the
+// per-row functions.
+static inline void bias_rope_head16_blk(const _Float16 * __restrict xbase,
+                                        const float * __restrict bias,
+                                        const float * __restrict cosT,
+                                        const float * __restrict sinT,
+                                        int pos0, int m, int hd,
+                                        _Float16 * __restrict out16,
+                                        _Float16 * __restrict out16b = nullptr) {
+    if (hd != 128) {
+        for (int mi = 0; mi < m; ++mi)
+            bias_rope_head16(xbase + (size_t)mi * hd, bias, cosT, sinT, pos0 + mi, hd,
+                             out16 + (size_t)mi * hd,
+                             out16b ? out16b + (size_t)mi * hd : nullptr);
+        return;
+    }
+    const int half = hd / 2;
+    const size_t vl = __riscv_vsetvl_e32m2((size_t)half);
+    vfloat32m2_t ba = __riscv_vle32_v_f32m2(bias, vl);
+    vfloat32m2_t bb = __riscv_vle32_v_f32m2(bias + half, vl);
+    for (int mi = 0; mi < m; mi += 2) {
+        if (mi + 1 < m) {
+            const _Float16 * x0 = xbase + (size_t)mi * hd;
+            const _Float16 * x1 = xbase + (size_t)(mi + 1) * hd;
+            _Float16 * o0 = out16 + (size_t)mi * hd;
+            _Float16 * o1 = out16 + (size_t)(mi + 1) * hd;
+            _Float16 * q0 = out16b ? out16b + (size_t)mi * hd : nullptr;
+            _Float16 * q1 = out16b ? out16b + (size_t)(mi + 1) * hd : nullptr;
+            vfloat32m2_t a0 = __riscv_vfadd_vv_f32m2(
+                __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(x0, vl), vl), ba, vl);
+            vfloat32m2_t b0 = __riscv_vfadd_vv_f32m2(
+                __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(x0 + half, vl), vl), bb, vl);
+            vfloat32m2_t a1 = __riscv_vfadd_vv_f32m2(
+                __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(x1, vl), vl), ba, vl);
+            vfloat32m2_t b1 = __riscv_vfadd_vv_f32m2(
+                __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(x1 + half, vl), vl), bb, vl);
+            const float * cs0 = cosT + (size_t)(pos0 + mi) * half;
+            const float * sn0 = sinT + (size_t)(pos0 + mi) * half;
+            const float * cs1 = cosT + (size_t)(pos0 + mi + 1) * half;
+            const float * sn1 = sinT + (size_t)(pos0 + mi + 1) * half;
+            vfloat32m2_t c0 = __riscv_vle32_v_f32m2(cs0, vl);
+            vfloat32m2_t s0 = __riscv_vle32_v_f32m2(sn0, vl);
+            vfloat32m2_t c1 = __riscv_vle32_v_f32m2(cs1, vl);
+            vfloat32m2_t s1 = __riscv_vle32_v_f32m2(sn1, vl);
+            vfloat32m2_t oa0 = __riscv_vfsub_vv_f32m2(__riscv_vfmul_vv_f32m2(a0, c0, vl),
+                                                      __riscv_vfmul_vv_f32m2(b0, s0, vl), vl);
+            vfloat32m2_t ob0 = __riscv_vfadd_vv_f32m2(__riscv_vfmul_vv_f32m2(a0, s0, vl),
+                                                      __riscv_vfmul_vv_f32m2(b0, c0, vl), vl);
+            vfloat32m2_t oa1 = __riscv_vfsub_vv_f32m2(__riscv_vfmul_vv_f32m2(a1, c1, vl),
+                                                      __riscv_vfmul_vv_f32m2(b1, s1, vl), vl);
+            vfloat32m2_t ob1 = __riscv_vfadd_vv_f32m2(__riscv_vfmul_vv_f32m2(a1, s1, vl),
+                                                      __riscv_vfmul_vv_f32m2(b1, c1, vl), vl);
+            vfloat16m1_t ha0 = __riscv_vfncvt_f_f_w_f16m1(oa0, vl);
+            vfloat16m1_t hb0 = __riscv_vfncvt_f_f_w_f16m1(ob0, vl);
+            vfloat16m1_t ha1 = __riscv_vfncvt_f_f_w_f16m1(oa1, vl);
+            vfloat16m1_t hb1 = __riscv_vfncvt_f_f_w_f16m1(ob1, vl);
+            __riscv_vse16_v_f16m1(o0, ha0, vl);
+            __riscv_vse16_v_f16m1(o0 + half, hb0, vl);
+            __riscv_vse16_v_f16m1(o1, ha1, vl);
+            __riscv_vse16_v_f16m1(o1 + half, hb1, vl);
+            if (out16b) {
+                __riscv_vse16_v_f16m1(q0, ha0, vl);
+                __riscv_vse16_v_f16m1(q0 + half, hb0, vl);
+                __riscv_vse16_v_f16m1(q1, ha1, vl);
+                __riscv_vse16_v_f16m1(q1 + half, hb1, vl);
+            }
+        } else {
+            const _Float16 * x0 = xbase + (size_t)mi * hd;
+            _Float16 * o0 = out16 + (size_t)mi * hd;
+            _Float16 * q0 = out16b ? out16b + (size_t)mi * hd : nullptr;
+            vfloat32m2_t a0 = __riscv_vfadd_vv_f32m2(
+                __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(x0, vl), vl), ba, vl);
+            vfloat32m2_t b0 = __riscv_vfadd_vv_f32m2(
+                __riscv_vfwcvt_f_f_v_f32m2(__riscv_vle16_v_f16m1(x0 + half, vl), vl), bb, vl);
+            const float * cs0 = cosT + (size_t)(pos0 + mi) * half;
+            const float * sn0 = sinT + (size_t)(pos0 + mi) * half;
+            vfloat32m2_t c0 = __riscv_vle32_v_f32m2(cs0, vl);
+            vfloat32m2_t s0 = __riscv_vle32_v_f32m2(sn0, vl);
+            vfloat32m2_t oa0 = __riscv_vfsub_vv_f32m2(__riscv_vfmul_vv_f32m2(a0, c0, vl),
+                                                      __riscv_vfmul_vv_f32m2(b0, s0, vl), vl);
+            vfloat32m2_t ob0 = __riscv_vfadd_vv_f32m2(__riscv_vfmul_vv_f32m2(a0, s0, vl),
+                                                      __riscv_vfmul_vv_f32m2(b0, c0, vl), vl);
+            vfloat16m1_t ha0 = __riscv_vfncvt_f_f_w_f16m1(oa0, vl);
+            vfloat16m1_t hb0 = __riscv_vfncvt_f_f_w_f16m1(ob0, vl);
+            __riscv_vse16_v_f16m1(o0, ha0, vl);
+            __riscv_vse16_v_f16m1(o0 + half, hb0, vl);
+            if (out16b) {
+                __riscv_vse16_v_f16m1(q0, ha0, vl);
+                __riscv_vse16_v_f16m1(q0 + half, hb0, vl);
+            }
+        }
+    }
+}
+static inline void bias_head_f16_16_blk(const _Float16 * __restrict xbase,
+                                        const float * __restrict bias,
+                                        int m, int hd,
+                                        _Float16 * __restrict out16,
+                                        _Float16 * __restrict out16b = nullptr) {
+    if (hd != 128) {
+        for (int mi = 0; mi < m; ++mi)
+            bias_head_f16_16(xbase + (size_t)mi * hd, bias, hd, out16 + (size_t)mi * hd,
+                             out16b ? out16b + (size_t)mi * hd : nullptr);
+        return;
+    }
+    const size_t vl = __riscv_vsetvl_e32m4((size_t)hd);
+    vfloat32m4_t bv = __riscv_vle32_v_f32m4(bias, vl);
+    for (int mi = 0; mi < m; mi += 2) {
+        const _Float16 * x0 = xbase + (size_t)mi * hd;
+        if (mi + 1 < m) {
+            const _Float16 * x1 = xbase + (size_t)(mi + 1) * hd;
+            vfloat32m4_t v0 = __riscv_vfadd_vv_f32m4(
+                __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x0, vl), vl), bv, vl);
+            vfloat32m4_t v1 = __riscv_vfadd_vv_f32m4(
+                __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x1, vl), vl), bv, vl);
+            vfloat16m2_t h0 = __riscv_vfncvt_f_f_w_f16m2(v0, vl);
+            vfloat16m2_t h1 = __riscv_vfncvt_f_f_w_f16m2(v1, vl);
+            __riscv_vse16_v_f16m2(out16 + (size_t)mi * hd, h0, vl);
+            __riscv_vse16_v_f16m2(out16 + (size_t)(mi + 1) * hd, h1, vl);
+            if (out16b) {
+                __riscv_vse16_v_f16m2(out16b + (size_t)mi * hd, h0, vl);
+                __riscv_vse16_v_f16m2(out16b + (size_t)(mi + 1) * hd, h1, vl);
+            }
+        } else {
+            vfloat32m4_t v0 = __riscv_vfadd_vv_f32m4(
+                __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x0, vl), vl), bv, vl);
+            vfloat16m2_t h0 = __riscv_vfncvt_f_f_w_f16m2(v0, vl);
+            __riscv_vse16_v_f16m2(out16 + (size_t)mi * hd, h0, vl);
+            if (out16b) __riscv_vse16_v_f16m2(out16b + (size_t)mi * hd, h0, vl);
+        }
+    }
+}
+static inline void qk_head_2pass16h_blk(const _Float16 * __restrict xbase,
+                                        const float * __restrict w,
+                                        const float * __restrict cosT,
+                                        const float * __restrict sinT,
+                                        int pos0, int m, int hd,
+                                        _Float16 * __restrict out16,
+                                        _Float16 * __restrict out16b = nullptr) {
+    if (hd != 128) {
+        for (int mi = 0; mi < m; ++mi) {
+            _Float16 * oo = out16 + (size_t)mi * hd;
+            qk_head_2pass16h(xbase + (size_t)mi * hd, w, cosT, sinT, pos0 + mi, hd, oo, nullptr);
+            if (out16b) memcpy(out16b + (size_t)mi * hd, oo, (size_t)hd * sizeof(_Float16));
+        }
+        return;
+    }
+    const int half = hd / 2;
+    size_t vl = __riscv_vsetvl_e16m2((size_t)hd);
+    vfloat32m4_t wv = __riscv_vle32_v_f32m4(w, vl);
+    for (int mi = 0; mi < m; mi += 2) {
+        if (mi + 1 < m) {
+            const _Float16 * x0 = xbase + (size_t)mi * hd;
+            const _Float16 * x1 = xbase + (size_t)(mi + 1) * hd;
+            _Float16 * o0 = out16 + (size_t)mi * hd;
+            _Float16 * o1 = out16 + (size_t)(mi + 1) * hd;
+            vfloat32m1_t red0 = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+            vfloat32m1_t red1 = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+            vfloat32m4_t row0 = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x0, vl), vl);
+            vfloat32m4_t row1 = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x1, vl), vl);
+            red0 = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(row0, row0, vl), red0, vl);
+            red1 = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(row1, row1, vl), red1, vl);
+            const float r0 = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red0) / (float)hd + 1e-6f);
+            const float r1 = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red1) / (float)hd + 1e-6f);
+            vfloat32m4_t nw0 = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(row0, r0, vl), wv, vl);
+            vfloat32m4_t nw1 = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(row1, r1, vl), wv, vl);
+            const size_t vlh = __riscv_vsetvl_e32m4((size_t)half);
+            {
+                const float * cs = cosT + (size_t)(pos0 + mi) * half;
+                const float * sn = sinT + (size_t)(pos0 + mi) * half;
+                vfloat32m4_t a = nw0;
+                vfloat32m4_t b = __riscv_vslidedown_vx_f32m4(nw0, (size_t)half, vlh);
+                vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs, vlh);
+                vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn, vlh);
+                vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(a, cc, vlh),
+                                                         __riscv_vfmul_vv_f32m4(b, ss, vlh), vlh);
+                vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(a, ss, vlh),
+                                                         __riscv_vfmul_vv_f32m4(b, cc, vlh), vlh);
+                vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vlh);
+                vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vlh);
+                __riscv_vse16_v_f16m2(o0, oa16, vlh);
+                __riscv_vse16_v_f16m2(o0 + half, ob16, vlh);
+                if (out16b) {
+                    __riscv_vse16_v_f16m2(out16b + (size_t)mi * hd, oa16, vlh);
+                    __riscv_vse16_v_f16m2(out16b + (size_t)mi * hd + half, ob16, vlh);
+                }
+            }
+            {
+                const float * cs = cosT + (size_t)(pos0 + mi + 1) * half;
+                const float * sn = sinT + (size_t)(pos0 + mi + 1) * half;
+                vfloat32m4_t a = nw1;
+                vfloat32m4_t b = __riscv_vslidedown_vx_f32m4(nw1, (size_t)half, vlh);
+                vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs, vlh);
+                vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn, vlh);
+                vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(a, cc, vlh),
+                                                         __riscv_vfmul_vv_f32m4(b, ss, vlh), vlh);
+                vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(a, ss, vlh),
+                                                         __riscv_vfmul_vv_f32m4(b, cc, vlh), vlh);
+                vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vlh);
+                vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vlh);
+                __riscv_vse16_v_f16m2(o1, oa16, vlh);
+                __riscv_vse16_v_f16m2(o1 + half, ob16, vlh);
+                if (out16b) {
+                    __riscv_vse16_v_f16m2(out16b + (size_t)(mi + 1) * hd, oa16, vlh);
+                    __riscv_vse16_v_f16m2(out16b + (size_t)(mi + 1) * hd + half, ob16, vlh);
+                }
+            }
+            vl = __riscv_vsetvl_e16m2((size_t)hd);
+        } else {
+            const _Float16 * x0 = xbase + (size_t)mi * hd;
+            _Float16 * o0 = out16 + (size_t)mi * hd;
+            vfloat32m1_t red0 = __riscv_vfmv_v_f_f32m1(0.0f, 32);
+            vfloat32m4_t row0 = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x0, vl), vl);
+            red0 = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(row0, row0, vl), red0, vl);
+            const float r0 = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red0) / (float)hd + 1e-6f);
+            vfloat32m4_t nw0 = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(row0, r0, vl), wv, vl);
+            const size_t vlh = __riscv_vsetvl_e32m4((size_t)half);
+            const float * cs = cosT + (size_t)(pos0 + mi) * half;
+            const float * sn = sinT + (size_t)(pos0 + mi) * half;
+            vfloat32m4_t a = nw0;
+            vfloat32m4_t b = __riscv_vslidedown_vx_f32m4(nw0, (size_t)half, vlh);
+            vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs, vlh);
+            vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn, vlh);
+            vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(a, cc, vlh),
+                                                     __riscv_vfmul_vv_f32m4(b, ss, vlh), vlh);
+            vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(a, ss, vlh),
+                                                     __riscv_vfmul_vv_f32m4(b, cc, vlh), vlh);
+            vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vlh);
+            vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vlh);
+            __riscv_vse16_v_f16m2(o0, oa16, vlh);
+            __riscv_vse16_v_f16m2(o0 + half, ob16, vlh);
+            if (out16b) {
+                __riscv_vse16_v_f16m2(out16b + (size_t)mi * hd, oa16, vlh);
+                __riscv_vse16_v_f16m2(out16b + (size_t)mi * hd + half, ob16, vlh);
+            }
+            vl = __riscv_vsetvl_e16m2((size_t)hd);
+        }
+    }
+}
+
 
 static inline double now_ms() {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);

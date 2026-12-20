@@ -468,19 +468,14 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 if (qf16) {
                     if (a->bias) {
                         for (int h = 0; h < nh; ++h) {
-                            for (int mi = 0; mi < m; ++mi) {
-                                const int i = i0 + mi;
-                                _Float16 * qp = pqh + ((size_t)h * npad + i) * hd;
-                                bias_rope_head16(qp, a->bq[l] + (size_t)h * hd, a->cosT, a->sinT, i, hd, qp, nullptr);
-                            }
+                            _Float16 * qp = pqh + ((size_t)h * npad + i0) * hd;
+                            bias_rope_head16_blk(qp, a->bq[l] + (size_t)h * hd, a->cosT, a->sinT,
+                                                 i0, m, hd, qp, nullptr);
                         }
                     } else {
                         for (int h = 0; h < nh; ++h) {
-                            for (int mi = 0; mi < m; ++mi) {
-                                const int i = i0 + mi;
-                                _Float16 * qp = pqh + ((size_t)h * npad + i) * hd;
-                                qk_head_2pass16h(qp, a->qn[l], a->cosT, a->sinT, i, hd, qp, nullptr);
-                            }
+                            _Float16 * qp = pqh + ((size_t)h * npad + i0) * hd;
+                            qk_head_2pass16h_blk(qp, a->qn[l], a->cosT, a->sinT, i0, m, hd, qp, nullptr);
                         }
                     }
                 } else for (int h = blk ? 0 : (int)pid; h < nh; h += blk ? 1 : 4) {
@@ -512,23 +507,19 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                                 _Float16 * kc16 = a->KC16 + (((size_t)l * nkv + h) * a->maxT + i) * hd;
                                 _Float16 * ko = pkh + ((size_t)h * npad + i) * hd;
                                 bias_rope_head16(kc16, a->bk[l] + (size_t)h * hd, a->cosT, a->sinT, i, hd, ko, kc16);
-                                _Float16 * vc16 = a->VC16 + (((size_t)l * nkv + h) * a->maxT + i) * hd;
-                                _Float16 * vo = pvh + ((size_t)h * npad + i) * hd;
-                                bias_head_f16_16(vc16, a->bv[l] + (size_t)h * hd, hd, vo, vc16);
                             }
+                            _Float16 * vc16 = a->VC16 + (((size_t)l * nkv + h) * a->maxT + i0) * hd;
+                            _Float16 * vo = pvh + ((size_t)h * npad + i0) * hd;
+                            bias_head_f16_16_blk(vc16, a->bv[l] + (size_t)h * hd, m, hd, vo, vc16);
                         }
                     } else {
                         for (int h = 0; h < nkv; ++h) {
-                            for (int mi = 0; mi < m; ++mi) {
-                                const int i = i0 + mi;
-                                _Float16 * kc16 = a->KC16 + (((size_t)l * nkv + h) * a->maxT + i) * hd;
-                                _Float16 * ko = pkh + ((size_t)h * npad + i) * hd;
-                                qk_head_2pass16h(kc16, a->kn[l], a->cosT, a->sinT, i, hd, kc16, nullptr);
-                                memcpy(ko, kc16, (size_t)hd * sizeof(_Float16));
-                                _Float16 * vc16 = a->VC16 + (((size_t)l * nkv + h) * a->maxT + i) * hd;
-                                _Float16 * vo = pvh + ((size_t)h * npad + i) * hd;
-                                memcpy(vo, vc16, (size_t)hd * sizeof(_Float16));
-                            }
+                            _Float16 * kc16 = a->KC16 + (((size_t)l * nkv + h) * a->maxT + i0) * hd;
+                            _Float16 * ko = pkh + ((size_t)h * npad + i0) * hd;
+                            qk_head_2pass16h_blk(kc16, a->kn[l], a->cosT, a->sinT, i0, m, hd, kc16, ko);
+                            _Float16 * vc16 = a->VC16 + (((size_t)l * nkv + h) * a->maxT + i0) * hd;
+                            _Float16 * vo = pvh + ((size_t)h * npad + i0) * hd;
+                            memcpy(vo, vc16, (size_t)m * hd * sizeof(_Float16));
                         }
                     }
                 } else for (int h = blk ? 0 : (int)pid; h < nkv; h += blk ? 1 : 4) {
