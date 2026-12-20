@@ -3355,3 +3355,58 @@ variant is the only lever left for the near-tie flips.
      qwen17 (kernel 3.27 ms/layer unchanged), qwen06 600 ms unchanged (silu
      37 / attention 96 / GEMM ~350).  Dense/DS FFN GEMM is weight-stream
      bound.
+112. Wave 82 (2026-12-21 morning, cron): fused gate+up GEMM -> silu -> A16
+     epilogue in TCM (block mode, bitwise in all four prefill engines).
+     m16_gemm_x / m16_gemm_x16 are now called per 128-column group with
+     ldc=128 into TCM scratch: the asm inner loop and stores are unchanged, so
+     every f32/f16 element is bitwise identical to the full-width call, and
+     the group is immediately silu'd, per-row quantised and A16-packed with
+     m16_qpack_vpack.  The f32 gate/up staging of DS/dense (1.15 MB per
+     16-token block-layer, write + read = 2.3 MB DRAM traffic) and the f16
+     staging of Qwen3-0.6B never reach DRAM.
+     Code: riscv/prefill_m16.h silu_qpack_group_w82 + m16_ffn_silu_w82 (f32);
+     riscv/qwen_graph.cpp silu_qpack_group_f16_w82 + m16_ffn_silu_f16_w82
+     (f16, wave-78 arithmetic); ds1b_prefill / ds7b_prefill / dense_prefill /
+     qwen_graph block-mode FFN call the fused kernel behind g_ffnfuse (default
+     1, TL_PREFILL_FFNFUSE=0 reverts; qwen06 also requires siluf/silu3/gf16).
+     TCM need = input A16 + output A16 + 16 KB scratch (8 KB f16): 393216 B
+     fits DS-1.5B (205 KB), qwen3-1.7B (164), qwen3-4B (237), qwen3-8B (311),
+     qwen2.5-3B (251), llama3.2-3B (219) and qwen06 (82); DS-7B needs 421888 B
+     and keeps the wave-80 path automatically.
+     Engine A/B (independent processes, warm, qrun gate, load 2.7-3.8; 50
+     CLEAN_START / 0 TAINTED):
+     - DS-1.5B N=1024 3 pairs: TTFT 1606.0/1607.0/1605.4 (med 1606.0) ->
+       1484.9/1484.9/1489.1 (med 1484.9) ms = -121.1 ms (-7.5 pct); ffn med
+       1232.8 -> 1113.2 ms (-9.7 pct); fused gu+silu 705.9-706.4 vs old gu
+       666-671 + silu 156-159 ms (silu bucket now 0).
+     - Qwen3-0.6B N=1024 3 pairs: TTFT med 616.9 -> 567.5 ms (-49.4, -8.0 pct);
+       ffn med 375.4 -> 327.0 ms (-12.9 pct).
+     - dense Qwen3-1.7B N=445 3 pairs: TTFT med 792.6 -> 702.9 ms (-89.7,
+       -11.3 pct); ffn med 644.6 -> 554.6 ms; old gu+silu 396.6 -> fused 309.5.
+     - dense Qwen2.5-3B N=445 2 pairs: TTFT 1435.2/1437.7 -> 1290.3/1288.9 ms
+       (-147.5, -10.3 pct); ffn 1303.6 -> 1158.3 ms; old gu+silu 862.6 -> 718.9.
+     - same-process length sweep old -> new ms: qwen06 128 75.6->69.4, 256
+       146.0->137.3, 512 292.4->270.1, 1024 613.3->568.6, 445 283.7->262.9,
+       130 133.7->125.1; DS-1.5B 128 378.8->359.8, 256 556.0->518.4, 512
+       693.9->635.6, 1024 1405.0->1286.6, 130 332.8->309.4.
+     Correctness (all byte-identical to wave 81): Qwen3-0.6B prefill logits npy
+     N=128/256/512/1024/445/130; DS-1.5B N=128/256/512/1024/130 logits maxdiff
+     0.0 + greedy 16 ids equal; DS-7B N=128/1024 bitwise + 8 ids equal
+     (fallback; silu bucket 42.3/349.3 ms confirms old path); dense qwen17 /
+     qwen4 / qwen8 / qwen25 / llama long prompt logits bitwise + 16 ids equal;
+     attn engine rel 1.595e-4(128)/1.813e-4(1024) TCM 393216 unchanged.
+     Regression: cpu 9 files 88 passed, llvm 5 files 18 passed (TL_PRELOAD=1
+     per file via tlrun).  Smoke on installed libs: ds1b 128 362.0 / 1024
+     1289.0 ms, ds7b 128 1613.7 ms, qwen06 1024 568.1 ms first 311, dense
+     qwen17 decode 45.15 ms/tok coherent; TL_PREFILL_FFNFUSE=0 on DS-1.5B 128
+     restores gu 84.6 + silu 19.8 ms / TTFT 376.9 ms.
+     Installed: libime2bridge.so <- w82 77a0ef6286229c55c7f3fb8882079411
+     (rollback .pre-w82.so = w81 5de45d09e4c2826836edb2ddb73ece5f); libds7b.so
+     <- w82 7320891a45f6ee352a00bb099dae9583 (rollback c06646176c92ad45ce05eb520e864fde);
+     libdense.so <- w82 7c704bacd4bbd1ba32267f26265a1361 (rollback
+     49327b131d2a37707a5b366edc1d0a0b).
+     Harness: /work/mahiru/tl-campaign/work/w82/; probes/scripts in /tmp/w82
+     (patch_w82.py, patch_qwen06.py, verify*.sh, timing*_82.sh, qrun.sh; NUC
+     copy ~/work/tilelang-w82/).  Next: DS-7B fused path (needs 422 KB vs 384 KB
+     TCM: split down-K or 8-row groups), dense qwen4/8/llama/qwen25 timing
+     pairs, attention kernel 3.27 ms/layer unchanged.
