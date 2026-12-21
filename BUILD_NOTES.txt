@@ -3689,3 +3689,48 @@ variant is the only lever left for the near-tie flips.
      Note: the board was held by FlagGems w265 from 02:38 to 04:11 (battery,
      target pytest 36:31, copy 5:33, spacemit 13:27); only the pre-suite gap
      at 03:15 gave one clean run (qwen06 old); the rest ran after ALLDONE.
+118. wave 88 (2026-12-22): f32 m16 GEMM epilogue via 4-stage smt.vpack.vv
+     transpose.
+     The f32 epilogue (M16M_EPI in riscv/prefill_m16.h and the 0.6B copy in
+     riscv/qwen_graph.cpp) stored each 4x8 f32 accumulator as four 8-float
+     row chunks (4 vse32.v vl=8, 3 vslidedown.vi, add chains: ~200
+     instructions per 16x32 tile).  The 16 e32m1 accumulators v16..v31 are
+     one 4x8 block of the tile each (register index bits r3,cg1,cg0,r2; 8
+     128-bit blocks = (r1,r0,h)); four smt.vpack.vv(imm2=1) stages (32 vpack,
+     alternating v16-31 / v0-15 scratch) transpose the block grid into 16
+     registers holding one full row of 32 floats each (block order cg1,cg0,h),
+     then 16 vse32.v vl=32 (128 B) store rows at DST + r*LDC: ~70
+     instructions per tile.  vpack is a pure permutation, stored bytes are
+     bit-identical to the old epilogue (unit test w88/test_epi32.cpp: old vs
+     new epilogue on a synthetic 16x32 tile, ldc 33/64/128, bad_old=0
+     bad_new=0 diff=0).  Covers m16_gemm_x / m16_gemm_x_acc (f32 C in TCM
+     chunks: o_proj/down m16_gemm_x_res all four engines, DS/dense fused FFN
+     gate+up f32 staging, DS-7B chunked-down f32 C).
+     Correctness (all bitwise, cmp on logits npy + greedy ids vs pre-w88):
+     qwen06 N=8/16/128/256/512/1024/445/130 (8/8 prefill + 8/8 decode), ds1b
+     N=128/256/512/1024/130 (5/5) + ids, ds7b N=128/1024 + ids, dense qwen17
+     N=98 and qwen8 N=98 (.pre.npy + .gen.npy BITWISE_EQUAL).
+     Timing (independent processes alternating arms, warm, load 2.2-4.5):
+     qwen06 N=1024 4 proc/arm: old 530.7/530.4/531.2/531.3 (mean 530.9) ->
+     new 527.7/527.8/528.2/527.8 (mean 527.9) = -3.0 ms (-0.57 pct);
+     o_proj 52.8 -> 51.0, down 75.5 -> 73.75, gate+up 166 unchanged (f16
+     epilogue from wave 87), attn 96.5, qkv gemm 95 unchanged.
+     ds1b N=1024 2 proc/arm x 3 warm: old warm 1267.5/1268.6, 1268.5/1272.3
+     (mean 1269.2) -> new 1238.6/1238.3, 1237.9/1238.1 (mean 1238.2) =
+     -31.0 ms (-2.44 pct); first-call 1473.1 -> 1438.2 (-35 ms).
+     dense qwen17 N=445 (dense_time86.py --reps 3, 2 proc/arm): old medians
+     665.2 / 664.8 (mean 665.0) -> new 653.1 / 653.8 (mean 653.5) = -11.6 ms
+     (-1.74 pct); gu 309.2 -> 300.8, down+q 143.5 -> 142.0, o 54.3 -> 53.1,
+     qgemm 92.3 unchanged.
+     dense qwen8 N=445 (--reps 2, 2 proc/arm): old 3021.6 / 3016.8 (mean
+     3019.2) -> new 3012.5 / 3001.1 (mean 3006.8) = -12.4 ms (-0.41 pct);
+     gu 1526.2 -> 1495.2 (-31), o 259.7 -> 255.7, qgemm 351.7 unchanged.
+     Installed: libime2bridge.so <- w88 469fa07a1245eeb6adaf01011bc67f4d
+     (rollback .pre-w88.so = w87 00ec700191e5cc7992fe481f4926ca9c);
+     libds7b.so <- w88 a9e40e0c9cf489aabfb5b6abb8b8c32b (rollback
+     2dccd2f4c949e196465eadffd922b8f7); libdense.so <- w88
+     7f2d56a839a703a2e99ce820e78a2bc9 (rollback b50ce2998a7e49e4a1557623a74c1703).
+     Harness /work/mahiru/tl-campaign/work/w88/, scripts/logs in /tmp/w88/.
+     Next wave: attention kernel 3.27 ms/layer (qwen06 96 ms, ds7b 159 ms)
+     is the largest remaining non-GEMM bucket; f32 epilogue is now ~70
+     instructions and the gate+up/down GEMMs are near their load-path floor.

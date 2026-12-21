@@ -985,31 +985,91 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
             VGM(X4) \
             "addi t4, t4, -1\n\t" \
             "bnez t4, 1b\n\t" \
-// wave 41: f32 C epilogue (same instructions, after the shared body)
-#define M16M_ASM(X4, PRET3) \
-            M16M_BODY(X4, PRET3) \
+// wave 88: f32 C epilogue via the same smt.vpack.vv 128-bit-block transpose
+// idea as wave 87.  Each of the 16 e32m1 accumulators v16..v31 is one 4x8
+// block of the 16x32 tile (register index bits = r3,cg1,cg0,r2; 8 blocks of
+// 16 B = (r1,r0,h)).  Four vpack stages (32 vpack.vv, alternating v16-31 /
+// v0-15 scratch) transpose the block grid into 16 registers, each one full
+// row of 32 floats (block order cg1,cg0,h), then 16 vse32.v vl=32 (128 B)
+// store the rows at DST + r*LDC: ~70 instructions per 16x32 tile instead of
+// the 16 VSTR chains (~200).  vpack is a pure permutation, so the stored
+// bytes are bit-identical to the old epilogue (unit test w88/test_epi32.cpp).
+#define M16M_EPI \
+            "li t0, 64\n\t" \
+            "vsetvli t0, t0, e16, m1\n\t" \
+            "smt.vpack.vv v0, v16, v24, 1\n\t" \
+            "smt.vpack.vv v2, v17, v25, 1\n\t" \
+            "smt.vpack.vv v4, v18, v26, 1\n\t" \
+            "smt.vpack.vv v6, v19, v27, 1\n\t" \
+            "smt.vpack.vv v8, v20, v28, 1\n\t" \
+            "smt.vpack.vv v10, v21, v29, 1\n\t" \
+            "smt.vpack.vv v12, v22, v30, 1\n\t" \
+            "smt.vpack.vv v14, v23, v31, 1\n\t" \
+            "smt.vpack.vv v16, v0, v8, 1\n\t" \
+            "smt.vpack.vv v18, v1, v9, 1\n\t" \
+            "smt.vpack.vv v20, v2, v10, 1\n\t" \
+            "smt.vpack.vv v22, v3, v11, 1\n\t" \
+            "smt.vpack.vv v24, v4, v12, 1\n\t" \
+            "smt.vpack.vv v26, v5, v13, 1\n\t" \
+            "smt.vpack.vv v28, v6, v14, 1\n\t" \
+            "smt.vpack.vv v30, v7, v15, 1\n\t" \
+            "smt.vpack.vv v0, v16, v24, 1\n\t" \
+            "smt.vpack.vv v2, v17, v25, 1\n\t" \
+            "smt.vpack.vv v4, v18, v26, 1\n\t" \
+            "smt.vpack.vv v6, v19, v27, 1\n\t" \
+            "smt.vpack.vv v8, v20, v28, 1\n\t" \
+            "smt.vpack.vv v10, v21, v29, 1\n\t" \
+            "smt.vpack.vv v12, v22, v30, 1\n\t" \
+            "smt.vpack.vv v14, v23, v31, 1\n\t" \
+            "smt.vpack.vv v16, v0, v1, 1\n\t" \
+            "smt.vpack.vv v18, v2, v3, 1\n\t" \
+            "smt.vpack.vv v20, v4, v5, 1\n\t" \
+            "smt.vpack.vv v22, v6, v7, 1\n\t" \
+            "smt.vpack.vv v24, v8, v9, 1\n\t" \
+            "smt.vpack.vv v26, v10, v11, 1\n\t" \
+            "smt.vpack.vv v28, v12, v13, 1\n\t" \
+            "smt.vpack.vv v30, v14, v15, 1\n\t" \
             "li t6, 8\n\t" \
             "mul s3, %[LDC], t6\n\t" \
             "add s3, %[DST], s3\n\t" \
-            "li t6, 4\n\t" \
-            "mul t4, %[LDC], t6\n\t" \
-            "vsetivli t0, 8, e32, m1\n\t" \
-            "addi t5, %[DST], 0\n\t"   VSTR("v16") \
-            "add t5, %[DST], t4\n\t"   VSTR("v17") \
-            "addi t5, %[DST], 32\n\t"  VSTR("v18") \
-            "addi t5, %[DST], 32\n\t"  "add t5, t5, t4\n\t" VSTR("v19") \
-            "addi t5, %[DST], 64\n\t"  VSTR("v20") \
-            "addi t5, %[DST], 64\n\t"  "add t5, t5, t4\n\t" VSTR("v21") \
-            "addi t5, %[DST], 96\n\t"  VSTR("v22") \
-            "addi t5, %[DST], 96\n\t"  "add t5, t5, t4\n\t" VSTR("v23") \
-            "addi t5, s3, 0\n\t"       VSTR("v24") \
-            "addi t5, s3, 0\n\t"       "add t5, t5, t4\n\t" VSTR("v25") \
-            "addi t5, s3, 32\n\t"      VSTR("v26") \
-            "addi t5, s3, 32\n\t"      "add t5, t5, t4\n\t" VSTR("v27") \
-            "addi t5, s3, 64\n\t"      VSTR("v28") \
-            "addi t5, s3, 64\n\t"      "add t5, t5, t4\n\t" VSTR("v29") \
-            "addi t5, s3, 96\n\t"      VSTR("v30") \
-            "addi t5, s3, 96\n\t"      "add t5, t5, t4\n\t" VSTR("v31")
+            "li t0, 32\n\t" \
+            "vsetvli t0, t0, e32, m1\n\t" \
+            "mv t5, %[DST]\n\t" \
+            "vse32.v v16, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v18, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v20, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v22, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v24, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v26, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v28, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v30, (t5)\n\t" \
+            "mv t5, s3\n\t" \
+            "vse32.v v17, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v19, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v21, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v23, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v25, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v27, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v29, (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vse32.v v31, (t5)\n\t"
+
+#define M16M_ASM(X4, PRET3) \
+            M16M_BODY(X4, PRET3) \
+            M16M_EPI
 
 // wave 41: f16 C epilogue.  Same main loop; each 8x8 f32 m2 accumulator is
 // narrowed with one vfncvt.f.f.w (64 halfs) and stored as eight 16-byte row
