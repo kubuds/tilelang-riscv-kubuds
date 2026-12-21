@@ -3524,3 +3524,59 @@ variant is the only lever left for the near-tie flips.
      same md5).  Harness /work/mahiru/tl-campaign/work/w84/ (copy of /tmp/w84
      scripts incl. timing_dense84.sh, tie to /tmp/w81/dense_time81.py); NUC
      copy ~/work/tilelang-w84/.
+
+115. Wave 85 (2026-12-21 evening, cron): DS-7B FFN keeps the f32 down C tile
+     in TCM across 35-group chunks and fuses the f16 narrow into the
+     residual add (bitwise).
+     The wave-83/84 split-K path kept two global staging buffers live in the
+     block-mode FFN kernel: the f32 down accumulator g_d4 (16 x HID f32 =
+     229376 B per worker) and the f16 staging g_d16 (114688 B per worker),
+     written and re-read every block-layer (~2.7 MB of dirty lines across
+     eight workers during the weight stream).  Every FFN phase ran ~7 pct
+     slower on average and with a wide process-to-process spread.
+     riscv/ds7b_prefill.cpp: new fuse_chunk path (gated on fuse_split, of16,
+     g_ffnchunk = env TL_PREFILL_FFNCHUNK default 1).  At most 35 groups of
+     128 columns per chunk: TCM layout input A16 64512 B + chunk output A16
+     80640 B + f32 C 229376 B + 16 KB scratch = 390912 B inside 393216 B.
+     For g0 = 0,35,70,105,140 (last 8 groups): m16_ffn_silu_w82_range writes
+     the chunk A16, then m16_gemm_x (g0 == 0) / m16_gemm_x_acc (rest) runs
+     the down GEMM with bkstride FF/32 into the C tile in TCM (same
+     per-128-group vfwmacc order).  New narrow_tcm_add_v does the
+     vfncvt.f.f.w f16 round + vfwcvt + residual add in one pass, so neither
+     g_d4 nor g_d16 is touched; res_done skips the trailing residual_add.
+     TL_PREFILL_FFNCHUNK=0 restores the wave-84 two-half path.
+     libime2bridge.w85.so and libdense.w85.so are byte-identical to wave 84
+     (2aa25d4db2292fe322d582c64410824a / ae6ddeefb1d214fe2d662cf73434a121);
+     only libds7b changes (327fe5e4f708f6551180e5ee6918c74b vs 6f93a93d).
+     Correctness: DS-7B prefill logits npy bitwise equal w84 (maxdiff 0.0)
+     at N=128/256/512/1024, greedy 16 ids equal; N=130 partial-row A/B
+     (TL_PREFILL_FFNCHUNK=0 vs 1, rep 1) bitwise equal; same-process N=1024
+     A/B 8/8 calls bitwise equal argmax 315; attn engine rel
+     1.595e-4(128)/1.813e-4(1024) TCM 393216; smoke ds1b 128 370.5 / 1024
+     1290.3 ms, qwen06 1024 566.9 ms, ds7b 128 1578.5 ms, dense qwen17
+     prefill 294.4 ms decode 45.63 ms/tok coherent.
+     Timing (independent processes alternating, DS_LIB=libds7b.pre-w85.so
+     (w84) vs libds7b.w85.so, N=1024, 5 processes/arm x 5 calls; first call
+     per process builds pre-XOR weights and is dropped -> 20 warm reps/arm;
+     loads 6.2-9.0): old mean 6424.2 ms (process medians 5835/6857/6357/
+     6635/6561, range 5828-7055), new mean 5973.8 ms (medians 6147/5833/
+     6046/6021/5818, range 5778-6243) = -450.4 ms (-7.0 pct mean), -7.4 pct
+     on the mean of process medians, slow tail gone.  Bucket means (20 warm
+     reps): ffn 5828.1 -> 5375.9 (-7.8 pct), gu 3535.8 -> 3278.5 (-7.3 pct),
+     down 1801.3 -> 1646.8 (-8.6 pct), down+res 1847.1 -> 1687.2 (-8.7 pct),
+     res 45.8 -> 40.4, o_proj 332.1 -> 308.2 (-7.2 pct), norm 31.8 -> 30.9;
+     qkv 436.2 -> 436.8 and attn 159.7 -> 160.8 unchanged.  A same-process
+     alternating A/B (load 7.5) gave a larger -12.9 pct (6732 -> 5866 ms,
+     all arms bitwise) because the old path is layout-sensitive; the
+     independent-process mean is the quoted number.
+     Regression (TL_PRELOAD=1 via tlrun per file): cpu 9 files 88 passed,
+     llvm 5 files 18 passed.
+     Installed: libds7b.so <- w85 327fe5e4f708f6551180e5ee6918c74b (rollback
+     .pre-w85.so = w84 6f93a93dd314d517dbb97f386498764d); libime2bridge.so /
+     libdense.so untouched (2aa25d4d / ae6ddeef).  Harness
+     /work/mahiru/tl-campaign/work/w85/, scripts/logs in /tmp/w85/ (NUC copy
+     ~/work/tilelang-w85/, k3record/rec85/ has ab/verify/timing/regress/post).
+     Next wave: roll the down-epilogue -> residual fusion (and o_proj g_o16)
+     into ds1b/dense/qwen06, which still write/read g_d16/g_o16 f16 staging;
+     DS-7B attention 160 ms and qwen06 attention 97 ms (kernel 3.27 ms/layer)
+     remain the largest non-GEMM buckets.

@@ -64,6 +64,23 @@ static inline void rmsnorm(const float * x, const float * w, float * y, int n, f
 
 #include "prefill_m16.h"
 
+// wave 85: narrow the f32 down accumulator kept in TCM straight into the
+// residual add.  Per-element ops match M16M_EPI16 (vfncvt.f.f.w f32->f16)
+// followed by residual_add_f16_v (vfwcvt back to f32 + vfadd), so xb is
+// bitwise equal to the wave-84 path (which wrote g_d16 and re-read it).
+static inline void narrow_tcm_add_v(float * __restrict x, const float * __restrict c, int n) {
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t cv = __riscv_vle32_v_f32m4(c + i, vl);
+        vfloat16m2_t h = __riscv_vfncvt_f_f_w_f16m2(cv, vl);
+        vfloat32m4_t yv = __riscv_vfwcvt_f_f_v_f32m4(h, vl);
+        vfloat32m4_t xv = __riscv_vle32_v_f32m4(x + i, vl);
+        __riscv_vse32_v_f32m4(x + i, __riscv_vfadd_vv_f32m4(xv, yv, vl), vl);
+        i += (int)vl;
+    }
+}
+
 // wave 47: pre-XOR'd copy of the packed prefill weights (same 576 B k-block
 // layout as ime2_repack_q4). The m16 GEMM inner loop drops its four vxor
 // nibble-bias instructions; output is bitwise equal. Built once per process
@@ -133,6 +150,7 @@ static int g_attn_qbs_used = 1;
 static int g_siluf = 0;            // wave 29: 1 = fused silu + A16 pack in block mode (measured neutral on 1.5B, slower on 7B; default off)
 static int g_silu80 = 1;            // wave 80: fused row-major silu+quant+vpack (block mode, exp2/rec7 arithmetic)
 static int g_ffnfuse = 1;            // wave 82: fused gate+up GEMM -> silu -> A16 pack in TCM (block mode, bitwise)
+static int g_ffnchunk = 1;           // wave 85: chunked FFN with f32 C kept in TCM + fused narrow/residual (bitwise)
 static int g_hfuse = 1;            // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
 static int g_qf16 = 1;             // wave 58: 1 = per-head f16 QKV GEMM direct into head-major homes (block mode)
 static int g_of16 = 1;             // wave 60: 1 = f16 o_proj/down staging (block mode, f16 GEMM epilogue + RVV residual add)
@@ -195,6 +213,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_SILUF")) g_siluf = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_SILU80")) g_silu80 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_FFNFUSE")) g_ffnfuse = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_FFNCHUNK")) g_ffnchunk = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_ATTN_QBS")) g_attn_qbs = atoi(e);
     if (const char * e = getenv("TL_PREFILL_HFUSE")) g_hfuse = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_QF16")) g_qf16 = atoi(e) ? 1 : 0;
@@ -574,6 +593,30 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             const size_t ff_half_a16 = (size_t)ffn_half * 2304;
             const bool fuse_split = !fuse_full && ffn_shape_ok && ((FF / 128) % 2 == 0) &&
                                     sb82.size >= ff_in_a16 + ff_half_a16 + 16384 + 128;
+            // wave 85: chunk the FF dimension so the f32 down accumulator C
+            // (16 x HID f32 = 229376 B) stays in TCM across all K chunks.  At
+            // most 35 groups of 128 columns per chunk (80640 B A16) leaves
+            // 64512 + 80640 + 229376 + 16384 = 390912 B inside the 393216 B
+            // TCM.  Eliminates the g_d4 f32 round trip and fuses the final
+            // f16 narrow into the residual add (bitwise equal to wave 84).
+            const int ffn_ng = FF / 128;               // 148 groups
+            const int ffn_chunk = 35;                  // groups per chunk
+            const size_t ff_chunk_a16 = (size_t)ffn_chunk * 2304;
+            const size_t c_tcm_bytes = (size_t)16 * HID * sizeof(float);
+            bool fuse_chunk = false;
+            uint8_t * ck_a16in = nullptr, * ck_ao = nullptr, * ck_scr = nullptr;
+            float * ck_c = nullptr;
+            if (fuse_split && of16 && g_ffnchunk) {
+                uint8_t * a16in = (uint8_t *)sb82.data;
+                uint8_t * ao = (uint8_t *)(((uintptr_t)(a16in + ff_in_a16) + 63) & ~(uintptr_t)63);
+                float * c = (float *)(((uintptr_t)(ao + ff_chunk_a16) + 63) & ~(uintptr_t)63);
+                uint8_t * scr = (uint8_t *)(((uintptr_t)((uint8_t *)c + c_tcm_bytes) + 63) & ~(uintptr_t)63);
+                const uintptr_t end = (uintptr_t)scr + 16384;
+                if (end <= (uintptr_t)sb82.data + sb82.size) {
+                    fuse_chunk = true;
+                    ck_a16in = a16in; ck_ao = ao; ck_c = c; ck_scr = scr;
+                }
+            }
             for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
@@ -633,6 +676,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t0 = now_ms();
                 uint8_t * a16p = nullptr;
                 bool down_done = false;
+                bool res_done = false;
                 if (fuse_full) {
                     uint8_t * a16in = (uint8_t *)sb82.data;
                     uint8_t * ao = (uint8_t *)(((uintptr_t)(a16in + ff_in_a16) + 63) & ~(uintptr_t)63);
@@ -643,6 +687,38 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     t1 = now_ms();
                     if (wid == 0) g_fb[3] += t1 - t0;
                     a16p = ao;
+                } else if (fuse_chunk) {
+                    const uint8_t * wg0 = (const uint8_t *)Bp(a->wg[l], l, 4);
+                    const uint8_t * wu0 = (const uint8_t *)Bp(a->wu[l], l, 5);
+                    const uint8_t * wd0 = (const uint8_t *)Bp(a->wd[l], l, 6);
+                    const size_t wg_tile = (size_t)(HID / 32) * 576;
+                    const size_t wd_stride = (size_t)(FF / 32);
+                    for (int g0 = 0; g0 < ffn_ng; g0 += ffn_chunk) {
+                        const int ngi = std::min(ffn_chunk, ffn_ng - g0);
+                        double th0 = now_ms();
+                        m16_ffn_silu_w82_range(ck_a16in,
+                                               wg0 + (size_t)g0 * 4 * wg_tile,
+                                               wu0 + (size_t)g0 * 4 * wg_tile,
+                                               ck_ao, ck_scr, ngi, HID / 32, g_xor_on());
+                        double th1 = now_ms();
+                        if (wid == 0) g_fb[3] += th1 - th0;
+                        const size_t kb = (size_t)ngi * 4;
+                        const uint8_t * wdc = wd0 + (size_t)g0 * 4 * 576;
+                        if (g0 == 0)
+                            m16_gemm_x(ck_ao, wdc, ck_c, HID, kb, HID, g_xor_on(), wd_stride);
+                        else
+                            m16_gemm_x_acc(ck_ao, wdc, ck_c, HID, kb, HID, g_xor_on(), wd_stride);
+                        double th2 = now_ms();
+                        if (wid == 0) g_fb[5] += th2 - th1;
+                    }
+                    double tr0 = now_ms();
+                    for (int mi = 0; mi < m; ++mi)
+                        narrow_tcm_add_v(xb + (size_t)(i0 + mi) * HID,
+                                         ck_c + (size_t)mi * HID, HID);
+                    double tr1 = now_ms();
+                    if (wid == 0) g_fb[1] += tr1 - tr0;
+                    down_done = true;
+                    res_done = true;
                 } else if (fuse_split) {
                     uint8_t * a16in = (uint8_t *)sb82.data;
                     uint8_t * ao = (uint8_t *)(((uintptr_t)(a16in + ff_in_a16) + 63) & ~(uintptr_t)63);
@@ -719,10 +795,11 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                if (of16)
-                    for (int mi = 0; mi < m; ++mi)
-                        residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_d16[si] + (size_t)mi * HID, HID);
-                else
+                if (of16) {
+                    if (!res_done)
+                        for (int mi = 0; mi < m; ++mi)
+                            residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_d16[si] + (size_t)mi * HID, HID);
+                } else
                     for (int mi = 0; mi < m; ++mi)
                         for (int j = o0; j < o1; ++j)
                             xb[(size_t)(i0 + mi) * HID + j] += g_d4[si][(size_t)mi * HID + j];
