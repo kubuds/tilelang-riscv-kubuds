@@ -1136,8 +1136,9 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
 // wave 41: f16 C epilogue.  Same main loop; each 8x8 f32 m2 accumulator is
 // narrowed with one vfncvt.f.f.w (64 halfs) and stored as eight 16-byte row
 // chunks.  Row stride = ldc elements (2 bytes each).
-#define M16M_ASM16(X4, PRET3) \
-            M16M_BODY(X4, PRET3) \
+// wave 84: the narrowing tail is shared with M16M_ASM_ACC16 (split-K tail that
+// reads the f32 C tile and stores f16 directly).
+#define M16M_EPI16 \
             "li t0, 64\n\t" \
             "vsetvli t0, t0, e16, m1\n\t" \
             "vfncvt.f.f.w v0, v16\n\t" \
@@ -1161,11 +1162,72 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
             "addi t5, s3, 32\n\t"      VSTR16("v6") \
             "addi t5, s3, 48\n\t"      VSTR16("v7")
 
+#define M16M_ASM16(X4, PRET3) \
+            M16M_BODY(X4, PRET3) \
+            M16M_EPI16
 
+
+
+// wave 84: VLD with a separate f32 source base/stride.  m16_gemm_x_acc16 reads
+// the first-pass f32 C tile from src (row stride ldc*4 bytes) and writes the
+// narrowed f16 result to dst (row stride ldc*2 bytes), so the two strides
+// cannot share the %[LDC] operand the wave-83 VLD uses.  Lane order and merge
+// steps are identical to VLD.
+#define VLD4(ACC) \
+            "vsetivli t0, 8, e32, m1\n\t" \
+            "vle32.v " ACC ", (t5)\n\t" \
+            "add t5, t5, %[LDC4]\n\t" \
+            "vle32.v v9, (t5)\n\t" \
+            "vsetivli t0, 16, e32, m1\n\t" \
+            "vslideup.vi " ACC ", v9, 8\n\t" \
+            "add t5, t5, %[LDC4]\n\t" \
+            "vle32.v v9, (t5)\n\t" \
+            "vsetivli t0, 24, e32, m1\n\t" \
+            "vslideup.vi " ACC ", v9, 16\n\t" \
+            "add t5, t5, %[LDC4]\n\t" \
+            "vle32.v v9, (t5)\n\t" \
+            "vsetvli t0, x0, e32, m1\n\t" \
+            "vslideup.vi " ACC ", v9, 24\n\t"
+
+#define VLD16S \
+            "li t6, 8\n\t" \
+            "mul s3, %[LDC4], t6\n\t" \
+            "add s3, %[SRC], s3\n\t" \
+            "li t6, 4\n\t" \
+            "mul t4, %[LDC4], t6\n\t" \
+            "addi t5, %[SRC], 0\n\t" VLD4("v16") \
+            "add t5, %[SRC], t4\n\t" VLD4("v17") \
+            "addi t5, %[SRC], 32\n\t" VLD4("v18") \
+            "addi t5, %[SRC], 32\n\t" "add t5, t5, t4\n\t" VLD4("v19") \
+            "addi t5, %[SRC], 64\n\t" VLD4("v20") \
+            "addi t5, %[SRC], 64\n\t" "add t5, t5, t4\n\t" VLD4("v21") \
+            "addi t5, %[SRC], 96\n\t" VLD4("v22") \
+            "addi t5, %[SRC], 96\n\t" "add t5, t5, t4\n\t" VLD4("v23") \
+            "addi t5, s3, 0\n\t" VLD4("v24") \
+            "addi t5, s3, 0\n\t" "add t5, t5, t4\n\t" VLD4("v25") \
+            "addi t5, s3, 32\n\t" VLD4("v26") \
+            "addi t5, s3, 32\n\t" "add t5, t5, t4\n\t" VLD4("v27") \
+            "addi t5, s3, 64\n\t" VLD4("v28") \
+            "addi t5, s3, 64\n\t" "add t5, t5, t4\n\t" VLD4("v29") \
+            "addi t5, s3, 96\n\t" VLD4("v30") \
+            "addi t5, s3, 96\n\t" "add t5, t5, t4\n\t" VLD4("v31")
+
+#define M16M_ASM_ACC16(X4, PRET3) \
+            M16M_BODY_INIT(X4, PRET3, VLD16S) \
+            M16M_EPI16
 
 #define M16M_CLOB \
             : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst) \
             : [LDC] "r"(ldc_b), [NG] "r"(ng), [S16] "r"(&g_c16v), [C88] "r"(g_c88) \
+            : "t0", "t1", "t2", "t3", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "fa5", \
+              "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", \
+              "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", \
+              "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", \
+              "v28", "v29", "v30", "v31", "memory"
+
+#define M16M_CLOB16 \
+            : [AP] "+r"(a16), [BP] "+r"(bp), [DST] "+r"(dst) \
+            : [SRC] "r"(src), [LDC] "r"(ldc_b16), [LDC4] "r"(ldc_b32), [NG] "r"(ng), [S16] "r"(&g_c16v), [C88] "r"(g_c88) \
             : "t0", "t1", "t2", "t3", "t4", "t5", "t6", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "fa5", \
               "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", \
               "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", \
@@ -1206,6 +1268,30 @@ static void m16_gemm_x_acc(const uint8_t * a16, const uint8_t * b, float * c, si
             asm volatile(M16M_ASM_ACC(VX4, "li t3, 0x88\n\t") M16M_CLOB);
         } else {
             asm volatile(M16M_ASM_ACC("", "") M16M_CLOB);
+        }
+    }
+}
+
+// wave 84: split-K tail with a direct f16 epilogue.  Reads the f32 C tile left
+// by the first m16_gemm_x pass (VLD16S from c_in), runs the same k loop over
+// the remaining k blocks, then narrows and stores f16 into c_out with the
+// M16M_ASM16 tail.  The per-element vfwmacc sequence matches a full-K call and
+// vfncvt.f.f.w rounds identically to the separate f32_to_f16_v pass it
+// replaces (bitwise equal g_d16).  ldc is in elements for both buffers.
+static void m16_gemm_x_acc16(const uint8_t * a16, const uint8_t * b, const float * c_in,
+                             _Float16 * c_out, size_t count_n, size_t k_blks, size_t ldc,
+                             bool nox, size_t bkstride) {
+    const size_t ldc_b16 = ldc * 2;
+    const size_t ldc_b32 = ldc * 4;
+    const int ng = (int)(k_blks / 4);
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const uint8_t * bp = b + (ni / 32) * bkstride * 576;
+        const float * src = c_in + ni;
+        _Float16 * dst = c_out + ni;
+        if (!nox) {
+            asm volatile(M16M_ASM_ACC16(VX4, "li t3, 0x88\n\t") M16M_CLOB16);
+        } else {
+            asm volatile(M16M_ASM_ACC16("", "") M16M_CLOB16);
         }
     }
 }

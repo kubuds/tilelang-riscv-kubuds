@@ -663,19 +663,21 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         const uint8_t * wdh = wd0 + (size_t)h * k_half * 576;
                         if (h == 0)
                             m16_gemm_x(ao, wdh, g_d4[si], HID, k_half, HID, g_xor_on(), wd_stride);
+                        else if (of16)
+                            // wave 84: the second K half reads the f32 C tile and
+                            // narrows straight into the f16 staging buffer (was f32
+                            // VSTR + separate f32_to_f16_v pass over 16 rows).
+                            m16_gemm_x_acc16(ao, wdh, g_d4[si], g_d16[si], HID, k_half, HID,
+                                             g_xor_on(), wd_stride);
                         else
                             m16_gemm_x_acc(ao, wdh, g_d4[si], HID, k_half, HID, g_xor_on(), wd_stride);
                         double th2 = now_ms();
                         if (wid == 0) g_fb[5] += th2 - th1;
                     }
                     down_done = true;
-                    if (of16) {
-                        double th0 = now_ms();
-                        for (int mi = 0; mi < m; ++mi)
-                            f32_to_f16_v(g_d16[si] + (size_t)mi * HID,
-                                         g_d4[si] + (size_t)mi * HID, HID);
-                        if (wid == 0) g_fb[5] += now_ms() - th0;
-                    }
+                    // wave 84: with of16 the f16 staging was written by the h=1
+                    // m16_gemm_x_acc16 epilogue; no f32_to_f16_v pass.  of16=0 keeps
+                    // the f32 g_d4 path unchanged.
                 } else {
                     a16p = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
                     gemm16_slice(Bp(a->wg[l], l, 4), a16p, g_g4[si], FF, HID);

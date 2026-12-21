@@ -3472,3 +3472,55 @@ variant is the only lever left for the near-tie flips.
      cmp_*.py; NUC copy ~/work/tilelang-w83/).  Next: DS-7B attention 158 ms at
      N=1024 and split down +81 ms; dense qwen4/8/llama timing pairs; attention
      kernel 3.27 ms/layer unchanged.
+
+114. Wave 84 (2026-12-21 afternoon, cron): DS-7B split-K down GEMM tail
+     narrows f16 directly (bitwise).
+     Wave 83's DS-7B split path left the down GEMM at 1715 ms (+81 vs the
+     full-K wave-82 path) plus res 52 (+9): the h=1 call wrote the f32 C tile
+     back to global g_d4 (VSTR) and a separate f32_to_f16_v pass over 16 rows
+     narrowed it into g_d16 before residual_add_f16_v.  That is 229 KB f32
+     store + 229 KB f32 read + 114 KB f16 store per block-layer plus the
+     narrowing loop.
+     riscv/prefill_m16.h: M16M_ASM16's narrowing tail factored into M16M_EPI16
+     (concatenated string is byte-identical for existing users); new VLD4 /
+     VLD16S duplicate VLD with a separate %[SRC] base and %[LDC4] stride
+     because m16_gemm_x_acc16 reads the f32 C tile at stride ldc*4 and writes
+     f16 at ldc*2; M16M_ASM_ACC16 = M16M_BODY_INIT(X4, PRET3, VLD16S) +
+     M16M_EPI16; M16M_CLOB16 adds [SRC]/[LDC4]; new
+     m16_gemm_x_acc16(a16, b, c_in, c_out, count_n, k_blks, ldc, nox,
+     bkstride).  The k loop/VLD/VGM sequence is the same as wave 83's
+     m16_gemm_x_acc (same per-128-group vfwmacc order) and the tail vfncvt
+     rounding matches the removed f32_to_f16_v pass.  ds7b_prefill.cpp
+     fuse_split: h == 1 with of16 calls m16_gemm_x_acc16 into g_d16 and the
+     f32_to_f16_v loop is removed; of16=0 keeps the f32 g_d4 path.
+     libime2bridge.w84.so and libdense.w84.so are byte-identical to wave 83
+     (2aa25d4db2292fe322d582c64410824a / ae6ddeefb1d214fe2d662cf73434a121).
+     Correctness: DS-7B prefill logits npy bitwise equal w83 (maxdiff 0.0) at
+     N=128/256/512/1024, greedy 16 ids equal; attn engine rel
+     1.595e-4(128)/1.813e-4(1024) TCM 393216; smoke ds1b 128 369.5 / 1024
+     1289.8 ms, qwen06 1024 567.1 ms, ds7b 128 1573.1 ms, dense qwen17 decode
+     45.40 ms/tok coherent.
+     Timing (independent processes, DS_LIB pre-w84 vs w84, N=1024, warm reps,
+     first call per process builds pre-XOR weights and is dropped; qrun2 10 s
+     quiet gate): session 1 (load 5.5-7.3, 4 procs x 2 warm) gu-normalized
+     (down+res)/gu 0.5318 -> 0.5242 (-1.4 pct); session 2 (load 8.4-9.5,
+     4 procs x 9 warm) old median 6255 ms (mean 6231, n=18) vs new 5968 ms
+     (mean 5977, n=18), gu-normalized down 0.5251 -> 0.5100 (-2.9 pct),
+     (down+res)/gu 0.5383 -> 0.5262 (-2.2 pct).  Unchanged buckets also moved
+     with the rebuilt TU layout (gu -3.6 pct, qhead -22 pct, norm +19 pct),
+     so the algorithmic share is the ~-40 ms down+res delta; raw binary A/B
+     is -4.6 pct median in session 2.
+     Also dense wave-82 timing pairs completed (w81 pre-fusion vs w84,
+     dense_time81.py --reps 3 warm median, independent processes, load
+     4.2-4.8): qwen4 N=445 1822.2 -> 1682.2 ms (-7.7 pct, gu 814.6 -> 777.1,
+     silu 102.5 -> 0); llama3b N=457 1471.9 -> 1318.8 (-10.4 pct, gu 687.5 ->
+     594.1, silu 62.2 -> 0); qwen8 N=445 3356.9 -> 3135.0 (-6.6 pct, gu
+     1624.4 -> 1520.0, silu 133.2 -> 0).
+     Regression (TL_PRELOAD=1 via tlrun per file): cpu 9 files 88 passed,
+     llvm 5 files 18 passed.
+     Installed: libds7b.so <- w84 6f93a93dd314d517dbb97f386498764d (rollback
+     .pre-w84.so = w83 9fc55137c3f7eb93c752df390c82f18b); libime2bridge.so /
+     libdense.so copied from w84, md5 unchanged (2aa25d4d / ae6ddeef; backups
+     same md5).  Harness /work/mahiru/tl-campaign/work/w84/ (copy of /tmp/w84
+     scripts incl. timing_dense84.sh, tie to /tmp/w81/dense_time81.py); NUC
+     copy ~/work/tilelang-w84/.
