@@ -64,22 +64,7 @@ static inline void rmsnorm(const float * x, const float * w, float * y, int n, f
 
 #include "prefill_m16.h"
 
-// wave 85: narrow the f32 down accumulator kept in TCM straight into the
-// residual add.  Per-element ops match M16M_EPI16 (vfncvt.f.f.w f32->f16)
-// followed by residual_add_f16_v (vfwcvt back to f32 + vfadd), so xb is
-// bitwise equal to the wave-84 path (which wrote g_d16 and re-read it).
-static inline void narrow_tcm_add_v(float * __restrict x, const float * __restrict c, int n) {
-    int i = 0;
-    while (i < n) {
-        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
-        vfloat32m4_t cv = __riscv_vle32_v_f32m4(c + i, vl);
-        vfloat16m2_t h = __riscv_vfncvt_f_f_w_f16m2(cv, vl);
-        vfloat32m4_t yv = __riscv_vfwcvt_f_f_v_f32m4(h, vl);
-        vfloat32m4_t xv = __riscv_vle32_v_f32m4(x + i, vl);
-        __riscv_vse32_v_f32m4(x + i, __riscv_vfadd_vv_f32m4(xv, yv, vl), vl);
-        i += (int)vl;
-    }
-}
+// wave 86: narrow_tcm_add_v moved to prefill_m16.h (shared by all engines).
 
 // wave 47: pre-XOR'd copy of the packed prefill weights (same 576 B k-block
 // layout as ime2_repack_q4). The m16 GEMM inner loop drops its four vxor
@@ -617,6 +602,15 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     ck_a16in = a16in; ck_ao = ao; ck_c = c; ck_scr = scr;
                 }
             }
+            // wave 86: o_proj f16 epilogue -> residual fusion with a 32768 B
+            // f32 C chunk at the TCM tail (above the o_proj A16 input; the
+            // wave-85 FFN chunk layout reuses this tail later, after the add
+            // has finished).  Bitwise equal to m16_gemm_x16 + residual_add_f16_v.
+            const size_t res_tcm_bytes = (size_t)16 * 512 * sizeof(float);
+            const size_t res_tcm_off = sb82.data && sb82.size > res_tcm_bytes
+                ? ((sb82.size - res_tcm_bytes) & ~(size_t)63) : 0;
+            const bool o_tcm_res = of16 && sb82.data && res_tcm_off >= ff_out_a16;
+            float * tcm_c = o_tcm_res ? (float *)((uint8_t *)sb82.data + res_tcm_off) : nullptr;
             for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
@@ -642,7 +636,13 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
                 double t0 = now_ms();
                 uint8_t * a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
-                if (of16)
+                bool o_res_done = false;
+                if (o_tcm_res) {
+                    m16_gemm_x_res(a16, (const uint8_t *)Bp(a->wo[l], l, 3),
+                                   xb + (size_t)i0 * HID, m, HID, NH * HD,
+                                   tcm_c, 512, g_xor_on(), true);
+                    o_res_done = true;
+                } else if (of16)
                     gemm16_slice16(Bp(a->wo[l], l, 3), a16, g_o16[si], HID, NH * HD);
                 else
                     gemm16_slice(Bp(a->wo[l], l, 3), a16, g_o4[si], HID, NH * HD);
@@ -650,13 +650,15 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_fb[0] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                if (of16)
-                    for (int mi = 0; mi < m; ++mi)
-                        residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_o16[si] + (size_t)mi * HID, HID);
-                else
-                    for (int mi = 0; mi < m; ++mi)
-                        for (int j = o0; j < o1; ++j)
-                            xb[(size_t)(i0 + mi) * HID + j] += g_o4[si][(size_t)mi * HID + j];
+                if (!o_res_done) {
+                    if (of16)
+                        for (int mi = 0; mi < m; ++mi)
+                            residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_o16[si] + (size_t)mi * HID, HID);
+                    else
+                        for (int mi = 0; mi < m; ++mi)
+                            for (int j = o0; j < o1; ++j)
+                                xb[(size_t)(i0 + mi) * HID + j] += g_o4[si][(size_t)mi * HID + j];
+                }
                 t1 = now_ms();
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();

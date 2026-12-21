@@ -567,6 +567,15 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             auto sb82 = ctx->shared_buffer();
             const bool fuse_ffn = blk && g_ffnfuse && (FF % 128 == 0) && (HID % 128 == 0) &&
                                   sb82.data && sb82.size >= ff_in_a16 + ff_out_a16 + 16384 + 128;
+            // wave 86: f32 C chunk in TCM for the o_proj/down GEMM epilogue fusion.
+            // The chunk (16 x 512 f32 = 32768 B) sits at the tail of the shared
+            // buffer, above every live FFN layout (input + output A16 + scratch).
+            const size_t res_tcm_bytes = (size_t)16 * 512 * sizeof(float);
+            const size_t res_tcm_off = sb82.data && sb82.size > res_tcm_bytes
+                ? ((sb82.size - res_tcm_bytes) & ~(size_t)63) : 0;
+            const size_t ffn_tcm_need = ff_in_a16 + ff_out_a16 + 16384 + 128;
+            const bool tcm_res = blk && sb82.data && res_tcm_off >= ffn_tcm_need;
+            float * tcm_c = tcm_res ? (float *)((uint8_t *)sb82.data + res_tcm_off) : nullptr;
             for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
@@ -592,7 +601,13 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
                 double t0 = now_ms();
                 uint8_t * a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
-                if (of16)
+                bool o_res_done = false;
+                if (tcm_res) {
+                    m16_gemm_x_res(a16, (const uint8_t *)Bp(a->wo[l], l, 3),
+                                   xb + (size_t)i0 * HID, m, HID, NH * HD,
+                                   tcm_c, 512, g_xor_on(), of16);
+                    o_res_done = true;
+                } else if (of16)
                     gemm16_slice16(Bp(a->wo[l], l, 3), a16, g_o16[si], HID, NH * HD);
                 else
                     gemm16_slice(Bp(a->wo[l], l, 3), a16, g_o4[si], HID, NH * HD);
@@ -600,13 +615,15 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_fb[0] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                if (of16)
-                    for (int mi = 0; mi < m; ++mi)
-                        residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_o16[si] + (size_t)mi * HID, HID);
-                else
-                    for (int mi = 0; mi < m; ++mi)
-                        for (int j = o0; j < o1; ++j)
-                            xb[(size_t)(i0 + mi) * HID + j] += g_o4[si][(size_t)mi * HID + j];
+                if (!o_res_done) {
+                    if (of16)
+                        for (int mi = 0; mi < m; ++mi)
+                            residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_o16[si] + (size_t)mi * HID, HID);
+                    else
+                        for (int mi = 0; mi < m; ++mi)
+                            for (int j = o0; j < o1; ++j)
+                                xb[(size_t)(i0 + mi) * HID + j] += g_o4[si][(size_t)mi * HID + j];
+                }
                 t1 = now_ms();
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
@@ -666,7 +683,11 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     if (!siluf && !silu80) quantize_pack16(g_g4[si], FF, nullptr, a16p);
                 }
                 t0 = now_ms();
-                if (of16)
+                if (tcm_res) {
+                    m16_gemm_x_res(a16p, (const uint8_t *)Bp(a->wd[l], l, 6),
+                                   xb + (size_t)i0 * HID, m, HID, FF,
+                                   tcm_c, 512, g_xor_on(), of16);
+                } else if (of16)
                     gemm16_slice16(Bp(a->wd[l], l, 6), a16p, g_d16[si], HID, FF);
                 else
                     gemm16_slice(Bp(a->wd[l], l, 6), a16p, g_d4[si], HID, FF);
@@ -674,13 +695,15 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_fb[5] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                if (of16)
-                    for (int mi = 0; mi < m; ++mi)
-                        residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_d16[si] + (size_t)mi * HID, HID);
-                else
-                    for (int mi = 0; mi < m; ++mi)
-                        for (int j = o0; j < o1; ++j)
-                            xb[(size_t)(i0 + mi) * HID + j] += g_d4[si][(size_t)mi * HID + j];
+                if (!tcm_res) {
+                    if (of16)
+                        for (int mi = 0; mi < m; ++mi)
+                            residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_d16[si] + (size_t)mi * HID, HID);
+                    else
+                        for (int mi = 0; mi < m; ++mi)
+                            for (int j = o0; j < o1; ++j)
+                                xb[(size_t)(i0 + mi) * HID + j] += g_d4[si][(size_t)mi * HID + j];
+                }
                 t1 = now_ms();
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();

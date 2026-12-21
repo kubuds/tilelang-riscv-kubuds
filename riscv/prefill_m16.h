@@ -1322,6 +1322,54 @@ static inline void m16_gemm16(const uint8_t * a16, const uint8_t * b, _Float16 *
     m16_gemm_x16(a16, b, c, count_n, k_blks, ldc, false);
 }
 
+// wave 86: o_proj/down epilogue -> residual fusion.  The GEMM writes its f32
+// C tile for one <= 512-column N chunk into TCM (m16_gemm_x, ldc = chunk
+// width) and the chunk is added straight into xb row by row, so the f16
+// staging (g_o16/g_d16) and f32 staging (g_o4/g_d4) are never written or read
+// in block mode.  narrow_tcm_add_v rounds the accumulator to f16 and widens
+// it back before the add -- the exact per-element ops of M16M_EPI16 +
+// residual_add_f16_v; tcm_add_v is the plain f32 add of the f32 staging
+// path.  Per-element GEMM accumulation and add order are unchanged, so the
+// result is bitwise equal to the staging paths.
+static inline void narrow_tcm_add_v(float * __restrict x, const float * __restrict c, int n) {
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t cv = __riscv_vle32_v_f32m4(c + i, vl);
+        vfloat16m2_t h = __riscv_vfncvt_f_f_w_f16m2(cv, vl);
+        vfloat32m4_t yv = __riscv_vfwcvt_f_f_v_f32m4(h, vl);
+        vfloat32m4_t xv = __riscv_vle32_v_f32m4(x + i, vl);
+        __riscv_vse32_v_f32m4(x + i, __riscv_vfadd_vv_f32m4(xv, yv, vl), vl);
+        i += (int)vl;
+    }
+}
+static inline void tcm_add_v(float * __restrict x, const float * __restrict c, int n) {
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t cv = __riscv_vle32_v_f32m4(c + i, vl);
+        vfloat32m4_t xv = __riscv_vle32_v_f32m4(x + i, vl);
+        __riscv_vse32_v_f32m4(x + i, __riscv_vfadd_vv_f32m4(xv, cv, vl), vl);
+        i += (int)vl;
+    }
+}
+static void m16_gemm_x_res(const uint8_t * a16, const uint8_t * b, float * xb,
+                           int m, int N, int K, float * tcm_c, int ncc,
+                           bool nox, bool narrow16) {
+    const size_t k_blks = (size_t)(K / 32);
+    for (int n0 = 0; n0 < N; n0 += ncc) {
+        const int nc = (N - n0 < ncc) ? (N - n0) : ncc;
+        const uint8_t * bc = b + (size_t)(n0 / 32) * k_blks * 576;
+        m16_gemm_x(a16, bc, tcm_c, (size_t)nc, k_blks, (size_t)nc, nox);
+        for (int mi = 0; mi < m; ++mi) {
+            float * xr = xb + (size_t)mi * N + n0;
+            const float * cr = tcm_c + (size_t)mi * nc;
+            if (narrow16) narrow_tcm_add_v(xr, cr, nc);
+            else tcm_add_v(xr, cr, nc);
+        }
+    }
+}
+
 
 
 // wave 82: fused gate+up GEMM -> silu -> int8 quant -> A16 pack for one

@@ -1083,6 +1083,54 @@ static inline void m16_gemm16(const uint8_t * a16, const uint8_t * b, _Float16 *
     m16_gemm_x16(a16, b, c, count_n, k_blks, ldc, false);
 }
 
+// wave 86: o_proj/down epilogue -> residual fusion.  The GEMM writes its f32
+// C tile for one <= 512-column N chunk into TCM (m16_gemm_x, ldc = chunk
+// width) and the chunk is added straight into xb row by row, so the f16
+// staging (g_o16/g_d16) and f32 staging (g_o4/g_d4) are never written or read
+// in block mode.  narrow_tcm_add_v rounds the accumulator to f16 and widens
+// it back before the add -- the exact per-element ops of M16M_EPI16 +
+// residual_add_f16_v; tcm_add_v is the plain f32 add of the f32 staging
+// path.  Per-element GEMM accumulation and add order are unchanged, so the
+// result is bitwise equal to the staging paths.
+static inline void narrow_tcm_add_v(float * __restrict x, const float * __restrict c, int n) {
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t cv = __riscv_vle32_v_f32m4(c + i, vl);
+        vfloat16m2_t h = __riscv_vfncvt_f_f_w_f16m2(cv, vl);
+        vfloat32m4_t yv = __riscv_vfwcvt_f_f_v_f32m4(h, vl);
+        vfloat32m4_t xv = __riscv_vle32_v_f32m4(x + i, vl);
+        __riscv_vse32_v_f32m4(x + i, __riscv_vfadd_vv_f32m4(xv, yv, vl), vl);
+        i += (int)vl;
+    }
+}
+static inline void tcm_add_v(float * __restrict x, const float * __restrict c, int n) {
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t cv = __riscv_vle32_v_f32m4(c + i, vl);
+        vfloat32m4_t xv = __riscv_vle32_v_f32m4(x + i, vl);
+        __riscv_vse32_v_f32m4(x + i, __riscv_vfadd_vv_f32m4(xv, cv, vl), vl);
+        i += (int)vl;
+    }
+}
+static void m16_gemm_x_res(const uint8_t * a16, const uint8_t * b, float * xb,
+                           int m, int N, int K, float * tcm_c, int ncc,
+                           bool nox, bool narrow16) {
+    const size_t k_blks = (size_t)(K / 32);
+    for (int n0 = 0; n0 < N; n0 += ncc) {
+        const int nc = (N - n0 < ncc) ? (N - n0) : ncc;
+        const uint8_t * bc = b + (size_t)(n0 / 32) * k_blks * 576;
+        m16_gemm_x(a16, bc, tcm_c, (size_t)nc, k_blks, (size_t)nc, nox);
+        for (int mi = 0; mi < m; ++mi) {
+            float * xr = xb + (size_t)mi * N + n0;
+            const float * cr = tcm_c + (size_t)mi * nc;
+            if (narrow16) narrow_tcm_add_v(xr, cr, nc);
+            else tcm_add_v(xr, cr, nc);
+        }
+    }
+}
+
 
 
 // wave 82: one 128-column group of the f16 gate/up epilogue for the 0.6B
@@ -2422,6 +2470,15 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             const bool fuse_ffn = blk && g_ffnfuse && g_siluf && g_silu3 && g_gf16 &&
                                   (FF % 128 == 0) && (HID % 128 == 0) &&
                                   sb82.data && sb82.size >= ff_in_a16 + ff_out_a16 + 8192 + 128;
+            // wave 86: f32 C chunk in TCM for the o_proj/down GEMM epilogue fusion.
+            // The chunk (16 x 512 f32 = 32768 B) sits at the tail of the shared
+            // buffer, above every live FFN layout (input + output A16 + scratch).
+            const size_t res_tcm_bytes = (size_t)16 * 512 * sizeof(float);
+            const size_t res_tcm_off = sb82.data && sb82.size > res_tcm_bytes
+                ? ((sb82.size - res_tcm_bytes) & ~(size_t)63) : 0;
+            const size_t ffn_tcm_need = ff_in_a16 + ff_out_a16 + 8192 + 128;
+            const bool tcm_res = blk && sb82.data && res_tcm_off >= ffn_tcm_need;
+            float * tcm_c = tcm_res ? (float *)((uint8_t *)sb82.data + res_tcm_off) : nullptr;
             for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
@@ -2444,20 +2501,29 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     quantize_pack16(g_at4[si], NH * HD, qai, pick_a16(ctx, wid, (size_t)(FF / 128) * 2304));
                 }
                 double t0 = now_ms();
-                if (of16)
-                    gemm16_slice16(Bp(a->wo[l], l, 3), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_o16[si], HID, NH * HD);
+                uint8_t * a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
+                bool o_res_done = false;
+                if (tcm_res) {
+                    m16_gemm_x_res(a16, (const uint8_t *)Bp(a->wo[l], l, 3),
+                                   xb + (size_t)i0 * HID, m, HID, NH * HD,
+                                   tcm_c, 512, g_xor_on(), of16);
+                    o_res_done = true;
+                } else if (of16)
+                    gemm16_slice16(Bp(a->wo[l], l, 3), a16, g_o16[si], HID, NH * HD);
                 else
-                    gemm16_slice(Bp(a->wo[l], l, 3), pick_a16(ctx, wid, (size_t)(FF / 128) * 2304), g_o4[si], HID, NH * HD);
+                    gemm16_slice(Bp(a->wo[l], l, 3), a16, g_o4[si], HID, NH * HD);
                 double t1 = now_ms();
                 if (wid == 0) g_fb[0] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                if (of16)
-                    for (int mi = 0; mi < m; ++mi)
-                        residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_o16[si] + (size_t)mi * HID, HID);
-                else
-                    for (int mi = 0; mi < m; ++mi)
-                        for (int j = o0; j < o1; ++j) xb[(size_t)(i0 + mi) * HID + j] += g_o4[si][(size_t)mi * HID + j];
+                if (!o_res_done) {
+                    if (of16)
+                        for (int mi = 0; mi < m; ++mi)
+                            residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_o16[si] + (size_t)mi * HID, HID);
+                    else
+                        for (int mi = 0; mi < m; ++mi)
+                            for (int j = o0; j < o1; ++j) xb[(size_t)(i0 + mi) * HID + j] += g_o4[si][(size_t)mi * HID + j];
+                }
                 t1 = now_ms();
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
@@ -2530,7 +2596,11 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_fb[7] += t1 - t0;
                 t0 = now_ms();
-                if (of16)
+                if (tcm_res) {
+                    m16_gemm_x_res(a16p, (const uint8_t *)Bp(a->wd[l], l, 6),
+                                   xb + (size_t)i0 * HID, m, HID, FF,
+                                   tcm_c, 512, g_xor_on(), of16);
+                } else if (of16)
                     gemm16_slice16(Bp(a->wd[l], l, 6), a16p, g_d16[si], HID, FF);
                 else
                     gemm16_slice(Bp(a->wd[l], l, 6), a16p, g_d4[si], HID, FF);
@@ -2538,12 +2608,14 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_fb[5] += t1 - t0;
                 if (!blk) ctx->sync();
                 t0 = now_ms();
-                if (of16)
-                    for (int mi = 0; mi < m; ++mi)
-                        residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_d16[si] + (size_t)mi * HID, HID);
-                else
-                    for (int mi = 0; mi < m; ++mi)
-                        for (int j = o0; j < o1; ++j) xb[(size_t)(i0 + mi) * HID + j] += g_d4[si][(size_t)mi * HID + j];
+                if (!tcm_res) {
+                    if (of16)
+                        for (int mi = 0; mi < m; ++mi)
+                            residual_add_f16_v(xb + (size_t)(i0 + mi) * HID, g_d16[si] + (size_t)mi * HID, HID);
+                    else
+                        for (int mi = 0; mi < m; ++mi)
+                            for (int j = o0; j < o1; ++j) xb[(size_t)(i0 + mi) * HID + j] += g_d4[si][(size_t)mi * HID + j];
+                }
                 t1 = now_ms();
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();

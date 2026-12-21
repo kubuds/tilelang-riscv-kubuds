@@ -3580,3 +3580,62 @@ variant is the only lever left for the near-tie flips.
      into ds1b/dense/qwen06, which still write/read g_d16/g_o16 f16 staging;
      DS-7B attention 160 ms and qwen06 attention 97 ms (kernel 3.27 ms/layer)
      remain the largest non-GEMM buckets.
+
+116. Wave 86 (2026-12-21 night, cron): roll the o_proj/down epilogue ->
+     residual fusion into ds1b/dense/qwen06 and DS-7B o_proj (bitwise).
+     Wave 85 kept the DS-7B down f32 C tile in TCM; qwen06, ds1b, dense
+     (and the DS-7B o_proj) still wrote their GEMM result to a global
+     staging buffer (g_o16/g_d16 f16, or g_o4/g_d4 f32 on dense where
+     TL_PREFILL_OF16 defaults 0) and read it back in a separate residual
+     pass.  Shared helper in riscv/prefill_m16.h (and the 0.6B fork in
+     riscv/qwen_graph.cpp): narrow_tcm_add_v (f16 round + widen + add, the
+     per-element ops of M16M_EPI16 + residual_add_f16_v), tcm_add_v (plain
+     f32 add), m16_gemm_x_res(a16, b, xb, m, N, K, tcm_c, ncc, nox,
+     narrow16): the GEMM writes its f32 C tile for one <= 512-column N
+     chunk into a 32768 B scratch at the tail of the shared buffer
+     (m16_gemm_x with ldc = chunk width; same accumulate order, so the
+     chunked f32 C is bitwise equal to a full-width call) and each of the
+     m rows is added straight into xb.  Block mode picks the f16 variant
+     when of16 is on (qwen06/ds1b/ds7b) and the f32 variant when off
+     (dense default, or TL_PREFILL_OF16=0).  TCM safety: the chunk starts
+     at (sb.size - 32768) aligned down, above ff_in_a16 + ff_out_a16 +
+     16384 + 128 (qwen06 uses 8192 scratch), so it never overlaps the
+     o_proj A16 input or the fused FFN input/output A16; in DS-7B the
+     wave-85 FFN chunk layout reuses the same tail later, after the o_proj
+     add has finished.  Non-block mode is unchanged.
+     Correctness (all bitwise, cmp on logits npy + greedy ids):
+     qwen06 N=8/16/128/256/512/1024/445/130, qwen06 OF16=0 N=128; ds1b
+     N=128/256/512/1024/130, ds1b OF16=0 N=128; ds7b N=128/256/512/1024;
+     dense qwen17/qwen4/qwen8/qwen25/llama at N=98 (llama 110) and dense
+     qwen17 OF16=1; attn engine rel 1.595e-4(128)/1.813e-4(1024) TCM
+     393216 unchanged.
+     Timing (independent processes alternating, pre-w86 libs vs w86,
+     warm; dense via dense_time86.py --reps 3; load 2.3-7.7):
+     qwen06 N=1024 5 proc/arm: mean 566.3 -> 557.5 ms (-8.8 ms, -1.6 pct),
+     ffn 327.0 -> 318.3 (o 53 -> 52, res 9 -> 0, down 74 -> 75).
+     ds1b N=1024 3 proc/arm x 4 warm: mean 1285.7 -> 1275.7 ms (-10.0 ms,
+     -0.8 pct); o 61.7 -> 64.4, res 20.3 -> 0, down 303.6 -> 309.4.
+     ds7b N=1024 2 proc/arm x 3 warm: TTFT neutral (5791.5 -> 5789.4 ms,
+     noise); o+res 348.6 -> 339.1 ms (-9.4, -2.7 pct of the pair).
+     dense N=445: qwen17 696.6 -> 675.4 ms (-3.0 pct; res 14.0 -> 0,
+     o 58.5 -> 55.2, down 147.3 -> 144.6); qwen4 1676.6 -> 1649.4 (-1.6);
+     qwen25 1287.0 -> 1258.7 (-2.2); llama N=457 1324.6 -> 1273.5 (-3.9);
+     qwen8 3 proc/arm: old mean 3165.5 (3094.6/3160.9/3240.9, res bucket
+     31-54 ms) -> new mean 3035.4 (3019.9/3030.4/3055.8) = -130.1 ms
+     (-4.1 pct); the whole FFN moves (gu 1559.9 -> 1507.8, down 753.6 ->
+     719.3, o 276.0 -> 257.9, res 40.3 -> 0), i.e. the removed 0.5 MB per
+     worker-block-layer of f32 staging traffic was also evicting cache
+     during the weight stream.
+     Regression (TL_PRELOAD=1 via tlrun per file): cpu 9 files 88 passed,
+     llvm 5 files 18 passed.
+     Installed: libime2bridge.so <- w86 6b14e4a85b242fef4737fcc0b1cd5054
+     (rollback .pre-w86.so = w85 2aa25d4db2292fe322d582c64410824a);
+     libdense.so <- w86 a138f7c7d915ba64a65ebe5aeb8e1f95 (rollback
+     ae6ddeefb1d214fe2d662cf73434a121); libds7b.so <- w86
+     e334bdb36adec52d1f8c598fa6cc4a88 (rollback 327fe5e4f708f6551180e5ee6918c74b).
+     Harness /work/mahiru/tl-campaign/work/w86/, scripts/logs in /tmp/w86/
+     (NUC copy ~/work/tilelang-w86/, k3record/rec86/).
+     Next wave: prefill attention kernel 3.27 ms/layer now the largest
+     non-GEMM bucket for every model (qwen06 97 ms of 558; ds7b 160 ms);
+     DS-7B qkv 441 ms; dense qwen8 qnorm 29 ms / norm 24 ms are visible
+     after the staging cleanup.
