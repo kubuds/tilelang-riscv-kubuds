@@ -1033,24 +1033,75 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
     "vxor.vx v4, v4, t3\n\t" "vxor.vx v5, v5, t3\n\t" \
     "vxor.vx v6, v6, t3\n\t" "vxor.vx v7, v7, t3\n\t"
 
-#define M16M_BODY(X4, PRET3) \
+#define VZERO16 \
+            VZERO("v16") VZERO("v17") VZERO("v18") VZERO("v19") VZERO("v20") VZERO("v21") \
+            VZERO("v22") VZERO("v23") VZERO("v24") VZERO("v25") VZERO("v26") VZERO("v27") \
+            VZERO("v28") VZERO("v29") VZERO("v30") VZERO("v31")
+
+// wave 83: f32 C accumulator load for m16_gemm_x_acc.  Mirrors VSTR (the store
+// epilogue): one 32-float vector register holds 4 rows x 8 columns of the 16x32
+// tile; row r (8 floats) sits at t5 + r*[LDC].  Lane blocks are merged with
+// vslideup under increasing vl (8 -> 16 -> 24 -> 32) because the row stride is
+// arbitrary.  Loading instead of zeroing lets a second m16_gemm_x_acc call
+// continue the exact per-128-group vfwmacc sequence of one full-K call.
+#define VLD(ACC) \
+            "vsetivli t0, 8, e32, m1\n\t" \
+            "vle32.v " ACC ", (t5)\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vle32.v v9, (t5)\n\t" \
+            "vsetivli t0, 16, e32, m1\n\t" \
+            "vslideup.vi " ACC ", v9, 8\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vsetivli t0, 8, e32, m1\n\t" \
+            "vle32.v v9, (t5)\n\t" \
+            "vsetivli t0, 24, e32, m1\n\t" \
+            "vslideup.vi " ACC ", v9, 16\n\t" \
+            "add t5, t5, %[LDC]\n\t" \
+            "vsetivli t0, 8, e32, m1\n\t" \
+            "vle32.v v9, (t5)\n\t" \
+            "vsetvli t0, x0, e32, m1\n\t" \
+            "vslideup.vi " ACC ", v9, 24\n\t"
+
+#define VLD16 \
+            "li t6, 8\n\t" \
+            "mul s3, %[LDC], t6\n\t" \
+            "add s3, %[DST], s3\n\t" \
+            "li t6, 4\n\t" \
+            "mul t4, %[LDC], t6\n\t" \
+            "addi t5, %[DST], 0\n\t" VLD("v16") \
+            "add t5, %[DST], t4\n\t" VLD("v17") \
+            "addi t5, %[DST], 32\n\t" VLD("v18") \
+            "addi t5, %[DST], 32\n\t" "add t5, t5, t4\n\t" VLD("v19") \
+            "addi t5, %[DST], 64\n\t" VLD("v20") \
+            "addi t5, %[DST], 64\n\t" "add t5, t5, t4\n\t" VLD("v21") \
+            "addi t5, %[DST], 96\n\t" VLD("v22") \
+            "addi t5, %[DST], 96\n\t" "add t5, t5, t4\n\t" VLD("v23") \
+            "addi t5, s3, 0\n\t" VLD("v24") \
+            "addi t5, s3, 0\n\t" "add t5, t5, t4\n\t" VLD("v25") \
+            "addi t5, s3, 32\n\t" VLD("v26") \
+            "addi t5, s3, 32\n\t" "add t5, t5, t4\n\t" VLD("v27") \
+            "addi t5, s3, 64\n\t" VLD("v28") \
+            "addi t5, s3, 64\n\t" "add t5, t5, t4\n\t" VLD("v29") \
+            "addi t5, s3, 96\n\t" VLD("v30") \
+            "addi t5, s3, 96\n\t" "add t5, t5, t4\n\t" VLD("v31")
+
+#define M16M_BODY_INIT(X4, PRET3, INIT16) \
             "vsetvli t0, x0, e8, m1\n\t" \
             "flh fa5, (%[S16])\n\t" \
             PRET3 \
             "vsetvli t0, x0, e32, m1\n\t" \
-            VZERO("v16") VZERO("v17") VZERO("v18") VZERO("v19") VZERO("v20") VZERO("v21") \
-            VZERO("v22") VZERO("v23") VZERO("v24") VZERO("v25") VZERO("v26") VZERO("v27") \
-            VZERO("v28") VZERO("v29") VZERO("v30") VZERO("v31") \
+            INIT16 \
             "mv s1, %[BP]\n\t" \
             "mv s2, %[AP]\n\t" \
             "mv t4, %[NG]\n\t" \
             "1:\n\t" \
             VGM(X4) \
             "addi t4, t4, -1\n\t" \
-            "bnez t4, 1b\n\t" \
+            "bnez t4, 1b\n\t"
+#define M16M_BODY(X4, PRET3) M16M_BODY_INIT(X4, PRET3, VZERO16)
+
 // wave 41: f32 C epilogue (same instructions, after the shared body)
-#define M16M_ASM(X4, PRET3) \
-            M16M_BODY(X4, PRET3) \
+#define M16M_EPI \
             "li t6, 8\n\t" \
             "mul s3, %[LDC], t6\n\t" \
             "add s3, %[DST], s3\n\t" \
@@ -1073,6 +1124,14 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
             "addi t5, s3, 64\n\t"      "add t5, t5, t4\n\t" VSTR("v29") \
             "addi t5, s3, 96\n\t"      VSTR("v30") \
             "addi t5, s3, 96\n\t"      "add t5, t5, t4\n\t" VSTR("v31")
+
+#define M16M_ASM(X4, PRET3) \
+            M16M_BODY(X4, PRET3) \
+            M16M_EPI
+
+#define M16M_ASM_ACC(X4, PRET3) \
+            M16M_BODY_INIT(X4, PRET3, VLD16) \
+            M16M_EPI
 
 // wave 41: f16 C epilogue.  Same main loop; each 8x8 f32 m2 accumulator is
 // narrowed with one vfncvt.f.f.w (64 halfs) and stored as eight 16-byte row
@@ -1114,16 +1173,39 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
               "v28", "v29", "v30", "v31", "memory"
 
 static void m16_gemm_x(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n,
-                       size_t k_blks, size_t ldc, bool nox) {
+                       size_t k_blks, size_t ldc, bool nox, size_t bkstride = 0) {
     const size_t ldc_b = ldc * 4;
     const int ng = (int)(k_blks / 4);
+    const size_t bs = bkstride ? bkstride : k_blks;
     for (size_t ni = 0; ni < count_n; ni += 32) {
-        const uint8_t * bp = b + (ni / 32) * k_blks * 576;
+        const uint8_t * bp = b + (ni / 32) * bs * 576;
         float * dst = c + ni;
         if (!nox) {
             asm volatile(M16M_ASM(VX4, "li t3, 0x88\n\t") M16M_CLOB);
         } else {
             asm volatile(M16M_ASM("", "") M16M_CLOB);
+        }
+    }
+}
+
+// wave 83: C += A * B over one 32-column N tile loop, continuing an existing
+// f32 C tile.  The asm loads v16..v31 from C (VLD16) instead of zeroing them,
+// so the per-128-group vfwmacc sequence is identical to one full-K call:
+// splitting K at a 128-group boundary and calling this for the tail is bitwise
+// equal to a single m16_gemm_x over the full K (bench/w83_acc_probe.cpp).
+// bkstride is the full-weight N-tile stride in k blocks when b points at the
+// start of a K slice of the packed weight layout [N/32][K/32] * 576 B.
+static void m16_gemm_x_acc(const uint8_t * a16, const uint8_t * b, float * c, size_t count_n,
+                           size_t k_blks, size_t ldc, bool nox, size_t bkstride) {
+    const size_t ldc_b = ldc * 4;
+    const int ng = (int)(k_blks / 4);
+    for (size_t ni = 0; ni < count_n; ni += 32) {
+        const uint8_t * bp = b + (ni / 32) * bkstride * 576;
+        float * dst = c + ni;
+        if (!nox) {
+            asm volatile(M16M_ASM_ACC(VX4, "li t3, 0x88\n\t") M16M_CLOB);
+        } else {
+            asm volatile(M16M_ASM_ACC("", "") M16M_CLOB);
         }
     }
 }
@@ -1162,18 +1244,22 @@ static inline void m16_gemm16(const uint8_t * a16, const uint8_t * b, _Float16 *
 // element is bitwise identical to the full-width call) and the group is
 // converted to its 2304 B A16 block immediately.  The 1.15 MB of f32 gate/up
 // staging per block-layer (write + read) never reaches DRAM.
-static void m16_ffn_silu_w82(const uint8_t * a16in, const uint8_t * wg_w, const uint8_t * wu_w,
-                             uint8_t * a16out, uint8_t * scratch, int FFc, int k_blks, bool nox) {
+static void m16_ffn_silu_w82_range(const uint8_t * a16in, const uint8_t * wg_w, const uint8_t * wu_w,
+                                   uint8_t * a16out, uint8_t * scratch, int ngi, int k_blks, bool nox) {
     float * gb = (float *)scratch;
     float * ub = gb + 16 * 128;
     const size_t tile = (size_t)k_blks * 576;
-    for (int gi = 0; gi < FFc / 128; ++gi) {
+    for (int gi = 0; gi < ngi; ++gi) {
         const uint8_t * wg = wg_w + (size_t)(gi * 4) * tile;
         const uint8_t * wu = wu_w + (size_t)(gi * 4) * tile;
         m16_gemm_x(a16in, wg, gb, 128, (size_t)k_blks, 128, nox);
         m16_gemm_x(a16in, wu, ub, 128, (size_t)k_blks, 128, nox);
         silu_qpack_group_w82(gb, ub, a16out + (size_t)gi * 2304);
     }
+}
+static void m16_ffn_silu_w82(const uint8_t * a16in, const uint8_t * wg_w, const uint8_t * wu_w,
+                             uint8_t * a16out, uint8_t * scratch, int FFc, int k_blks, bool nox) {
+    m16_ffn_silu_w82_range(a16in, wg_w, wu_w, a16out, scratch, FFc / 128, k_blks, nox);
 }
 
 static void m16_init_consts() {

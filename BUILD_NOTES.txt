@@ -3410,3 +3410,65 @@ variant is the only lever left for the near-tie flips.
      copy ~/work/tilelang-w82/).  Next: DS-7B fused path (needs 422 KB vs 384 KB
      TCM: split down-K or 8-row groups), dense qwen4/8/llama/qwen25 timing
      pairs, attention kernel 3.27 ms/layer unchanged.
+
+113. Wave 83 (2026-12-21 midday, cron): DS-7B fused FFN path via FF split +
+     f32 C accumulation (bitwise).
+     Wave 82's fused gate+up -> silu -> A16 kernel needs input + full output
+     A16 + 16 KB scratch = 421888 B for DS-7B (HID 3584, FF 18944) against
+     393216 B TCM, so DS-7B kept the wave-80 path (silu bucket 335-342 ms at
+     N=1024).  Now the FF range is split into two 74-group (9472-element)
+     halves: TCM holds input A16 64512 B + one output A16 half 170496 B +
+     scratch 16384 B (251 KB).  Each half runs m16_ffn_silu_w82_range (gate/up
+     per-128-group GEMM -> silu -> qpack, bitwise to wave 82), then the down
+     GEMM over K=9472 accumulates into one shared f32 C tile g_d4[si].
+     riscv/prefill_m16.h: m16_gemm_x gained an optional bkstride (packed
+     weight N-tile stride in k blocks when b points at a K slice of the
+     [N/32][K/32]*576 B layout); m16_gemm_x_acc continues an existing f32 C
+     tile: VLD16/VLD load the 16x32 C tile into v16..v31 mirroring VSTR (4
+     rows x 8 columns per 32-float register, merged with vslideup 8/16/24
+     under vl 16/24/32) instead of zeroing, so the per-128-group vfwmacc
+     sequence is identical to one full-K call and the result is bitwise equal.
+     bench/w83_acc_probe.cpp verifies K=1024 N=256 in-kernel-XOR and pre-XOR
+     both BITWISE (C0 -0.17899).  ds7b_prefill.cpp: fuse_full when the full
+     output A16 fits (unchanged for all other models); fuse_split when only a
+     half fits: per half m16_ffn_silu_w82_range then m16_gemm_x (h=0) /
+     m16_gemm_x_acc (h=1) over k_half=296 blocks with wd_stride=592; of16
+     narrows the f32 g_d4 rows to f16 g_d16 via f32_to_f16_v (same vfncvt
+     rounding as M16M_ASM16) before residual_add_f16_v; TL_PREFILL_FFNFUSE=0
+     reverts to wave 80.  Both halves use the pre-XOR weight copy when
+     enabled.
+     Same-process alternating A/B (DS_LIB=libds7b.w83.so, TL_PREFILL_FFNFUSE
+     0/1 per call, N=1024, load 2.9-5.1; argmax 315 and every saved logits
+     file bitwise equal across arms):
+     - ab4 5 reps clean: old warm (reps 2-5) 6522.8/6651.5/6373.1/6432.2
+       (median 6477.5, mean 6494.9) -> new 6178.4/6156.5/6037.4/5997.8/
+       5985.2 (median 6037.4, mean 6071.1) ms; paired -366/-614/-375/-447
+       (mean -451 ms, -6.9 pct).  rep1 old 7363.5 includes the one-time
+       pre-XOR build (about 850 ms outside the phase buckets).
+     - ab2 2 reps: warm old 6664.2 -> new 6031.8/6123.7 (paired -632 ms).
+     - ab3 3 reps: new mean 6589.7 vs old 6713.3 (-124 ms, -1.8 pct), one
+       slower-new process; pooled warm calls across the three processes (old
+       n=7 mean 6581.5 median 6522.8; new n=10 mean 6228.0 median 6140.1) =
+       mean -354 ms (-5.4 pct), median -383 ms (-5.9 pct).
+     Phase medians (ab4): ffn 5884 -> 5446 (-438); gu 3455 -> 3252 (fused
+     includes silu), silu 336 -> 0, down 1634 -> 1715 (+81, split acc/C
+     traffic), o 327 -> 306, qkv/attn unchanged 435/158.
+     Correctness: DS-7B prefill logits npy bitwise equal wave 82 (maxdiff
+     0.0) at N=128/256/512/1024 and greedy 16 ids equal; 12 ab logits files
+     bitwise equal to the old reference; installed smoke 128 logits bitwise
+     equal w82; attn engine rel 1.595e-4(128)/1.813e-4(1024) TCM 393216;
+     ds1b 128/1024, qwen06 1024, dense qwen17 pre logits all bitwise equal
+     w82.
+     Regression (TL_PRELOAD=1 via tlrun per file): cpu 9 files 88 passed,
+     llvm 5 files 18 passed.
+     Installed: libime2bridge.so <- w83 2aa25d4db2292fe322d582c64410824a
+     (rollback .pre-w83.so = w82 77a0ef6286229c55c7f3fb8882079411); libds7b.so
+     <- w83 9fc55137c3f7eb93c752df390c82f18b (rollback
+     7320891a45f6ee352a00bb099dae9583); libdense.so <- w83
+     ae6ddeefb1d214fe2d662cf73434a121 (rollback
+     7c704bacd4bbd1ba32267f26265a1361).
+     Harness: /work/mahiru/tl-campaign/work/w83/; probes/scripts in /tmp/w83
+     (ab_ds7b.py, qrun2.sh, qrun3.sh, build_w83.sh, post83.sh, regress83.sh,
+     cmp_*.py; NUC copy ~/work/tilelang-w83/).  Next: DS-7B attention 158 ms at
+     N=1024 and split down +81 ms; dense qwen4/8/llama timing pairs; attention
+     kernel 3.27 ms/layer unchanged.

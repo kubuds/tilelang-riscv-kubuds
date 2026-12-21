@@ -562,8 +562,18 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             const size_t ff_in_a16 = (size_t)(HID / 128) * 2304;
             const size_t ff_out_a16 = (size_t)(FF / 128) * 2304;
             auto sb82 = ctx->shared_buffer();
-            const bool fuse_ffn = blk && g_ffnfuse && (FF % 128 == 0) && (HID % 128 == 0) &&
-                                  sb82.data && sb82.size >= ff_in_a16 + ff_out_a16 + 16384 + 128;
+            const bool ffn_shape_ok = blk && g_ffnfuse && (FF % 128 == 0) && (HID % 128 == 0) && sb82.data;
+            const bool fuse_full = ffn_shape_ok &&
+                                   sb82.size >= ff_in_a16 + ff_out_a16 + 16384 + 128;
+            // wave 83: DS-7B needs 421888 B for input + full output A16 + scratch
+            // but TCM is 393216 B.  Two FF halves of 74 groups each need only
+            // 251 KB: the fused gate/up+silu pass writes one 170496 B A16 half
+            // and the down GEMM consumes it, K split at 74 groups and f32 C
+            // continued in place by m16_gemm_x_acc (bitwise equal to full K).
+            const int ffn_half = (FF / 128) / 2;
+            const size_t ff_half_a16 = (size_t)ffn_half * 2304;
+            const bool fuse_split = !fuse_full && ffn_shape_ok && ((FF / 128) % 2 == 0) &&
+                                    sb82.size >= ff_in_a16 + ff_half_a16 + 16384 + 128;
             for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
                  i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
                 const int m = std::min(16, n - i0);
@@ -621,8 +631,9 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 t1 = now_ms();
                 if (wid == 0) g_fb[2] += t1 - t0;
                 t0 = now_ms();
-                uint8_t * a16p;
-                if (fuse_ffn) {
+                uint8_t * a16p = nullptr;
+                bool down_done = false;
+                if (fuse_full) {
                     uint8_t * a16in = (uint8_t *)sb82.data;
                     uint8_t * ao = (uint8_t *)(((uintptr_t)(a16in + ff_in_a16) + 63) & ~(uintptr_t)63);
                     uint8_t * scr = (uint8_t *)(((uintptr_t)(ao + ff_out_a16) + 63) & ~(uintptr_t)63);
@@ -632,6 +643,39 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     t1 = now_ms();
                     if (wid == 0) g_fb[3] += t1 - t0;
                     a16p = ao;
+                } else if (fuse_split) {
+                    uint8_t * a16in = (uint8_t *)sb82.data;
+                    uint8_t * ao = (uint8_t *)(((uintptr_t)(a16in + ff_in_a16) + 63) & ~(uintptr_t)63);
+                    uint8_t * scr = (uint8_t *)(((uintptr_t)(ao + ff_half_a16) + 63) & ~(uintptr_t)63);
+                    const uint8_t * wg0 = (const uint8_t *)Bp(a->wg[l], l, 4);
+                    const uint8_t * wu0 = (const uint8_t *)Bp(a->wu[l], l, 5);
+                    const uint8_t * wd0 = (const uint8_t *)Bp(a->wd[l], l, 6);
+                    const size_t k_half = (size_t)(ffn_half * 4);   // 296 k blocks of 32
+                    const size_t wg_slice = k_half * (size_t)(HID / 32) * 576;
+                    const size_t wd_stride = (size_t)(FF / 32);     // 592 blocks per N tile
+                    for (int h = 0; h < 2; ++h) {
+                        double th0 = now_ms();
+                        m16_ffn_silu_w82_range(a16in, wg0 + (size_t)h * wg_slice,
+                                               wu0 + (size_t)h * wg_slice, ao, scr,
+                                               ffn_half, HID / 32, g_xor_on());
+                        double th1 = now_ms();
+                        if (wid == 0) g_fb[3] += th1 - th0;
+                        const uint8_t * wdh = wd0 + (size_t)h * k_half * 576;
+                        if (h == 0)
+                            m16_gemm_x(ao, wdh, g_d4[si], HID, k_half, HID, g_xor_on(), wd_stride);
+                        else
+                            m16_gemm_x_acc(ao, wdh, g_d4[si], HID, k_half, HID, g_xor_on(), wd_stride);
+                        double th2 = now_ms();
+                        if (wid == 0) g_fb[5] += th2 - th1;
+                    }
+                    down_done = true;
+                    if (of16) {
+                        double th0 = now_ms();
+                        for (int mi = 0; mi < m; ++mi)
+                            f32_to_f16_v(g_d16[si] + (size_t)mi * HID,
+                                         g_d4[si] + (size_t)mi * HID, HID);
+                        if (wid == 0) g_fb[5] += now_ms() - th0;
+                    }
                 } else {
                     a16p = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
                     gemm16_slice(Bp(a->wg[l], l, 4), a16p, g_g4[si], FF, HID);
@@ -662,13 +706,15 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     t0 = now_ms();
                     if (!siluf && !silu80) quantize_pack16(g_g4[si], FF, nullptr, a16p);
                 }
-                t0 = now_ms();
-                if (of16)
-                    gemm16_slice16(Bp(a->wd[l], l, 6), a16p, g_d16[si], HID, FF);
-                else
-                    gemm16_slice(Bp(a->wd[l], l, 6), a16p, g_d4[si], HID, FF);
-                t1 = now_ms();
-                if (wid == 0) g_fb[5] += t1 - t0;
+                if (!down_done) {
+                    t0 = now_ms();
+                    if (of16)
+                        gemm16_slice16(Bp(a->wd[l], l, 6), a16p, g_d16[si], HID, FF);
+                    else
+                        gemm16_slice(Bp(a->wd[l], l, 6), a16p, g_d4[si], HID, FF);
+                    t1 = now_ms();
+                    if (wid == 0) g_fb[5] += t1 - t0;
+                }
                 if (!blk) ctx->sync();
                 t0 = now_ms();
                 if (of16)
