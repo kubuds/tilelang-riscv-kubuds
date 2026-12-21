@@ -3639,3 +3639,53 @@ variant is the only lever left for the near-tie flips.
      non-GEMM bucket for every model (qwen06 97 ms of 558; ds7b 160 ms);
      DS-7B qkv 441 ms; dense qwen8 qnorm 29 ms / norm 24 ms are visible
      after the staging cleanup.
+117. wave 87 (2026-12-22): f16 m16 GEMM epilogue via smt.vpack.vv transpose.
+     The f16 epilogue (M16M_EPI16 in riscv/prefill_m16.h and the 0.6B copy in
+     riscv/qwen_graph.cpp) stored each narrowed 8x8 accumulator as eight
+     16-byte row chunks (8 vse16.v vl=8, 7 vslidedown.vx with li/add chains:
+     ~30 instructions per accumulator, ~250 per 16x32 tile).  Replace it with
+     a pure-permutation store: after the 8 vfncvt.f.f.w the eight e16m1
+     registers v0..v7 (col tiles 0..3 for rows 0-7 and 8-15) go through two
+     smt.vpack.vv(imm2=1) 128-bit-block transpose stages - vpack(v0,v2),
+     vpack(v1,v3), vpack(v4,v6), vpack(v5,v7), then vpack(v8,v10),
+     vpack(v9,v11), vpack(v12,v14), vpack(v13,v15) - producing eight registers
+     v16..v23, one per row pair (2 rows x 32 halves = 64 B per row).  Each is
+     stored with two vse16.v vl=32 (64 B) and one vslidedown.vx v24 by 32
+     (row stride LDC), advancing t5/s4 by 2*LDC: ~66 instructions per 16x32
+     tile, same bytes to the same addresses (vpack is a permutation).
+     Unit test (synthetic 16x32 accumulator tile, old vs new epilogue in one
+     spert kernel): bad_old=0 bad_new=0 diff=0.  Covers the per-head qkv GEMM
+     (m16_gemm_x16, all 7 engines), qwen06's fused FFN gate+up (f16 staging,
+     m16_gemm_x16), the dense of16 fallback slices and the DS-7B split-K tail
+     (m16_gemm_x_acc16).
+     Correctness (all bitwise, cmp on logits npy + greedy ids vs pre-w87):
+     qwen06 N=8/16/128/256/512/1024/445/130 (8/8), ds1b N=128/256/512/1024/
+     130 (5/5) + ids, ds7b N=128/1024 + ids, dense qwen17 N=98 and qwen8 N=98
+     (.pre.npy + .gen.npy BITWISE_EQUAL).  attn engine rel 1.595e-4(128)/
+     1.813e-4(1024) TCM 393216 unchanged.  Regression (TL_PRELOAD=1 via tlrun
+     per file): cpu 9 files 88 passed, llvm 5 files 18 passed.
+     Timing (independent processes alternating arms, warm, config-suite
+     window closed 04:11:44; load 2.5-4.7):
+     qwen06 N=1024 4 proc/arm: old 556.9/557.6/558.0/558.4 (mean 557.7) ->
+     new 530.2/530.8/531.1/531.2 (mean 530.8) = -26.9 ms (-4.8 pct);
+     qkv gemm 111 -> 95, gate+up 177 -> 166, attn 96.5 -> 96.4, o_proj 53,
+     down 75 unchanged (qwen06 fused gate+up writes f16 staging: m16_gemm_x16).
+     ds1b N=1024 2 proc/arm x 3 warm: old mean 1277.3 (1276.1/1275.5,
+     1278.7/1279.0) -> new mean 1271.1 (1273.4/1267.9, 1269.5/1273.5) =
+     -6.2 ms (-0.5 pct).
+     dense qwen17 N=445 (dense_time86.py --reps 3, 2 proc/arm): old medians
+     672.9 / 674.0 (load 3.55-4.00) -> new 666.5 / 666.4 (load 3.35-3.97)
+     = -7.5 ms (-1.1 pct); qgemm 100.2 -> 92.1.
+     dense qwen8 N=445 (--reps 2, 2 proc/arm): old 3035.4 / 3024.6 (mean
+     3030.0) -> new 3008.3 / 2988.9 (mean 2998.6) = -31.4 ms (-1.0 pct);
+     qgemm 369.4/365.9 -> 350.8/350.0; qnorm bucket noisy 25.6/30.3 vs
+     32.5/34.0 (load differed per arm).
+     Installed: libime2bridge.so <- w87 00ec700191e5cc7992fe481f4926ca9c
+     (rollback .pre-w87.so = w86 6b14e4a85b242fef4737fcc0b1cd5054);
+     libds7b.so <- w87 2dccd2f4c949e196465eadffd922b8f7 (rollback
+     e334bdb36adec52d1f8c598fa6cc4a88); libdense.so <- w87
+     b50ce2998a7e49e4a1557623a74c1703 (rollback a138f7c7d915ba64a65ebe5aeb8e1f95).
+     Harness /work/mahiru/tl-campaign/work/w87/, scripts/logs in /tmp/w87/.
+     Note: the board was held by FlagGems w265 from 02:38 to 04:11 (battery,
+     target pytest 36:31, copy 5:33, spacemit 13:27); only the pre-suite gap
+     at 03:15 gave one clean run (qwen06 old); the rest ran after ALLDONE.

@@ -886,6 +886,13 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
     "li t3, 48\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t" "add t5, t5, %[LDC]\n\t" \
     "li t3, 56\n\t" "vslidedown.vx v9, " A ", t3\n\t"  "vse16.v v9, (t5)\n\t"
 
+#define VSTRP(X) \
+    "vse16.v " X ", (t5)\n\t" \
+    "vslidedown.vx v24, " X ", t2\n\t" \
+    "vse16.v v24, (s4)\n\t" \
+    "add t5, t5, t4\n\t" \
+    "add s4, s4, t4\n\t"
+
 #define VMAD(ACC, BREG, T) \
     "vmadotus.hp " ACC ", v2, " BREG ", v0, " #T ", i4\n\t" \
     "vmadot.hp   " ACC ", v3, " BREG ", v1, " #T ", i4\n\t"
@@ -1007,6 +1014,7 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
 // wave 41: f16 C epilogue.  Same main loop; each 8x8 f32 m2 accumulator is
 // narrowed with one vfncvt.f.f.w (64 halfs) and stored as eight 16-byte row
 // chunks.  Row stride = ldc elements (2 bytes each).
+// wave 87: f16 epilogue via smt.vpack.vv 4x8 128-bit-block transpose.
 #define M16M_ASM16(X4, PRET3) \
             M16M_BODY(X4, PRET3) \
             "li t0, 64\n\t" \
@@ -1019,19 +1027,23 @@ static void silu_qpack16_f32(const float * g, const float * u, int K, uint8_t * 
             "vfncvt.f.f.w v5, v26\n\t" \
             "vfncvt.f.f.w v6, v28\n\t" \
             "vfncvt.f.f.w v7, v30\n\t" \
-            "vsetivli t0, 8, e16, m1\n\t" \
-            "li t6, 8\n\t" \
-            "mul s3, %[LDC], t6\n\t" \
-            "add s3, %[DST], s3\n\t" \
-            "addi t5, %[DST], 0\n\t"   VSTR16("v0") \
-            "addi t5, %[DST], 16\n\t"  VSTR16("v1") \
-            "addi t5, %[DST], 32\n\t"  VSTR16("v2") \
-            "addi t5, %[DST], 48\n\t"  VSTR16("v3") \
-            "addi t5, s3, 0\n\t"       VSTR16("v4") \
-            "addi t5, s3, 16\n\t"      VSTR16("v5") \
-            "addi t5, s3, 32\n\t"      VSTR16("v6") \
-            "addi t5, s3, 48\n\t"      VSTR16("v7")
-
+            "smt.vpack.vv v8, v0, v2, 1\n\t" \
+            "smt.vpack.vv v10, v1, v3, 1\n\t" \
+            "smt.vpack.vv v12, v4, v6, 1\n\t" \
+            "smt.vpack.vv v14, v5, v7, 1\n\t" \
+            "smt.vpack.vv v16, v8, v10, 1\n\t" \
+            "smt.vpack.vv v18, v9, v11, 1\n\t" \
+            "smt.vpack.vv v20, v12, v14, 1\n\t" \
+            "smt.vpack.vv v22, v13, v15, 1\n\t" \
+            "mv t5, %[DST]\n\t" \
+            "add s4, t5, %[LDC]\n\t" \
+            "li t6, 2\n\t" \
+            "mul t4, %[LDC], t6\n\t" \
+            "li t2, 32\n\t" \
+            "li t0, 32\n\t" \
+            "vsetvli t0, t0, e16, m1\n\t" \
+            VSTRP("v16") VSTRP("v17") VSTRP("v18") VSTRP("v19") \
+            VSTRP("v20") VSTRP("v21") VSTRP("v22") VSTRP("v23")
 
 
 #define M16M_CLOB \
