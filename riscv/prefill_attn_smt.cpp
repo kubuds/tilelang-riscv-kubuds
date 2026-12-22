@@ -309,26 +309,26 @@ static inline void pv_block_m16(const f16 *p, const f16 *v, float *o0, float *o1
 // and two B tiles per pass, so one K read in TCM serves 32 rows. vmadot count
 // is unchanged (8 per iteration); the register budget is 4 A + 2 B + 8 acc.
 // S output is [pass][half][j][64], 4 passes x 4 halves x 2 tiles x 64 floats.
+// wave 91: e16,m2 loads + 2-step k-loop unroll (31 instructions per two k steps vs 42); per-accumulator order unchanged, O/A16 bitwise equal.
 static inline void qk_block_m32(const f16 *q, const f16 *k, long kstride, float *s, int npass) {
     for (int pass = 0; pass < npass; pass++) {
         const f16 *kp = k + pass * 128;
         const f16 *qp = q;
         float *sp = s + pass * 512;
-        long cnt = 16;
+        long cnt = 8;
+        const long ks2 = 2 * kstride;
         __asm__ volatile(
             "vsetvli t0, zero, e32, m4\n\t"
             "vmv.v.i v16, 0\n\t vmv.v.i v20, 0\n\t vmv.v.i v24, 0\n\t vmv.v.i v28, 0\n\t"
-            // wave 73: keep e16,m1 for the whole k loop: two m1 loads for the
-            // K pair instead of one e16,m2 load removes both vsetvli toggles
-            // from every k step (same 256 B, same register halves v8/v9).
-            "vsetvli t0, zero, e16, m1\n\t"
             "1:\n\t"
-            "vle16.v v8, (%[k])\n\t"
-            "addi t1, %[k], 128\n\t" "vle16.v v9, (t1)\n\t"
+            "vsetvli t0, zero, e16, m2\n\t"
             "vle16.v v2, (%[q])\n\t"
-            "addi t1, %[q], 128\n\t" "vle16.v v3, (t1)\n\t"
             "addi t1, %[q], 256\n\t" "vle16.v v4, (t1)\n\t"
-            "addi t1, %[q], 384\n\t" "vle16.v v5, (t1)\n\t"
+            "vle16.v v8, (%[k])\n\t"
+            "addi t1, %[q], 1024\n\t" "vle16.v v6, (t1)\n\t"
+            "addi t1, t1, 256\n\t" "vle16.v v12, (t1)\n\t"
+            "add t2, %[k], %[ks]\n\t" "vle16.v v10, (t2)\n\t"
+            "vsetvli t0, zero, e16, m1\n\t"
             "smt.vfwmadot v16, v2, v8\n\t"
             "smt.vfwmadot v18, v2, v9\n\t"
             "smt.vfwmadot v20, v3, v8\n\t"
@@ -337,8 +337,16 @@ static inline void qk_block_m32(const f16 *q, const f16 *k, long kstride, float 
             "smt.vfwmadot v26, v4, v9\n\t"
             "smt.vfwmadot v28, v5, v8\n\t"
             "smt.vfwmadot v30, v5, v9\n\t"
-            "add %[k], %[k], %[ks]\n\t"
-            "addi %[q], %[q], 1024\n\t"
+            "smt.vfwmadot v16, v6, v10\n\t"
+            "smt.vfwmadot v18, v6, v11\n\t"
+            "smt.vfwmadot v20, v7, v10\n\t"
+            "smt.vfwmadot v22, v7, v11\n\t"
+            "smt.vfwmadot v24, v12, v10\n\t"
+            "smt.vfwmadot v26, v12, v11\n\t"
+            "smt.vfwmadot v28, v13, v10\n\t"
+            "smt.vfwmadot v30, v13, v11\n\t"
+            "add %[k], %[k], %[ks2]\n\t"
+            "add %[q], %[q], %[q2k]\n\t"
             "addi %[cnt], %[cnt], -1\n\t"
             "bnez %[cnt], 1b\n\t"
             "vsetvli t0, zero, e32, m4\n\t"
@@ -347,46 +355,40 @@ static inline void qk_block_m32(const f16 *q, const f16 *k, long kstride, float 
             "vse32.v v24, (%[s])\n\t" "addi %[s], %[s], 512\n\t"
             "vse32.v v28, (%[s])\n\t"
             : [k]"+r"(kp), [q]"+r"(qp), [cnt]"+r"(cnt), [s]"+r"(sp)
-            : [ks]"r"(kstride)
-            : "cc","memory","t0","t1",
-              "v2","v3","v4","v5","v8","v9","v10","v11","v12","v13","v14","v15",
+            : [ks]"r"(kstride), [ks2]"r"(ks2), [q2k]"r"(2048L)
+            : "cc","memory","t0","t1","t2",
+              "v2","v3","v4","v5","v6","v7","v8","v9","v10","v11","v12","v13",
               "v16","v17","v18","v19","v20","v21","v22","v23",
               "v24","v25","v26","v27","v28","v29","v30","v31");
     }
 }
 
-// wave 16: 32-row PV. P tiles [kg][half4][64]; two Vt tiles per pass (one ds
-// pair), 8 passes cover 16 ds. Eight accumulators = 4 halves x 2 ds; O layout
-// per half is unchanged ([ds][q][8], 1024 floats per 8-row group).
-// wave 66: pv_block_m32_first is the same kernel with the eight accumulator
-// loads replaced by zero fills, used for a qblock's first key block so the
-// 32 KB O buffer no longer needs a separate zero pass and its first read.
+// wave 91: e16,m2 loads + 2-step k-loop unroll; nkg is 4/8 so cnt = nkg/2; same per-accumulator order, bitwise equal.
 static inline void pv_block_m32(const f16 *p, const f16 *v, float *o0, float *o1,
                                 float *o2, float *o3, int nkg) {
-    const f16 *pp = p, *vv;
-    float *a0 = o0, *a1 = o1, *a2 = o2, *a3 = o3;
+    const f16 *pp, *vv;
+    float *a0, *a1, *a2, *a3;
     for (int pass = 0; pass < 8; pass++) {
         vv = v + pass * 128;
         pp = p;
         a0 = o0 + pass * 128; a1 = o1 + pass * 128;
         a2 = o2 + pass * 128; a3 = o3 + pass * 128;
-        long cnt = nkg;
+        long cnt = (long)(nkg >> 1);
         __asm__ volatile(
             "vsetvli t0, zero, e32, m4\n\t"
             "vle32.v v16, (%[o0])\n\t"
             "vle32.v v20, (%[o1])\n\t"
             "vle32.v v24, (%[o2])\n\t"
             "vle32.v v28, (%[o3])\n\t"
-            // wave 73: two e16,m1 Vt loads replace the e16,m2 load; the k loop
-            // now runs under one e16,m1 vtype with no vsetvli toggles.
-            "vsetvli t0, zero, e16, m1\n\t"
             "1:\n\t"
-            "vle16.v v8, (%[v])\n\t"
-            "addi t1, %[v], 128\n\t" "vle16.v v9, (t1)\n\t"
+            "vsetvli t0, zero, e16, m2\n\t"
             "vle16.v v2, (%[p])\n\t"
-            "addi t1, %[p], 128\n\t" "vle16.v v3, (t1)\n\t"
             "addi t1, %[p], 256\n\t" "vle16.v v4, (t1)\n\t"
-            "addi t1, %[p], 384\n\t" "vle16.v v5, (t1)\n\t"
+            "vle16.v v8, (%[v])\n\t"
+            "addi t2, %[p], 512\n\t" "vle16.v v6, (t2)\n\t"
+            "addi t1, t2, 256\n\t" "vle16.v v12, (t1)\n\t"
+            "add t2, %[v], %[v2k]\n\t" "vle16.v v10, (t2)\n\t"
+            "vsetvli t0, zero, e16, m1\n\t"
             "smt.vfwmadot v16, v2, v8\n\t"
             "smt.vfwmadot v18, v2, v9\n\t"
             "smt.vfwmadot v20, v3, v8\n\t"
@@ -395,8 +397,16 @@ static inline void pv_block_m32(const f16 *p, const f16 *v, float *o0, float *o1
             "smt.vfwmadot v26, v4, v9\n\t"
             "smt.vfwmadot v28, v5, v8\n\t"
             "smt.vfwmadot v30, v5, v9\n\t"
-            "addi %[v], %[v], 1024\n\t" "addi %[v], %[v], 1024\n\t"
-            "addi %[p], %[p], 512\n\t"
+            "smt.vfwmadot v16, v6, v10\n\t"
+            "smt.vfwmadot v18, v6, v11\n\t"
+            "smt.vfwmadot v20, v7, v10\n\t"
+            "smt.vfwmadot v22, v7, v11\n\t"
+            "smt.vfwmadot v24, v12, v10\n\t"
+            "smt.vfwmadot v26, v12, v11\n\t"
+            "smt.vfwmadot v28, v13, v10\n\t"
+            "smt.vfwmadot v30, v13, v11\n\t"
+            "add %[v], %[v], %[v4k]\n\t"
+            "addi %[p], %[p], 1024\n\t"
             "addi %[cnt], %[cnt], -1\n\t"
             "bnez %[cnt], 1b\n\t"
             "vsetvli t0, zero, e32, m4\n\t"
@@ -406,40 +416,40 @@ static inline void pv_block_m32(const f16 *p, const f16 *v, float *o0, float *o1
             "vse32.v v28, (%[o3])\n\t"
             : [v]"+r"(vv), [p]"+r"(pp), [cnt]"+r"(cnt),
               [o0]"+r"(a0), [o1]"+r"(a1), [o2]"+r"(a2), [o3]"+r"(a3)
-            :
-            : "cc","memory","t0","t1",
-              "v2","v3","v4","v5","v8","v9","v10","v11","v12","v13","v14","v15",
+            : [v2k]"r"(2048L), [v4k]"r"(4096L)
+            : "cc","memory","t0","t1","t2",
+              "v2","v3","v4","v5","v6","v7","v8","v9","v10","v11","v12","v13",
               "v16","v17","v18","v19","v20","v21","v22","v23",
               "v24","v25","v26","v27","v28","v29","v30","v31");
     }
 }
 
+// wave 91: same e16,m2 2-step unroll as pv_block_m32 (zero-filled accumulator start).
 static inline void pv_block_m32_first(const f16 *p, const f16 *v, float *o0, float *o1,
                                 float *o2, float *o3, int nkg) {
-    const f16 *pp = p, *vv;
-    float *a0 = o0, *a1 = o1, *a2 = o2, *a3 = o3;
+    const f16 *pp, *vv;
+    float *a0, *a1, *a2, *a3;
     for (int pass = 0; pass < 8; pass++) {
         vv = v + pass * 128;
         pp = p;
         a0 = o0 + pass * 128; a1 = o1 + pass * 128;
         a2 = o2 + pass * 128; a3 = o3 + pass * 128;
-        long cnt = nkg;
+        long cnt = (long)(nkg >> 1);
         __asm__ volatile(
             "vsetvli t0, zero, e32, m4\n\t"
             "vmv.v.i v16, 0\n\t"
             "vmv.v.i v20, 0\n\t"
             "vmv.v.i v24, 0\n\t"
             "vmv.v.i v28, 0\n\t"
-            // wave 73: two e16,m1 Vt loads replace the e16,m2 load; the k loop
-            // now runs under one e16,m1 vtype with no vsetvli toggles.
-            "vsetvli t0, zero, e16, m1\n\t"
             "1:\n\t"
-            "vle16.v v8, (%[v])\n\t"
-            "addi t1, %[v], 128\n\t" "vle16.v v9, (t1)\n\t"
+            "vsetvli t0, zero, e16, m2\n\t"
             "vle16.v v2, (%[p])\n\t"
-            "addi t1, %[p], 128\n\t" "vle16.v v3, (t1)\n\t"
             "addi t1, %[p], 256\n\t" "vle16.v v4, (t1)\n\t"
-            "addi t1, %[p], 384\n\t" "vle16.v v5, (t1)\n\t"
+            "vle16.v v8, (%[v])\n\t"
+            "addi t2, %[p], 512\n\t" "vle16.v v6, (t2)\n\t"
+            "addi t1, t2, 256\n\t" "vle16.v v12, (t1)\n\t"
+            "add t2, %[v], %[v2k]\n\t" "vle16.v v10, (t2)\n\t"
+            "vsetvli t0, zero, e16, m1\n\t"
             "smt.vfwmadot v16, v2, v8\n\t"
             "smt.vfwmadot v18, v2, v9\n\t"
             "smt.vfwmadot v20, v3, v8\n\t"
@@ -448,8 +458,16 @@ static inline void pv_block_m32_first(const f16 *p, const f16 *v, float *o0, flo
             "smt.vfwmadot v26, v4, v9\n\t"
             "smt.vfwmadot v28, v5, v8\n\t"
             "smt.vfwmadot v30, v5, v9\n\t"
-            "addi %[v], %[v], 1024\n\t" "addi %[v], %[v], 1024\n\t"
-            "addi %[p], %[p], 512\n\t"
+            "smt.vfwmadot v16, v6, v10\n\t"
+            "smt.vfwmadot v18, v6, v11\n\t"
+            "smt.vfwmadot v20, v7, v10\n\t"
+            "smt.vfwmadot v22, v7, v11\n\t"
+            "smt.vfwmadot v24, v12, v10\n\t"
+            "smt.vfwmadot v26, v12, v11\n\t"
+            "smt.vfwmadot v28, v13, v10\n\t"
+            "smt.vfwmadot v30, v13, v11\n\t"
+            "add %[v], %[v], %[v4k]\n\t"
+            "addi %[p], %[p], 1024\n\t"
             "addi %[cnt], %[cnt], -1\n\t"
             "bnez %[cnt], 1b\n\t"
             "vsetvli t0, zero, e32, m4\n\t"
@@ -459,9 +477,9 @@ static inline void pv_block_m32_first(const f16 *p, const f16 *v, float *o0, flo
             "vse32.v v28, (%[o3])\n\t"
             : [v]"+r"(vv), [p]"+r"(pp), [cnt]"+r"(cnt),
               [o0]"+r"(a0), [o1]"+r"(a1), [o2]"+r"(a2), [o3]"+r"(a3)
-            :
-            : "cc","memory","t0","t1",
-              "v2","v3","v4","v5","v8","v9","v10","v11","v12","v13","v14","v15",
+            : [v2k]"r"(2048L), [v4k]"r"(4096L)
+            : "cc","memory","t0","t1","t2",
+              "v2","v3","v4","v5","v6","v7","v8","v9","v10","v11","v12","v13",
               "v16","v17","v18","v19","v20","v21","v22","v23",
               "v24","v25","v26","v27","v28","v29","v30","v31");
     }

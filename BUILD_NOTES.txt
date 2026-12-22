@@ -3822,3 +3822,50 @@ variant is the only lever left for the near-tie flips.
      Next wave: attention kernel 3.27 ms/layer is the largest non-GEMM
      bucket; llama N=457 (r=5) tail still unbalanced; DS-7B qkv 441 ms
      bandwidth-bound.
+
+
+121. wave 91 (2026-12-22): prefill attention m32 qk/pv k-loops use e16,m2
+     loads with a 2-step unroll (bitwise).
+     Background: the prefill attention kernel was 3.27 ms/layer; the wave
+     76 ablation showed the 6 vle16 + 4 addi per k step of the m32 qk/pv
+     loops cost 0.516 ms/layer (21 instructions per 8 vmadot).  The
+     kernel probe qk_block_m32, pv_block_m32 and pv_block_m32_first now
+     load each operand pair with one e16,m2 load (two consecutive 128 B
+     tiles = one 256 B register-group load: Q rows 0-15 / 16-31, K pair,
+     P pair, V pair) and process two k steps per iteration: 6 m2 loads +
+     4 offset ops + 2 vsetvli (m2 then m1) + 16 vmadot = 31 instructions
+     per two k steps vs 42 before (26 pct fewer; qk cnt 16 -> 8 steps,
+     pv cnt = nkg/2 since nkg is 4 or 8).  Accumulation order per
+     accumulator is unchanged (step a then step b on the same
+     destination), so O and A16 are bitwise equal.  pv pointer steps use
+     constant-register adds (2048/4096 bytes) and qk k advance uses
+     2*kstride so the loop body stays at 31 instructions.
+     Standalone probe tm (N=64/128/256/512/1024/2048, a16=1): O and A16
+     dumps BITWISE_EQUAL to wave 90; N=1024 4 alternating process pairs
+     min 3.258-3.266 -> 3.128-3.145 ms/layer (-3.7 pct), mean
+     3.285-3.305 -> 3.177-3.192 (-3.3 pct).
+     Correctness (pre-w91 vs w91, logits npy + greedy ids): qwen06
+     N=8/16/128/256/512/1024/445/408/130 BITWISE_EQUAL; ds1b
+     N=128/256/512/1024/130/445/408 BITWISE_EQUAL (logits and ids);
+     ds7b N=128/1024/130/445/408 BITWISE_EQUAL (logits and ids); dense
+     qwen17 prefill + gen npy BITWISE_EQUAL; attn engine rel 1.595e-4
+     (128) / 1.813e-4 (1024) TCM 393216 unchanged.
+     Timing (warm, independent processes alternating, load 2.8-3.8):
+     qwen06 N=1024 4 proc/arm 528.9/529.3/529.6/529.0 (mean 529.2) ->
+     525.1/526.0/525.3/524.8 (mean 525.3) = -3.9 ms (-0.74 pct); attn
+     bucket 97.15 -> 93.53 ms (-3.7 pct); N=445 232.3 -> 232.5 neutral
+     (attn 27.0 -> 26.5).  dense qwen17 N=445 (dense_time86.py --reps 3,
+     2 proc/arm): TTFT 606.35 -> 606.15 neutral, attn 26.7 -> 26.45.
+     Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+     llvm 5 files 18 passed.
+     Installed: libime2bridge.so <- w91 2453a611a2bcb578f6bc4378cd2542b9
+     (rollback .pre-w91.so = w90 be0ac3319ff8f0b9d6677648b07c6652);
+     libds7b.so <- w91 1e400714aa26a120dd6b850960e6ca7f (rollback
+     ecda265e9ce69fa469885b1e33ad2d69); libdense.so <- w91
+     c65b9ec8544dba0805fcfcad557d0fe5 (rollback
+     e8bde918034125db840e53e421e20741).
+     Harness /work/mahiru/tl-campaign/work/w91/, scripts/logs in /tmp/w91/.
+     Next wave: attention kernel 3.14-3.19 ms/layer at N=1024; remaining
+     exp math ~0.45, epilogue ~0.45, vmadot 1.5-1.6 (issue floor);
+     qwen06 attention 93.5 ms of 525; DS-7B qkv 436 ms bandwidth-bound;
+     llama N=457 (r=5) tail neutral by the non-block penalty math.
