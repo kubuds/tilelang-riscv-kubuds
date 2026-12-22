@@ -3913,3 +3913,40 @@ variant is the only lever left for the near-tie flips.
      100+ GFLOPS/core; (b) attention kernel micro (wave 91: 3.14-3.19
      ms/layer; exp ~0.45, epilogue ~0.45, vmadot 1.5-1.6); (c) DS-7B qkv
      436 ms at the DDR wall.
+123. wave 93 (2026-12-23): custom X100 IME1 4x4x8 Q4/int8 GEMM kernels (probe)
+     Follows wave 92 (vendor ime1 M4 kernel 64 GFLOPS/core).  Two standalone
+     probes in bench/, no library changes:
+     - bench/w93_x100_q4_kernel.cpp: hand-written M=8,N=8 kernel (two 4-row A
+       groups x two 4-col B groups) using vmadot i8 4x4x8 with the exact
+       vendor per-32-k row/col scales (A = two ime1::quantize_a_4row_i8
+       groups; B unpacked int8 q-8 with duplicated f16 scales, 1.25 B/weight).
+       Verify N=16/64 K=1024/3072: bitwise identical to vendor (maxdiff 0,
+       nondiff 0/128..512).  Speed: 67.1 GFLOPS/core single (1024x3072,
+       vendor 65.1); 8-thread aggregate 302-314 (vendor 429).  The per-32-k
+       scale phase (4 vrgather, 8 vfcvt, 8 vfmul, 8 vfmacc per block) is
+       about half the cycles; exact Q4 reproduction cannot reach 100 GFLOPS
+       with this 64-output register tile.
+     - bench/w93_x100_int8.cpp: Q4-dequant weights re-quantized to int8 with
+       one global scale per output column (1.0 B/weight); activations int8
+       with one global scale per row; int32 accumulates over all K, epilogue
+       applies sa[r]*sb[c] once per 8x8 tile; e8,m2 wide loads, no per-block
+       scale phase.  Verify vs exact scalar dequant rel 3.6e-8; vs original
+       f32 vendor 8.01e-2/6.67e-2 vs ours 7.93e-2/6.70e-2; ours-vs-vendor
+       8.3e-3/7.6e-3.
+       Single-core GFLOPS (M=16, iters=50, independent processes, warm):
+       1024x3072 149.6 (vendor 65.1, 2.30x), 6144x1024 116.9 (64.4, 1.82x),
+       4096x1024 134.8 (64.8, 2.08x), 8192x4096 101.5 (63.9, 1.59x).
+       8-thread aggregate: 417.9 vs 429.1, 749.0 vs 447.2, 756.4 vs 453.8,
+       319.1 vs 355.6; sustain 4096x1024 778.9 (97.4/core), 7 threads
+       6144x1024 688.7 (98.4/core).
+       Coexistence: A100 attention probe tm_v91 1024 solo 3.148/3.184
+       ms/layer -> 3.136/3.177 with 7 X100 threads at 688.7 GFLOPS; qwen06
+       N=1024 prefill 525.0 ms solo vs 525.0 ms with 7 threads at 686.3
+       GFLOPS (no interference measured).
+       Accuracy caveats: real Qwen3-0.6B Q4-dequant -> int8-global rel
+       7.7-9.0e-3; A global-row vs per-32k-block synthetic outlier sim
+       1.6-3.1 pct, real token-embedding proxy 0.8 pct (max/rms 3.07).
+       Needs real-activation and greedy-id validation before any engine
+       integration; per-128k block scales are the suggested middle path.
+     Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+     llvm 5 files 18 passed.  Harness /work/mahiru/tl-campaign/work/w93/.
