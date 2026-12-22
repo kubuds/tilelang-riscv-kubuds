@@ -3734,3 +3734,46 @@ variant is the only lever left for the near-tie flips.
      Next wave: attention kernel 3.27 ms/layer (qwen06 96 ms, ds7b 159 ms)
      is the largest remaining non-GEMM bucket; f32 epilogue is now ~70
      instructions and the gate+up/down GEMMs are near their load-path floor.
+
+
+119. wave 89 (2026-12-22): dense prefill tail column-split (block-mode
+     remainder blocks use the idle workers; nblk mod 8 in {1,2,4}).
+     Block mode rounds 16-token blocks to whole 8-worker waves: with
+     nblk = 8k + r (r=1/2/4) the last wave ran only r blocks on r
+     workers.  dense qwen17 N=445 is 28 blocks = 3 full waves + 4 blocks
+     on 4 of 8 workers; warm TTFT 655 ms vs 501 ms at N=371 (24 blocks).
+     riscv/dense_prefill.cpp now splits the r remainder blocks by columns
+     so the idle workers help: tail_mode 1 (r=1) 4-way column split on
+     one 4-core stream, tail_mode 2 (r=2) 4-way split on both streams,
+     tail_mode 4 (r=4) 2-way split with two column pairs per stream (si =
+     sid*2 + grp; both pairs run exactly one block so ctx->sync aligns).
+     Full waves keep block mode (qf16 head stage, fused FFN, TCM residual
+     untouched); tail blocks take the existing non-block f32 column path
+     (arithmetic of wave-52 col2; vs block mode the difference is the
+     known f16 GEMM rounding / silu arithmetic class of waves 58/80).
+     Knob dense_prefill_set_tail / TL_PREFILL_TAIL default 1; r=0/3/5/6/7
+     unchanged.  In-kernel lm_head is suppressed for tail launches; the
+     separate 4-worker lm_head launch runs after them.
+     Correctness (pre-w89 libdense vs w89): qwen17 N=445/519/408 (r=
+     4/1/2) logits maxdiff 0.57/0.41/0.54, greedy 16 ids all equal;
+     qwen17 N=371 (r=0) and N=482 (r=7) pre+gen npy BITWISE EQUAL;
+     qwen8 N=445/519 maxdiff 0.33/0.28 ids equal; qwen4 N=445 0.31 ids
+     equal; qwen25 N=445 0.16, ids diverge at step 10 on a degenerate
+     220-repeat near-tie (step-10 top2 224/114, margin 0.023 old / 0.007
+     new, same class as wave 80); llama N=457/494 BITWISE (r=5/7 no
+     tail), N=531 (r=2) 0.17 ids equal.
+     Timing (warm, independent processes alternating, load 3.1-4.9):
+     qwen17 N=445 tail off 655.4/654.7/655.0 (mean 655.0) -> on
+     608.7/608.8/610.2 (mean 609.2) = -45.8 ms (-7.0 pct); N=519
+     814.5 -> 719.2 (-95.3, -11.7 pct); N=408 652.4 -> 579.1 (-73.3,
+     -11.2 pct); N=371 pre-w89 vs w89 501.1 -> 500.9 neutral.  qwen8
+     N=445 2990.8 -> 2690.8 (-300.0, -10.0 pct).  Cold single-call
+     dense_qwen3_cli A/B: qwen8 N=445 -9.9, qwen4 -6.8, qwen17 -4.6 pct.
+     Regression cpu 9 files 88 passed, llvm 5 files 18 passed.
+     Installed libdense.so <- w89 e8bde918034125db840e53e421e20741
+     (rollback .pre-w89.so = w88 7f2d56a839a703a2e99ce820e78a2bc9);
+     libime2bridge.so / libds7b.so unchanged.
+     Harness /work/mahiru/tl-campaign/work/w89/, scripts/logs in /tmp/w89/.
+     Next wave: port the tail split to qwen_graph/ds1b/ds7b prefill
+     (qwen06 N=445/N=130 verify lengths; DS qkv/ffn); attention kernel
+     3.27 ms/layer unchanged; llama N=457 (r=5) still unbalanced.
