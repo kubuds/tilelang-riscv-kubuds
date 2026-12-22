@@ -128,6 +128,7 @@ static int g_oa16 = 1;                   // wave 53: attention epilogue writes A
 
 static int g_blk = -1;             // -1 auto, 0 column split, 1 block round-robin
 static int g_col2 = 1;             // wave 52: two-stream column mode for 2..4 token blocks (bitwise)
+static int g_tail = 1;             // wave 90: column-split tail for nblk%8 in {1,2,4} (block mode)
 static int g_attn_qs = -1;         // -1 auto; >0 forces the worker split
 static int g_attn_qs_used = 1;     // value actually used by the last prefill
 static int g_attn_qbs = -1;        // wave 50: -1 auto, 0 off, >1 q-block pair split factor
@@ -204,6 +205,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_QF16")) g_qf16 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_OF16")) g_of16 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_COL2")) g_col2 = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_TAIL")) g_tail = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_OA16")) g_oa16 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_NQ")) g_nq = atoi(e) ? 1 : 0;
     const int npad = (n + 63) & ~63;
@@ -323,14 +325,19 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         auto qkv_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
                              float * xb, _Float16 * pqh, _Float16 * pkh, _Float16 * pvh,
                              int n, int npad, int l, int wbase, int nw, int blk,
-                             int sid, int col2) {
+                             int sid, int col2, int tail_mode, int tail_b0) {
             const uint32_t pid = ctx->program_id(0);
             const uint32_t wid = (uint32_t)wbase + pid;
-            const int si = blk ? (int)wid : sid;
+            const bool tail = tail_mode > 0;
+            const int cw = blk ? 1 : (tail ? (tail_mode == 4 ? 2 : 4) : 4);
+            const int grp = (int)pid / cw;
+            const int sub = (int)pid % cw;
+            const int si = blk ? (int)wid
+                               : ((tail && tail_mode == 4) ? (int)sid * 2 + grp : (int)sid);
             (void)qa; (void)a_row;
             auto gemm16_slice = [&](const void * w, const uint8_t * a16, float * y, int N, int K) {
-                int per = blk ? N : (N + 3) / 4;
-                int n0 = blk ? 0 : (int)pid * per;
+                int per = blk ? N : (N + cw - 1) / cw;
+                int n0 = blk ? 0 : sub * per;
                 int n1 = std::min(N, n0 + per);
                 if (n0 >= n1) return;
                 const size_t g = (size_t)(K / 32) * 576;
@@ -345,8 +352,12 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 m16_gemm_x16(a16, b, dst, HD, K / 32, HD, g_xor_on());
             };
             const int qf16 = (blk && g_qf16 && g_hfuse && a->KC16 && a->VC16) ? 1 : 0;
-            for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
-                 i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
+            const int ilim = (blk && tail) ? 16 * tail_b0 : n;
+            const int itail = tail ? (tail_mode == 4 ? tail_b0 + (int)sid * 2 + grp
+                                                      : tail_b0 + (int)sid) : 0;
+            const int istep = blk ? 16 * nw : (tail ? (1 << 20) : (col2 ? 32 : 16));
+            for (int i0 = blk ? 16 * (int)wid : (tail ? 16 * itail : 16 * sid); i0 < ilim;
+                 i0 += istep) {
                 const int m = std::min(16, n - i0);
                 double t0 = now_ms();
                 if (g_nq) {
@@ -391,7 +402,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         bias_rope_head16_blk(qp, a->bq[l] + (size_t)h * HD, a->cosT, a->sinT,
                                              i0, m, HD, qp, nullptr);
                     }
-                } else for (int h = blk ? 0 : (int)pid; h < NH; h += blk ? 1 : 4) {
+                } else for (int h = blk ? 0 : sub; h < NH; h += blk ? 1 : cw) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
                         float * qv = g_q4[si] + (size_t)mi * (NH * HD) + h * HD;
@@ -421,7 +432,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         _Float16 * vo = pvh + ((size_t)h * npad + i0) * HD;
                         bias_head_f16_16_blk(vc16, a->bv[l] + (size_t)h * HD, m, HD, vo, vc16);
                     }
-                } else for (int h = blk ? 0 : (int)pid; h < NKV; h += blk ? 1 : 4) {
+                } else for (int h = blk ? 0 : sub; h < NKV; h += blk ? 1 : cw) {
                     for (int mi = 0; mi < m; ++mi) {
                         const int i = i0 + mi;
                         float * kv = g_k4[si] + (size_t)mi * (NKV * HD) + h * HD;
@@ -474,23 +485,48 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             if (nblk == 4) blk = 0;
             if (nblk >= 2 && nblk <= 4) col2 = 1;
         }
+        // wave 90: blocks left after the full 8-worker waves run with a column
+        // split so the idle workers help (rem 1: cw4 one stream, rem 2: cw4 both
+        // streams, rem 4: cw2 two blocks per stream).  Full waves stay in block
+        // mode with the qf16 / fused FFN fast paths.
+        int tail_mode = 0, tail_b0 = 0;
+        if (g_blk < 0 && g_tail && st2 && !col2 && blk && nblk >= 9) {
+            const int rem = nblk & 7;
+            if (rem == 1) { tail_mode = 1; tail_b0 = nblk - 1; }
+            else if (rem == 2) { tail_mode = 2; tail_b0 = nblk - 2; }
+            else if (rem == 4) { tail_mode = 4; tail_b0 = nblk - 4; }
+        }
         const int nw = (blk && st2) ? 8 : 4;
         auto fa = st->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh, g_kh, g_vh,
-                             n, npad, l, 0, nw, blk, 0, col2);
+                             n, npad, l, 0, nw, blk, 0, col2, tail_mode, tail_b0);
         if (blk && st2) {
             auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh, g_kh,
-                                   g_vh, n, npad, l, 4, 8, 1, 0, 0);
+                                   g_vh, n, npad, l, 4, 8, 1, 0, 0, tail_mode, tail_b0);
             if (!fa2.valid()) fprintf(stderr, "ds7b_prefill: qkv stream2 launch not admitted\n");
             fa.sync();
             fa2.sync();
         } else if (col2) {
             auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh, g_kh,
-                                   g_vh, n, npad, l, 4, 4, 0, 1, 1);
+                                   g_vh, n, npad, l, 4, 4, 0, 1, 1, 0, 0);
             if (!fa2.valid()) fprintf(stderr, "prefill col2: qkv stream2 launch not admitted\n");
             fa.sync();
             fa2.sync();
         } else {
             fa.sync();
+        }
+        if (tail_mode) {
+            auto ft0 = st->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh, g_kh,
+                                  g_vh, n, npad, l, 0, 4, 0, 0, 0, tail_mode, tail_b0);
+            if (!ft0.valid()) fprintf(stderr, "wave90: qkv tail stream0 launch not admitted\n");
+            if (tail_mode == 2 || tail_mode == 4) {
+                auto ft1 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh,
+                                       g_kh, g_vh, n, npad, l, 4, 4, 0, 1, 0, tail_mode, tail_b0);
+                if (!ft1.valid()) fprintf(stderr, "wave90: qkv tail stream1 launch not admitted\n");
+                ft0.sync();
+                ft1.sync();
+            } else {
+                ft0.sync();
+            }
         }
         clock_gettime(CLOCK_MONOTONIC, &tq1);
         g_qkv_ms += (tq1.tv_sec - tq0.tv_sec) * 1e3 + (tq1.tv_nsec - tq0.tv_nsec) * 1e-6;
@@ -526,10 +562,15 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         clock_gettime(CLOCK_MONOTONIC, &tf0);
         auto ffn_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
                              float * xb, float * pa, int n, int l, int wbase, int nw, int blk,
-                             int sid, int col2, uint8_t * oa16) {
+                             int sid, int col2, int tail_mode, int tail_b0, uint8_t * oa16) {
             const uint32_t pid = ctx->program_id(0);
             const uint32_t wid = (uint32_t)wbase + pid;
-            const int si = blk ? (int)wid : sid;
+            const bool tail = tail_mode > 0;
+            const int cw = blk ? 1 : (tail ? (tail_mode == 4 ? 2 : 4) : 4);
+            const int grp = (int)pid / cw;
+            const int sub = (int)pid % cw;
+            const int si = blk ? (int)wid
+                               : ((tail && tail_mode == 4) ? (int)sid * 2 + grp : (int)sid);
             const size_t a_row16 = a_row * 16;
             uint8_t * qai = qa + (size_t)wid * a_row16;
             auto gemv_slice1 = [&](const void * w, const float * xs, float * y, int N, int K) {
@@ -541,8 +582,8 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                                                          (size_t)(n1 - n0), K / 32, N);
             };
             auto gemm16_slice = [&](const void * w, const uint8_t * a16, float * y, int N, int K) {
-                int per = blk ? N : (N + 3) / 4;
-                int n0 = blk ? 0 : (int)pid * per;
+                int per = blk ? N : (N + cw - 1) / cw;
+                int n0 = blk ? 0 : sub * per;
                 int n1 = std::min(N, n0 + per);
                 if (n0 >= n1) return;
                 const size_t g = (size_t)(K / 32) * 576;
@@ -550,8 +591,8 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 m16_gemm_x(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
             auto gemm16_slice16 = [&](const void * w, const uint8_t * a16, _Float16 * y, int N, int K) {
-                int per = blk ? N : (N + 3) / 4;
-                int n0 = blk ? 0 : (int)pid * per;
+                int per = blk ? N : (N + cw - 1) / cw;
+                int n0 = blk ? 0 : sub * per;
                 int n1 = std::min(N, n0 + per);
                 if (n0 >= n1) return;
                 const size_t g = (size_t)(K / 32) * 576;
@@ -559,9 +600,9 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 m16_gemm_x16(a16, b, y + n0, (size_t)(n1 - n0), K / 32, N, g_xor_on());
             };
             const bool of16 = blk && g_of16;
-            const int per_o = blk ? HID : (HID + 3) / 4, o0 = blk ? 0 : (int)pid * per_o;
+            const int per_o = blk ? HID : (HID + cw - 1) / cw, o0 = blk ? 0 : sub * per_o;
             const int o1 = blk ? HID : std::min((int)HID, o0 + per_o);
-            const int per_f = blk ? FF : (FF + 3) / 4, f0 = blk ? 0 : (int)pid * per_f;
+            const int per_f = blk ? FF : (FF + cw - 1) / cw, f0 = blk ? 0 : sub * per_f;
             const int f1 = blk ? FF : std::min((int)FF, f0 + per_f);
             const size_t ff_in_a16 = (size_t)(HID / 128) * 2304;
             const size_t ff_out_a16 = (size_t)(FF / 128) * 2304;
@@ -611,8 +652,12 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 ? ((sb82.size - res_tcm_bytes) & ~(size_t)63) : 0;
             const bool o_tcm_res = of16 && sb82.data && res_tcm_off >= ff_out_a16;
             float * tcm_c = o_tcm_res ? (float *)((uint8_t *)sb82.data + res_tcm_off) : nullptr;
-            for (int i0 = blk ? 16 * (int)wid : 16 * sid; i0 < n;
-                 i0 += (blk ? 16 * nw : (col2 ? 32 : 16))) {
+            const int ilim = (blk && tail) ? 16 * tail_b0 : n;
+            const int itail = tail ? (tail_mode == 4 ? tail_b0 + (int)sid * 2 + grp
+                                                      : tail_b0 + (int)sid) : 0;
+            const int istep = blk ? 16 * nw : (tail ? (1 << 20) : (col2 ? 32 : 16));
+            for (int i0 = blk ? 16 * (int)wid : (tail ? 16 * itail : 16 * sid); i0 < ilim;
+                 i0 += istep) {
                 const int m = std::min(16, n - i0);
                 if (oa16) {
                     uint8_t *a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
@@ -809,7 +854,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 if (wid == 0) g_fb[1] += t1 - t0;
                 if (!blk) ctx->sync();
             }
-            if (l == NL - 1 && !blk && (!col2 || (((n - 1) / 16) & 1) == sid)) {
+            if (l == NL - 1 && !blk && !tail && (!col2 || (((n - 1) / 16) & 1) == sid)) {
                 const float * xl = xb + (size_t)(n - 1) * HID;
                 rmsnorm(xl, a->nf, g_xn[wid], HID, 1e-6f);
                 spacemit_kernels::rvv::quantize_a_row_i8(32, g_xn[wid], HID, qai);
@@ -823,21 +868,38 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
             }
         };
-        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2, oa16p);
+        auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2,
+                             tail_mode, tail_b0, oa16p);
         if (blk && st2) {
-            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1, 0, 0, oa16p);
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1, 0, 0,
+                                   tail_mode, tail_b0, oa16p);
             if (!fc2.valid()) fprintf(stderr, "ds7b_prefill: ffn stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();
         } else if (col2) {
-            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 4, 0, 1, 1, oa16p);
+            auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 4, 0, 1, 1,
+                                   0, 0, oa16p);
             if (!fc2.valid()) fprintf(stderr, "prefill col2: ffn stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();
         } else {
             fc.sync();
         }
-        if (blk && l == NL - 1) {
+        if (tail_mode) {
+            auto ft0 = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l,
+                                  0, 4, 0, 0, 0, tail_mode, tail_b0, oa16p);
+            if (!ft0.valid()) fprintf(stderr, "wave90: ffn tail stream0 launch not admitted\n");
+            if (tail_mode == 2 || tail_mode == 4) {
+                auto ft1 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l,
+                                       4, 4, 0, 1, 0, tail_mode, tail_b0, oa16p);
+                if (!ft1.valid()) fprintf(stderr, "wave90: ffn tail stream1 launch not admitted\n");
+                ft0.sync();
+                ft1.sync();
+            } else {
+                ft0.sync();
+            }
+        }
+        if ((blk || tail_mode) && l == NL - 1) {
             auto fh = st->launch(
                 spert::Grid{4u},
                 [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row, float * xb, int n) {
@@ -876,6 +938,8 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
 extern "C" void ds7b_prefill_set_blk(int mode) { ds7::g_blk = mode < 0 ? -1 : (mode ? 1 : 0); }
 extern "C" void ds7b_prefill_set_col2(int m) { ds7::g_col2 = m ? 1 : 0; }
 extern "C" int ds7b_prefill_get_col2() { return ds7::g_col2; }
+extern "C" void ds7b_prefill_set_tail(int m) { ds7::g_tail = m ? 1 : 0; }
+extern "C" int ds7b_prefill_get_tail() { return ds7::g_tail; }
 extern "C" void ds7b_prefill_set_oa16(int m) { ds7::g_oa16 = m ? 1 : 0; }
 extern "C" int ds7b_prefill_get_oa16() { return ds7::g_oa16; }
 extern "C" void ds7b_prefill_set_attn_qs(int qs) { ds7::g_attn_qs = qs > 0 ? qs : -1; }

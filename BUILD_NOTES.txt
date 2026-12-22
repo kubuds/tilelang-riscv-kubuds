@@ -3777,3 +3777,48 @@ variant is the only lever left for the near-tie flips.
      Next wave: port the tail split to qwen_graph/ds1b/ds7b prefill
      (qwen06 N=445/N=130 verify lengths; DS qkv/ffn); attention kernel
      3.27 ms/layer unchanged; llama N=457 (r=5) still unbalanced.
+
+120. wave 90 (2026-12-22): prefill tail column-split for block-count remainder
+     waves in qwen_graph, ds1b and ds7b (same policy as dense wave 89).
+     Block round-robin over 16-token blocks runs whole 8-worker waves; with
+     nblk = 8k + r (r in {1,2,4}) the last wave ran r blocks on r workers.
+     riscv/qwen_graph.cpp (Qwen3-0.6B), riscv/ds1b_prefill.cpp and
+     riscv/ds7b_prefill.cpp now split the r remainder blocks by columns:
+     tail_mode 1 (r=1) 4-way column split on one 4-core stream, tail_mode 2
+     (r=2) 4-way split on both streams, tail_mode 4 (r=4) 2-way split with
+     two column pairs per stream (si = sid*2 + grp; each pair runs one block
+     so ctx->sync aligns; non-block head loops start at sub = pid % cw, not
+     pid, else the second pair misses heads 0..cw-1).  Full waves keep block
+     mode and the qf16 / fused FFN / TCM residual fast paths; tail blocks
+     take the existing non-block f32 column path (arithmetic of col2; vs
+     block mode the difference is the known f16 GEMM rounding / silu
+     arithmetic class of waves 58/80).  Knobs qwen_prefill_set_tail /
+     ds1b_prefill_set_tail / ds7b_prefill_set_tail and TL_PREFILL_TAIL
+     default 1; r=0/3/5/6/7 unchanged.  In-kernel lm_head is suppressed for
+     tail launches; the separate 4-worker lm_head launch runs after them.
+     Correctness (pre-w90 vs w90, logits npy + greedy 16 ids): qwen06
+     N=8/16/128/256/512/1024 BITWISE_EQUAL; N=130/408/445 maxdiff
+     0.37/0.34/0.42 (rel 1.6/1.5/1.8e-2), greedy ids equal (N=256 old-vs-new
+     path flips a pre-existing near-tie, identical on the pre-w90 lib);
+     ds1b N=128/256/512/1024 BITWISE_EQUAL, N=130/445/408 maxdiff
+     0.27/0.33/0.33, ids equal; ds7b N=128/1024 BITWISE_EQUAL, N=130/445/408
+     maxdiff 0.28/0.30/0.68, ids equal; TL_PREFILL_TAIL=0 restores bitwise
+     equality on tail lengths (qwen06/ds1b tested).
+     Timing (warm, independent processes alternating, load 3.0-6.2):
+     qwen06 N=130 115.7 -> 86.8 ms (-25.0 pct), N=408 241.7 -> 219.2
+     (-9.3 pct), N=445 243.0 -> 231.4 (-4.8 pct), N=1024 528.3 -> 528.0
+     neutral (4 proc/arm); ds1b N=130 297.9 -> 207.7 (-30.3 pct), N=408
+     606.8 -> 546.9 (-9.9 pct), N=445 610.5 -> 566.1 (-7.3 pct), N=1024
+     1236.8 -> 1236.4 neutral (3 proc/arm); ds7b N=130 1369.8 -> 907.3
+     (-33.8 pct), N=408 2881.6 -> 2527.0 (-12.3 pct), N=445 2937.3 ->
+     2560.6 (-12.8 pct), N=128 control 1580.3 -> 1555.6 noise (rem 0,
+     bitwise; 3 proc/arm).  Regression cpu 9 files 88 passed, llvm 5 files
+     18 passed.  Installed libime2bridge.so <- w90
+     be0ac3319ff8f0b9d6677648b07c6652 (rollback .pre-w90.so = w88
+     469fa07a1245eeb6adaf01011bc67f4d); libds7b.so <- w90
+     ecda265e9ce69fa469885b1e33ad2d69 (rollback
+     a9e40e0c9cf489aabfb5b6abb8b8c32b); libdense.so unchanged (w89).
+     Harness /work/mahiru/tl-campaign/work/w90/, scripts/logs in /tmp/w90/.
+     Next wave: attention kernel 3.27 ms/layer is the largest non-GEMM
+     bucket; llama N=457 (r=5) tail still unbalanced; DS-7B qkv 441 ms
+     bandwidth-bound.
