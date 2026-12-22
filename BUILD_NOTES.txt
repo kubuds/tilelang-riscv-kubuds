@@ -3869,3 +3869,47 @@ variant is the only lever left for the near-tie flips.
      exp math ~0.45, epilogue ~0.45, vmadot 1.5-1.6 (issue floor);
      qwen06 attention 93.5 ms of 525; DS-7B qkv 436 ms bandwidth-bound;
      llama N=457 (r=5) tail neutral by the non-block penalty math.
+
+122. wave 92 (2026-12-22): X100 host IME1 4x4x8 Q4_0 GEMM feasibility probe
+     (no engine change).  Background: prefill GEMMs run only on the 8 A100
+     cores through spert; the 8 X100 cores sit idle during prefill.  Wave
+     53 flagged host-X100 heterogeneous sharing as a possible 5-15 pct.
+     bench/w92_x100_ime_probe.cpp calls the vendor
+     spacemit_kernels::ime1::gemm_kernel_i8i4 (4-row M4 kernel from
+     libggml-spacemit.so) from normal X100 host threads (no spert, no TCM)
+     on a synthetic Q4_0 block_q4_0x16 weight layout; A is quantized by
+     ime1::quantize_a_4row_i8 (int8, per-row per-32-K scale).
+     Findings:
+     - X100 vmadot peak (existing microbench): 874.6 Minstr/s/core = 112
+       GMAC/s = 224 GFLOPS int8.  The vendor M4 Q4 kernel reaches 64
+       GFLOPS/core single thread = 29 pct of MAC peak (8 vmadot per ~30-40
+       nibble-split/address instructions in SQ4BIT_KERNEL_COMP_4x16x16).
+     - 8 X100 threads small B (1.8-3.5 MB): 440-503 GFLOPS total (sustain
+       503.5 GFLOPS at N=1024 K=3072; bench iters=50 440-467).  7 pinned
+       threads (CPUs 0-6): 431-448 GFLOPS on 1.8-7 MB; 7 threads on 18.9 MB
+       B (DDR streaming): 350 GFLOPS (50/core).  Correctness vs f32 ref
+       rel 6.5e-3 (expected int8 A quantization).
+     - Coexistence with the A100 spert engine: attention kernel (tm_v91
+       N=1024 a16=1) solo 3.14-3.17 ms/layer; with 7 X100 threads pinned
+       0-6 (7 MB B, 405-414 GFLOPS): 3.27-3.41 ms/layer (+3-8 pct);
+       qwen06 prefill N=1024 525.4 -> 546.2 ms (+4.0 pct).  All 8 X100
+       cores at nice 0 starves the spert host thread (attention mean
+       20.7-21.2 ms/layer, min 3.25-3.30); nice 15 + 8 threads gives mean
+       3.97 ms/layer.
+     - Verdict: X100 host helpers add ~400 GFLOPS = ~16 pct of the A100
+       m16 engine throughput (2.4-2.5 TFLOPS) at ~4 pct interference when
+       one X100 core stays free; net ~10 pct potential only on compute-
+       bound prefill (qwen06 ~30 GB/s, qwen17), zero on DRAM-bound
+       DS-1.5B/DS-7B/dense qwen4/qwen8/llama (~35-40 GB/s).  It needs a
+       separate X100 block-pipeline port (X100 A/B weight layouts plus
+       VLEN=256 versions of norm/head/silu) and is a multi-wave project;
+       a leaner custom X100 4x4x8 Q4 kernel (vendor M4 is at 29 pct of MAC
+       peak) is the prerequisite to make it pay.
+     No libraries changed; standalone probe only.  Regression (TL_PRELOAD=1
+     via tlrun, per file): cpu 9 files 88 passed, llvm 5 files 18 passed.
+     Harness /work/mahiru/tl-campaign/work/w92/ with source, probe.log,
+     conc.log.
+     Next wave options: (a) custom leaner X100 Q4 M4 kernel probe targeting
+     100+ GFLOPS/core; (b) attention kernel micro (wave 91: 3.14-3.19
+     ms/layer; exp ~0.45, epilogue ~0.45, vmadot 1.5-1.6); (c) DS-7B qkv
+     436 ms at the DDR wall.
