@@ -2516,7 +2516,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         int qkvx = 0;
         if (x100x > 0) {
             if (!x100ffn::ready() &&
-                x100ffn::build_weights(a.wq, a.wk, a.wv, a.wo, a.wg, a.wu, a.wd) != 0) {
+                x100ffn::build_weights(a.wq, a.wk, a.wv, a.wo, a.wg, a.wu, a.wd, HID, NH, NKV, FF, NL) != 0) {
                 fprintf(stderr, "wave96: x100 weight build failed, A100 only\n");
                 x100x = 0;
             } else if (blk && !col2 && direct_kv && g_attn_mode == 1 &&

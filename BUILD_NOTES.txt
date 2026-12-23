@@ -4203,3 +4203,71 @@ variant is the only lever left for the near-tie flips.
        6224838e785c374dc7d9775d7a0fbf5f (backup .pre-w98.so = w97
        3e18bef9fc71f94f63e3f4ec14b6f2aa); installed smoke N=1024 490.9 ms.
        Harness /work/mahiru/tl-campaign/work/w98/.
+
+129. wave 99 (2026-12-24): X100 host helper generalized to the five dense
+     prefill models (Qwen3-1.7B/4B/8B, Qwen2.5-3B, Llama-3.2-3B).
+     - riscv/x100_ffn.h: dims are runtime (build_weights(..., hid, nh, nkv,
+       ff, nl); defaults = Qwen3-0.6B), 7-matrix layout and A8/Y strides are
+       derived per model, all symbols are internal linkage (static) so
+       libime2bridge.so and libdense.so keep separate copies in one process;
+       qkv job can write the g_kh/g_vh copies the dense attention consumes
+       (pkh/pvh args on start_qkv, qwen passes nullptr); build_weights
+       rebuilds when dims/weights change and exposes int8_bytes() for a cap.
+     - riscv/dense_prefill.cpp: includes x100_ffn.h; TL_PREFILL_X100 (-1
+       auto default, 0 off, >0 forced), TL_PREFILL_X100_QKV (default 1,
+       only qk-norm models), TL_PREFILL_X100_CAPMB (default 4600 MB int8
+       blob cap, 0 unlimited).  The qkv/ffn kernels take x100_lim; tail_of
+       runs on the A100 remaining ranges; attention sets owrite for the
+       X100 blocks; wait before attention and before lm_head.  X100 qkv
+       writes pqh/KC16/VC16 plus the g_kh/g_vh copies for its blocks.
+       New externs dense_prefill_set/get_x100[_qkv|_stages] and capmb.
+     - Auto cost model (validated on all five models): A100 FFN wave
+       0.264 + 0.1046*Mff ms and qkv wave 0.111 + 0.1095*Mq ms (M = million
+       weights/layer); X100 FFN job(x) = Mff*1.016/14.8 (first-block DDR)
+       + x*0.075*Mff (compute) + (x-1)*thrash, thrash = sum of matrices
+       whose 7-worker panel set exceeds 4 MB L2 at 15 GB/s; qkv XF 14.8,
+       compute 0.058*Mq, same thrash; tail extras tf1=0.25A+0.6,
+       tf4=0.6A+0.2; contention 0.3*int8 bytes at 20 GB/s; gain threshold
+       0.35 ms/layer.  A first naive linear-in-M model picked x=5 on
+       qwen4/qwen25/llama and was slower (qwen4 1764->2111 ms +19.7 pct,
+       llama 1352->1689 +25 pct, qwen25 neutral); the panel-thrash term
+       rejects x>1 there and picks x=1 (tail removal) instead.
+     - Measured (K3, warm, independent processes; load 2.5-7; qwen17
+       N=445/512/1024 x=4/4/8; phase totals qkv/attn/ffn ms):
+       qwen17 445 607.3 -> 547.7 (-9.8 pct; 107.2/26.0/474.6 -> 96.0/28.0/
+       424.4), 512 663.3 -> 649.6 (-2.1; 115.7/31.7/516.0 -> 114.0/31.6/
+       504.1), 1024 1345.1 -> 1269.5 (-5.6; 228.6/91.7/1024.9 -> 210.1/
+       95.0/965.8); greedy 16 ids identical at all three N.
+       qwen4 N=521 auto x=1: 1761.9 -> 1682.8 (-4.5), en_mixed 1760.6 ->
+       1670.2 (-5.1), zh_mix 1762.2 -> 1684.1 (-4.4), ids 16/16 all,
+       logits maxdiff 0.34-0.77 rel 2.1-3.9e-2.
+       qwen25_3b N=521 auto x=1 (FFN only, bias model): 1342.3 -> 1275.5
+       (-5.0), 1340.2 -> 1275.6 (-4.8), 1342.5 -> 1275.1 (-5.0), ids 16/16
+       all, maxdiff 0.33-0.42 rel 2.0-3.6e-2.
+       llama3b N=521 auto x=1: 1348.1 -> 1309.4 (-2.9), 1349.7 -> 1311.5
+       (-2.8), 1349.1 -> 1305.5 (-3.2), ids en_tail/en_mixed 16/16, zh_mix
+       14/16 (near tie, maxdiff 0.23-0.27 rel 2.3-3.1e-2).
+       qwen17 prompts en_tail/en_mixed/zh_mix N=1024: ids 16/16 all,
+       maxdiff 0.65-1.30 rel 4.8-7.6e-2; auto repeat and auto vs forced x=8
+       logits maxdiff 0.0.
+       qwen8 cap=0 experimental x=1 at N=521: 3199.4 -> 3038.2 (-5.0),
+       build 11.0 s, ids 16/16, but logits maxdiff 16.75 rel 5.4e-1: default
+       4600 MB cap keeps qwen8 on A100 (message once); needs precision work.
+       Negative: qwen17 x=12 1375.8 -> 1415.1, x=16 1715.8; qwen4 x=5
+       1764.0 -> 2111.1; llama x=5 1349 -> 1689 - auto rejects all.
+       Build (one-time per process, 4 threads): qwen17 2.24 s / 1.43 GB,
+       qwen4 5.76 s / 3.69 GB, qwen25 4.40 s / 2.82 GB, llama 4.49 s /
+       2.86 GB, qwen8 10.98 s / 7.06 GB.  Cap test CAPMB=3000 on qwen4:
+       message + x=0, logits bitwise the same.
+     - Regression: w99 vs w98 libime2bridge qwen06 N=1024 auto min 490.7
+       vs 491.4 ms, logits maxdiff 0.0 (bitwise), ids identical; dense x=0
+       w99c vs installed w95 logits bitwise equal at N=128 and N=1024
+       (1354.4 vs 1354.1 ms).  pytest (TL_PRELOAD=1 via tlrun, per file):
+       cpu 9 files 88 passed, llvm 5 files 18 passed.
+     - Install: libime2bridge.so <- w99 46d5381a27a3ec639ab9ec608c14daea
+       (backup .pre-w99.so = w98 6224838e785c374dc7d9775d7a0fbf5f),
+       libdense.so <- w99c 40c7d5c0044936e2f1c07c9eb873f149 (backup
+       .pre-w99.so = w95 af6819516150d3857fd6142d7adb4551); installed smoke
+       qwen17 N=1024 auto x=8 ids 16/16, qwen06 494.1 ms ids identical.
+       Harness /work/mahiru/tl-campaign/work/w99/ (w99_dense.py,
+       w99_peval.py); NUC copy ~/work/tilelang-w99/k3record/w99/.
