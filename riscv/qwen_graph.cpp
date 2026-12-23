@@ -2048,6 +2048,7 @@ static int     g_silu3 = 1;          // wave 78: silu exp2 v78 path (TL_PREFILL_
 static int     g_ffnfuse = 1;       // wave 82: fused gate/up GEMM -> silu -> A16 in TCM (block mode, bitwise)
 static int     g_oa16 = 1;           // wave 53: attention epilogue writes A16 for o_proj (bitwise)
 static int     g_x100 = -1;          // wave 95: X100 host FFN helper blocks per layer (0 off by env, <0 auto)
+static int     g_x100_qkv = 1;       // wave 96: X100 qkv GEMM offload for the same last x blocks (0 disables)
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
 static double  g_qkv_ms = 0.0;
@@ -2158,6 +2159,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     }
     if (const char * e = getenv("TL_PREFILL_X100")) {
         g_x100 = atoi(e);
+    }
+    if (const char * e = getenv("TL_PREFILL_X100_QKV")) {
+        g_x100_qkv = atoi(e) ? 1 : 0;
     }
     m16_init_consts();
     struct timespec tt0;
@@ -2275,7 +2279,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                              float * xb, float * pq, _Float16 * pqh, _Float16 * pkh, _Float16 * pvh,
                              int n, int npad, int l, int need_pq, int direct_kv,
                              int wbase, int nw, int blk, int sid, int col2,
-                             int tail_mode, int tail_b0) {
+                             int tail_mode, int tail_b0, int x100_lim) {
             const uint32_t pid = ctx->program_id(0);
             const uint32_t wid = (uint32_t)wbase + pid;
             const bool tail = tail_mode > 0;
@@ -2304,7 +2308,8 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 m16_gemm_x16(a16, b, dst, HD, K / 32, HD, g_xor_on());
             };
             const int qf16 = (blk && direct_kv) ? 1 : 0;
-            const int ilim = (blk && tail) ? 16 * tail_b0 : n;
+            const int ilim = (blk && x100_lim > 0) ? 16 * x100_lim
+                             : ((blk && tail) ? 16 * tail_b0 : n);
             const int itail = tail ? (tail_mode == 4 ? tail_b0 + (int)sid * 2 + grp
                                                       : tail_b0 + (int)sid) : 0;
             const int istep = blk ? 16 * nw : (tail ? (1 << 20) : (col2 ? 32 : 16));
@@ -2435,15 +2440,19 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         // the A100 block round-robin and run their complete FFN sublayer
         // (o_proj+residual, ffn rmsnorm, gate+up+silu, down+residual) on the
         // otherwise idle X100 host cores. Auto (g_x100<0) picks x minimising
-        // max(A100 waves*A, x*X) with measured per-block constants (A100 1.36 ms,
-        // X100 ~0.68 ms) and needs >= 0.30 ms per layer gain. Off by default.
+        // max(A100 waves*A, XF + x*XP) and needs >= 0.80 ms per layer gain.
+        // wave 96: constants re-measured in a clean window (A100 1.40 ms/wave,
+        // X100 BK=256 FFN job 0.15 + 0.84*x ms/layer; wave-95 values were taken
+        // under FlagGems load and overestimated X100 by ~35 pct).  The updated
+        // model now also enables x=8 at nblk=48/56 (N=768/896) where it removes
+        // one A100 wave, not just at nblk>=64.
         int x100x = 0;
         if (st2 && blk && !col2 && g_x100 != 0 && g_cap_layer < 0 && g_nw != 4) {
             if (g_x100 > 0) {
                 x100x = std::min((int)g_x100, (int)nblk - 1);
             } else {
-                const double A = 1.36;               // A100 ms per 8-block wave
-                const double XF = 0.30, XP = 1.20;   // X100 job fixed + per block (measured)
+                const double A = 1.40;               // A100 ms per 8-block wave
+                const double XF = 0.15, XP = 0.84;   // X100 job fixed + per block (clean window, BK=256)
                 const double base = (double)((nblk + 7) / 8) * A;
                 double best = 1e30;
                 int bx = 0;
@@ -2460,6 +2469,25 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             if (g_x100 < 0 && (nblk & 7) != 0) x100x = 0;
             if (x100x > 24) x100x = 24;   // x100ffn::XMAX scratch block slots
         }
+        // wave 96: build the X100 int8 weights (7 matrices) once; when the
+        // default direct-KV attn path is active the same last x100x blocks also
+        // run their q/k/v GEMMs on X100 during the qkv phase (head stage stays
+        // on A100: qkv_head_x100 kernel below reads the fp32 staging buffers).
+        int qkvx = 0;
+        if (x100x > 0) {
+            if (!x100ffn::ready() &&
+                x100ffn::build_weights(a.wq, a.wk, a.wv, a.wo, a.wg, a.wu, a.wd) != 0) {
+                fprintf(stderr, "wave96: x100 weight build failed, A100 only\n");
+                x100x = 0;
+            } else if (blk && !col2 && direct_kv && g_attn_mode == 1 &&
+                       g_cap_layer < 0 && !need_pq && g_x100_qkv) {
+                qkvx = x100x;
+            }
+        }
+        const int qlim = qkvx > 0 ? nblk - x100x : 0;
+        if (qkvx > 0) x100ffn::start_qkv(l, xb, a.an[l], nblk - x100x, nblk, n,
+                                         a.qn[l], a.kn[l], a.cosT, a.sinT,
+                                         g_qh, a.KC16, a.VC16, 16 * (nblk - x100x), npad, a.maxT);
         // wave 90: blocks left after the full 8-worker waves run with a column
         // split so the idle workers help (rem 1: cw4 one stream, rem 2: cw4 both
         // streams, rem 4: cw2 two blocks per stream).  Full waves stay in block
@@ -2474,18 +2502,18 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         const int nw = (blk && st2 && g_nw != 4) ? 8 : 4;
         auto fa = st->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq, g_qh, g_kh, g_vh,
                              n, npad, l, need_pq, direct_kv, 0, nw, blk, 0, col2,
-                             tail_mode, tail_b0);
+                             tail_mode, tail_b0, qlim);
         if (blk && st2 && nw == 8) {
             auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq, g_qh,
                                    g_kh, g_vh, n, npad, l, need_pq, direct_kv, 4, 8, 1, 0, 0,
-                                   tail_mode, tail_b0);
+                                   tail_mode, tail_b0, qlim);
             if (!fa2.valid()) fprintf(stderr, "wave19: qkv stream2 launch not admitted\n");
             fa.sync();
             fa2.sync();
         } else if (col2) {
             auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq, g_qh,
                                    g_kh, g_vh, n, npad, l, need_pq, direct_kv, 4, 4, 0, 1, 1,
-                                   0, 0);
+                                   0, 0, qlim);
             if (!fa2.valid()) fprintf(stderr, "wave52: qkv col2 stream2 launch not admitted\n");
             fa.sync();
             fa2.sync();
@@ -2495,12 +2523,12 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         if (tail_mode) {
             auto ft0 = st->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq, g_qh,
                                   g_kh, g_vh, n, npad, l, need_pq, direct_kv, 0, 4, 0, 0, 0,
-                                  tail_mode, tail_b0);
+                                  tail_mode, tail_b0, qlim);
             if (!ft0.valid()) fprintf(stderr, "wave90: qkv tail stream0 launch not admitted\n");
             if (tail_mode == 2 || tail_mode == 4) {
                 auto ft1 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq,
                                        g_qh, g_kh, g_vh, n, npad, l, need_pq, direct_kv, 4, 4,
-                                       0, 1, 0, tail_mode, tail_b0);
+                                       0, 1, 0, tail_mode, tail_b0, qlim);
                 if (!ft1.valid()) fprintf(stderr, "wave90: qkv tail stream1 launch not admitted\n");
                 ft0.sync();
                 ft1.sync();
@@ -2508,6 +2536,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 ft0.sync();
             }
         }
+        if (qkvx > 0) x100ffn::wait();   // X100 wrote pqh / KC16 / VC16 for its blocks
         clock_gettime(CLOCK_MONOTONIC, &tq1);
         g_qkv_ms += (tq1.tv_sec - tq0.tv_sec) * 1e3 + (tq1.tv_nsec - tq0.tv_nsec) * 1e-6;
 
@@ -2800,15 +2829,11 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             }
         };
         int x100_lim = 0;
-        if (x100x > 0) {
-            if (!x100ffn::ready() &&
-                x100ffn::build_weights(a.wo, a.wg, a.wu, a.wd) != 0) {
-                fprintf(stderr, "wave95: x100 weight build failed, A100 only\n");
-                x100x = 0;
-            } else {
-                x100_lim = nblk - x100x;
-                x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n);
-            }
+        if (x100x > 0 && x100ffn::ready()) {
+            x100_lim = nblk - x100x;
+            x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n);
+        } else if (x100x > 0) {
+            x100x = 0;
         }
         auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2,
                              tail_mode, tail_b0, oa16p, x100_lim);
@@ -2956,6 +2981,13 @@ extern "C" void qwen_prefill_get_x100(double * out) {
     out[2] = (double)x100ffn::blocks();
 }
 extern "C" void qwen_prefill_get_x100_stages(double * out) { x100ffn::stage_ms(out); }
+// wave 96: X100 qkv offload knob + stats: out[0]=busy ms, out[1]=blocks,
+// out[2..5]=stages norm+quant / Q gemm / K gemm / V gemm (ms, summed).
+extern "C" void qwen_prefill_set_x100_qkv(int v) { qg::g_x100_qkv = v ? 1 : 0; }
+extern "C" int qwen_prefill_get_x100_qkv_cfg() { return qg::g_x100_qkv; }
+extern "C" void qwen_prefill_get_x100_qkv(double * out) {
+    if (out) x100ffn::qkv_stats(out);
+}
 
 extern "C" void qwen_prefill_get_phases(double * qkv_ms, double * ffn_ms) {
     if (qkv_ms) *qkv_ms = qg::g_qkv_ms;

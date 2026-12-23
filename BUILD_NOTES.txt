@@ -4048,3 +4048,61 @@ variant is the only lever left for the near-tie flips.
        Build: g++ -O3 -fopenmp -ffast-math -fPIC -shared -pthread same MARCH/
        INC/OBJ/LIBS + riscv/prefill_attn_smt.cpp.  Harness /work/mahiru/
        tl-campaign/work/w95/ (NUC copy ~/work/tilelang-w95/).
+
+126. wave 96 (2026-12-23): X100 helper BK=256 block scales + qkv GEMM/head
+     offload (Qwen3-0.6B prefill; default auto, qkv knob TL_PREFILL_X100_QKV)
+     Follows wave 95 (X100 host int8 FFN helper).
+     - riscv/x100_ffn.h: BK=128 -> 256 for the per-(row,col,BK) int8 scale
+       blocks (X100_BK macro, KB32 generalized in build_B8_q4; a8_set_row and
+       team_gemm_multi were already BK-parameterized).  Solo 7-thread probe
+       (xb=8, 50 iters, clean window): gate 3072x1024 882.8 -> 980.7 GFLOPS
+       (+11.1%), o_proj 1024x2048 767.4 -> 907.9 (+18.3%), down 1024x3072
+       474.1 -> 480.5 (+1.3%, P=1 B-stream bound).  Int8 weight buffer 333 ->
+       330 MB, build 556 -> 725 ms (now 7 matrices incl q/k/v).
+       Rejected: 16-row m16n8 kernel to halve B loads (needs 16 int32 acc +
+       16 f32 running-sum vector registers > 32; spilling f32 sums costs
+       32 vle/vse per BK block vs 16 B loads saved).
+     - riscv/x100_ffn.h + riscv/qwen_graph.cpp: qkv offload for the same last
+       x blocks.  X100 job kind 1: attn_norm rmsnorm + a8 quant rows, Q/K/V
+       int8 GEMMs into g_Y0 / g_Y1 / g_Y1+VOFF fp32 staging, then the q/k head
+       stage (qk_head_x, X100 VLEN-agnostic port of qg::qk_head_2pass:
+       rmsnorm + rope + f16) and V f16 copy straight into pqh / KC16 / VC16.
+       A100 qkv kernel skips those blocks (ilim = 16*(nblk-x)); wait before
+       attention.  Gated on the default direct-KV path (blk, attn_mode 1,
+       direct_kv, no capture/need_pq); default on when x100x > 0; setters
+       qwen_prefill_set_x100_qkv/get_x100_qkv_cfg/get_x100_qkv (busy, blocks,
+       stages norm/Q/K/V).  An A100 head-only kernel version was measured
+       first: qkv 123.2 -> 118.7 ms only (~5 ms lost to the extra head pass +
+       2 launches/layer); moving the head stage to X100 took qkv to 114 ms.
+     - Auto model constants re-measured in the clean post-FlagGems window:
+       A=1.40 ms/wave, XF=0.15, XP=0.84 (wave-95's 1.36/0.30/1.20 were taken
+       under FlagGems load where X100 stages read 0.92-1.20 ms/block vs
+       0.83-0.85 clean).  Gain threshold stays 0.80 ms/layer; auto still
+       requires nblk%8==0.  New: x=8 is selected at nblk=48/56 (N=768/896) as
+       well as >= 64, removing one A100 wave; N<=512 and non-multiples of 8
+       keep the x=0 bitwise path.
+     - Measured (K3, clean window 16:38-16:49, warm, 4-5 reps/process, medians,
+       independent processes, load 2.6-4.1): N=1024 en_tail w95 502.3/501.8 ->
+       w96d 494.7/493.3 ms (-8.0 ms, -1.6%); en_mixed 502.7 -> 495.3; zh_mix
+       501.9 -> 495.0; qkv phase 123.2 -> 114.1 ms (gemm 95.2 -> 86.8; X100
+       qkv job 2.24 ms/layer vs A100 7 waves ~4.1; head stage 0.037 ms/block
+       on X100), attn 96.2 -> 96.1, ffn 282.8 -> 283.6 (A100 7-wave bound).
+       N=896 (nblk=56, new auto x=8) 449.4 -> 421.2 ms (-28.2, -6.3%); N=768
+       (nblk=48) 379.8 -> 352.8 (-27.0, -7.1%).  x100 FFN stages/block clean
+       (BK=256): Aquant 0.033, o_proj 0.108, norm 0.025, gate+up 0.292, silu
+       0.046, qmid 0.036, down 0.282, res 0.010, sum 0.833 (busy 6.78 ms/layer
+       for 8 blocks).
+     - Correctness (w96d vs w95, logits npy + greedy 16 ids): N=1024 en_tail
+       maxdiff 0.743 rel 4.73e-2, en_mixed 0.504 / 4.16e-2, zh_mix 0.821 /
+       2.99e-2, ids 16/16 identical on all three; N=896 0.876 / 6.74e-2 and
+       N=768 0.550 / 2.71e-2 ids 16/16 identical.  N=128/445/130 logits
+       bitwise equal (auto x=0).  Repeat runs bitwise (w96d1 vs w96d1r);
+       w96d == w96c (head-kernel vs X100-head builds, bitwise).
+     - Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+       llvm 5 files 18 passed.
+     - Install: libime2bridge.so <- w96d 96fcfcb7e9b28d3f89c2b2149683db5e
+       (backup .pre-w96.so = w95 8e193c53f0c520b08c0254a428f07a8d);
+       libds7b.so / libdense.so unchanged (x100_ffn.h is included only by
+       qwen_graph.cpp).  Build: g++ -O3 -fopenmp -ffast-math -fPIC -shared
+       -pthread same MARCH/INC/OBJ/LIBS + riscv/prefill_attn_smt.cpp.
+       Harness /work/mahiru/tl-campaign/work/w96/ (NUC copy ~/work/tilelang-w96/).

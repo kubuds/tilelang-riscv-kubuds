@@ -6,7 +6,7 @@
 // layer and run their complete FFN sublayer (o_proj GEMM + residual, ffn
 // rmsnorm + quantize, gate/up GEMM + silu + quantize, down GEMM + residual).
 // Weights are the engine's repacked Q4_0 prefill blobs requantized to int8 with
-// one f32 scale per (row, BK=128 k-block) and one per (col, BK-block); inputs
+// one f32 scale per (row, BK k-block; wave 96 BK=256, wave 95 BK=128) and one per (col, BK-block); inputs
 // are quantized the same way per (row, BK-block).  The int8 GEMM itself is the
 // wave-94 X100 micro-kernel (bench/w94_x100_block8.cpp), 8x8 tiles, 4x4x8
 // vmadot, int32 over BK then f32 scale accumulate.
@@ -16,9 +16,12 @@
 // blocks so the B tile stays in L1/L2 instead of re-reading 12 MB of weights
 // from DDR per block (wave-94 note: big-M reuse is mandatory).
 //
+// wave 96 adds a qkv job (kind 1): attn_norm+quant rows then int8 Q/K/V GEMMs
+// into g_Y0/g_Y1 fp32 staging; the A100 head-only kernel finishes qk-norm/rope.
+//
 // All functions here run on X100 host threads; the A100 spert kernels never
 // call this code.  The block's FFN is numerically NOT bitwise with the A100
-// m16 path (int8 requantized weights + BK-128 activation scales; wave-94
+// m16 path (int8 requantized weights + BK activation scales; wave-94
 // numpy simulation: full-model logits rel ~4-6e-2 for BK=128, 48/48 greedy ids
 // equal; this integration only moves FFN sublayer blocks).  Off by default,
 // enabled with TL_PREFILL_X100=<blocks per layer> (0 = off, <0 = auto).
@@ -38,8 +41,12 @@
 namespace x100ffn {
 
 enum { NL = 28, HID = 1024, NH = 16, HD = 128, FF = 3072 };
-enum { NW = 7, BK = 128, K16B = BK / 16, BLK_BYTES = K16B * 128 + 32 };
+#ifndef X100_BK
+#define X100_BK 256   // wave 96: BK=256 halves the per-block scale phase (wave 94 probe 1.11-1.14x)
+#endif
+enum { NW = 7, BK = X100_BK, K16B = BK / 16, KB32 = BK / 32, BLK_BYTES = K16B * 128 + 32 };
 enum { XMAX = 24, A8STRIDE = 2 * (FF / BK) * BLK_BYTES, YSTRIDE = 16 * FF };
+enum { NKV = 8, QW = NH * HD, KW = NKV * HD, VOFF = 16 * NKV * HD };
 
 static inline double now_ms() {
     struct timespec t;
@@ -190,8 +197,8 @@ static void build_B8_q4(const void * q4, int N, int K, int8_t * out) {
                 const uint8_t * tbase = (const uint8_t *)q4 + (size_t)(n / 32) * src_tile;
                 const int row = n % 32, cg = j / 4, ii = j % 4;
                 float vals[BK];
-                for (int kk = 0; kk < 4; ++kk) {
-                    const int kb = blk * 4 + kk;
+                for (int kk = 0; kk < KB32; ++kk) {
+                    const int kb = blk * KB32 + kk;
                     const uint8_t * bp = tbase + (size_t)kb * 576;
                     _Float16 dh;
                     memcpy(&dh, bp + 2 * row, 2);
@@ -326,8 +333,9 @@ static void silu_mul_row(const float * g, const float * u, float * o, int n) {
 
 // ---- weight preparation ----------------------------------------------------
 struct Mat { int N, K; };
-static const Mat kMats[4] = {{HID, NH * HD}, {FF, HID}, {FF, HID}, {HID, FF}};
-static const int8_t * g_W[NL][4] = {{nullptr}};
+// wave 96: q/k/v GEMM matrices first (qkv phase offload), then the FFN four.
+static const Mat kMats[7] = {{QW, HID}, {KW, HID}, {KW, HID}, {HID, QW}, {FF, HID}, {FF, HID}, {HID, FF}};
+static const int8_t * g_W[NL][7] = {{nullptr}};
 static int8_t * g_wb = nullptr;
 static uint8_t * g_A8 = nullptr;
 static float * g_Y0 = nullptr, * g_Y1 = nullptr;
@@ -338,12 +346,13 @@ static int g_ready = 0;
 void ensure_pool();
 static void * worker_main(void * arg);
 
-int build_weights(const void * const * wo, const void * const * wg,
+int build_weights(const void * const * wq, const void * const * wk, const void * const * wv,
+                  const void * const * wo, const void * const * wg,
                   const void * const * wu, const void * const * wd) {
     if (g_ready) return 0;
     const double t0 = now_ms();
-    size_t moff[4], per_layer = 0;
-    for (int m = 0; m < 4; ++m) {
+    size_t moff[7], per_layer = 0;
+    for (int m = 0; m < 7; ++m) {
         moff[m] = per_layer;
         per_layer += (size_t)(kMats[m].N / 8) * (kMats[m].K / BK) * BLK_BYTES;
     }
@@ -351,9 +360,9 @@ int build_weights(const void * const * wo, const void * const * wg,
     if (!g_wb) return -1;
 #pragma omp parallel for schedule(static)
     for (int l = 0; l < NL; ++l) {
-        const void * p[4] = {wo[l], wg[l], wu[l], wd[l]};
+        const void * p[7] = {wq[l], wk[l], wv[l], wo[l], wg[l], wu[l], wd[l]};
         int8_t * base = g_wb + (size_t)l * per_layer;
-        for (int m = 0; m < 4; ++m) {
+        for (int m = 0; m < 7; ++m) {
             g_W[l][m] = base + moff[m];
             build_B8_q4(p[m], kMats[m].N, kMats[m].K, base + moff[m]);
         }
@@ -373,13 +382,79 @@ inline double build_ms() { return g_build_ms; }
 inline double busy_ms() { return g_busy_ms; }
 inline long blocks() { return g_blocks; }
 
+// wave 96: qkv offload helper -- rmsnorm one row (attn_norm) before a8 quant.
+static void rmsnorm_row_x(const float * __restrict x, const float * __restrict w,
+                          float * __restrict y, int n) {
+    float ss = 0.0f;
+    for (int i = 0; i < n; ++i) ss += x[i] * x[i];
+    const float r = 1.0f / sqrtf(ss / (float)n + 1e-6f);
+    for (int i = 0; i < n; ++i) y[i] = x[i] * r * w[i];
+}
+
+// wave 96: X100 port of the qg::qk_head_2pass / f32_to_f16_v arithmetic
+// (VLEN-agnostic while loops; on X100 e32m4 is 32 lanes so 128 elements take 4
+// chunks).  Same reduction order / weight+rope ops; output f16 head-major.
+static inline void qk_head_x(const float * __restrict x, const float * __restrict w,
+                             const float * __restrict cosT, const float * __restrict sinT,
+                             int pos, _Float16 * __restrict out16) {
+    const int half = HD / 2;
+    vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1((size_t)HD));
+    int i = 0;
+    while (i < HD) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(HD - i));
+        vfloat32m4_t v = __riscv_vle32_v_f32m4(x + i, vl);
+        red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, vl), red, vl);
+        i += (int)vl;
+    }
+    const float r = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)HD + 1e-6f);
+    const float * cs = cosT + (size_t)pos * half;
+    const float * sn = sinT + (size_t)pos * half;
+    int d = 0;
+    while (d < half) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(half - d));
+        vfloat32m4_t a = __riscv_vle32_v_f32m4(x + d, vl);
+        vfloat32m4_t b = __riscv_vle32_v_f32m4(x + half + d, vl);
+        vfloat32m4_t ya = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(a, r, vl),
+                                                 __riscv_vle32_v_f32m4(w + d, vl), vl);
+        vfloat32m4_t yb = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(b, r, vl),
+                                                 __riscv_vle32_v_f32m4(w + half + d, vl), vl);
+        vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs + d, vl);
+        vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn + d, vl);
+        vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(ya, cc, vl),
+                                                 __riscv_vfmul_vv_f32m4(yb, ss, vl), vl);
+        vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(ya, ss, vl),
+                                                 __riscv_vfmul_vv_f32m4(yb, cc, vl), vl);
+        vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vl);
+        vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vl);
+        __riscv_vse16_v_f16m2(out16 + d, oa16, vl);
+        __riscv_vse16_v_f16m2(out16 + half + d, ob16, vl);
+        d += (int)vl;
+    }
+}
+
+static inline void f32_to_f16_x(_Float16 * __restrict d, const float * __restrict s, int n) {
+    int i = 0;
+    while (i < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - i));
+        vfloat32m4_t v = __riscv_vle32_v_f32m4(s + i, vl);
+        vfloat16m2_t h = __riscv_vfncvt_f_f_w_f16m2(v, vl);
+        __riscv_vse16_v_f16m2(d + i, h, vl);
+        i += (int)vl;
+    }
+}
+
 // ---- job dispatch / team worker -------------------------------------------
 struct Job {
+    int kind;             // 0 = FFN sublayer, 1 = qkv + head stage (wave 96)
     int layer;
-    const float * pa;
-    const float * fn;
+    const float * pa;     // FFN: attention output; QKV: xb (post-attn-norm input)
+    const float * fn;     // FFN: ffn_norm; QKV: attn_norm
     float * xb;
     int b0, nblk, n;
+    // qkv job extras (wave 96): head stage outputs and rope tables
+    const float * qn, * kn, * cosT, * sinT;
+    _Float16 * pqh, * kc16, * vc16;
+    int i0b, npad, maxT;
 };
 static Job g_job;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -410,8 +485,8 @@ static void run_team(int tid, const Job & J) {
     }
     pthread_barrier_wait(&g_bar);
     XSTAGE(0);
-    // B. o_proj GEMM (N=HID, K=NH*HD)
-    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][0], HID, OK, g_Y0, tid, xb);
+    // B. o_proj GEMM (N=HID, K=NH*HD); wave 96 matrix indices 3..6
+    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][3], HID, OK, g_Y0, tid, xb);
     pthread_barrier_wait(&g_bar);
     XSTAGE(1);
     // C. residual add into xb + ffn rmsnorm + quantize (K=HID)
@@ -441,8 +516,8 @@ static void run_team(int tid, const Job & J) {
     pthread_barrier_wait(&g_bar);
     XSTAGE(2);
     // D. gate and up GEMMs (N=FF, K=HID)
-    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][1], FF, HID, g_Y0, tid, xb);
-    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][2], FF, HID, g_Y1, tid, xb);
+    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][4], FF, HID, g_Y0, tid, xb);
+    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][5], FF, HID, g_Y1, tid, xb);
     pthread_barrier_wait(&g_bar);
     XSTAGE(3);
     // E. silu(gate) * up -> Y0
@@ -465,7 +540,7 @@ static void run_team(int tid, const Job & J) {
     pthread_barrier_wait(&g_bar);
     XSTAGE(5);
     // G. down GEMM (N=HID, K=FF)
-    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][3], HID, FF, g_Y1, tid, xb);
+    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][6], HID, FF, g_Y1, tid, xb);
     pthread_barrier_wait(&g_bar);
     XSTAGE(6);
     // H. residual add into xb
@@ -485,6 +560,76 @@ static void run_team(int tid, const Job & J) {
 #undef XSTAGE
 }
 
+static double g_qbusy_ms = 0.0;
+static long g_qblocks = 0;
+static double g_qstage_ms[4] = {0.0};   // 0 norm+quant, 1 Q gemm, 2 K gemm, 3 V gemm
+
+// wave 96: X100 qkv job: attn_norm+quant rows, then Q/K/V int8 GEMMs into the
+// host fp32 staging buffers g_Y0 (q, N=QW), g_Y1 (k, N=KW) and g_Y1 + VOFF
+// (v, N=KW, block stride YSTRIDE).  The A100 head-only kernel then applies
+// qk-norm+rope and writes the f16 head-major homes.
+static void run_qkv(int tid, const Job & J) {
+    const int l = J.layer;
+    const int b0 = J.b0;
+    const int xb = J.nblk - J.b0;
+    const int n = J.n;
+    double st_t = now_ms();
+#define QSTAGE(k) do { if (tid == 0) { const double tn = now_ms(); g_qstage_ms[k] += tn - st_t; st_t = tn; } } while (0)
+    static __thread float hrow[HID];
+    for (int rbi = tid; rbi < xb * 16; rbi += NW) {
+        const int b = rbi >> 4, r = rbi & 15;
+        const int i0 = 16 * (b0 + b);
+        int m = n - i0;
+        if (m > 16) m = 16;
+        if (r < m) {
+            rmsnorm_row_x(J.pa + (size_t)(i0 + r) * HID, J.fn, hrow, HID);
+            a8_set_row(g_A8 + (size_t)b * A8STRIDE, HID, r, hrow, 1);
+        } else {
+            a8_set_row(g_A8 + (size_t)b * A8STRIDE, HID, r, nullptr, 0);
+        }
+    }
+    pthread_barrier_wait(&g_bar);
+    QSTAGE(0);
+    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][0], QW, HID, g_Y0, tid, xb);
+    QSTAGE(1);
+    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][1], KW, HID, g_Y1, tid, xb);
+    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][2], KW, HID, g_Y1 + VOFF, tid, xb);
+    pthread_barrier_wait(&g_bar);
+    QSTAGE(2);
+    const int nqt = xb * 16 * NH;
+    for (int t = tid; t < nqt; t += NW) {
+        const int h = t % NH, rr = t / NH, r = rr & 15, b = rr >> 4;
+        const int i0 = 16 * (b0 + b);
+        int m = n - i0;
+        if (m > 16) m = 16;
+        _Float16 * dst = J.pqh + ((size_t)h * J.npad + i0 + r) * HD;
+        if (r < m)
+            qk_head_x(g_Y0 + (size_t)b * YSTRIDE + (size_t)r * QW + h * HD,
+                      J.qn, J.cosT, J.sinT, i0 + r, dst);
+        else
+            memset(dst, 0, HD * sizeof(_Float16));
+    }
+    const int nkt = xb * 16 * NKV;
+    for (int t = tid; t < nkt; t += NW) {
+        const int h = t % NKV, rr = t / NKV, r = rr & 15, b = rr >> 4;
+        const int i0 = 16 * (b0 + b);
+        int m = n - i0;
+        if (m > 16) m = 16;
+        _Float16 * dk = J.kc16 + (((size_t)l * NKV + h) * J.maxT + i0 + r) * HD;
+        _Float16 * dv = J.vc16 + (((size_t)l * NKV + h) * J.maxT + i0 + r) * HD;
+        if (r < m) {
+            qk_head_x(g_Y1 + (size_t)b * YSTRIDE + (size_t)r * KW + h * HD,
+                      J.kn, J.cosT, J.sinT, i0 + r, dk);
+            f32_to_f16_x(dv, g_Y1 + (size_t)b * YSTRIDE + VOFF + (size_t)r * KW + h * HD, HD);
+        } else {
+            memset(dk, 0, HD * sizeof(_Float16));
+            memset(dv, 0, HD * sizeof(_Float16));
+        }
+    }
+    QSTAGE(3);
+#undef QSTAGE
+}
+
 static void * worker_main(void * arg) {
     const int tid = (int)(intptr_t)arg;
     cpu_set_t cs;
@@ -502,7 +647,7 @@ static void * worker_main(void * arg) {
         seen = g_gen;
         const Job J = g_job;
         pthread_mutex_unlock(&g_mu);
-        run_team(tid, J);
+        if (J.kind == 1) run_qkv(tid, J); else run_team(tid, J);
         pthread_mutex_lock(&g_mu);
         g_done++;
         if (g_done == NW) {
@@ -534,7 +679,22 @@ void start(int layer, const float * pa, const float * fn, float * xb,
         if (atoi(e)) b0 = nblk;   // debug: A100 skips the blocks, X100 does nothing
     }
     pthread_mutex_lock(&g_mu);
-    g_job = Job{layer, pa, fn, xb, b0, nblk, n};
+    g_job = Job{0, layer, pa, fn, xb, b0, nblk, n, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0};
+    g_done = 0;
+    g_job_t0 = now_ms();
+    g_gen++;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+}
+
+void start_qkv(int layer, const float * xb, const float * an, int b0, int nblk, int n,
+               const float * qn, const float * kn, const float * cosT, const float * sinT,
+               _Float16 * pqh, _Float16 * kc16, _Float16 * vc16, int i0b, int npad, int maxT) {
+    if (!g_ready) return;
+    if (nblk - b0 > XMAX) return;
+    pthread_mutex_lock(&g_mu);
+    g_job = Job{1, layer, xb, an, nullptr, b0, nblk, n,
+                qn, kn, cosT, sinT, pqh, kc16, vc16, i0b, npad, maxT};
     g_done = 0;
     g_job_t0 = now_ms();
     g_gen++;
@@ -547,9 +707,22 @@ void wait() {
     pthread_mutex_lock(&g_mu);
     while (g_done < NW) pthread_cond_wait(&g_done_cv, &g_mu);
     const int done_blocks = g_job.nblk - g_job.b0;
-    g_busy_ms += g_job_last;
-    g_blocks += done_blocks;
+    if (g_job.kind == 1) {
+        g_qbusy_ms += g_job_last;
+        g_qblocks += done_blocks;
+    } else {
+        g_busy_ms += g_job_last;
+        g_blocks += done_blocks;
+    }
     pthread_mutex_unlock(&g_mu);
+}
+
+inline float * y0() { return g_Y0; }
+inline float * y1() { return g_Y1; }
+inline void qkv_stats(double * out) {
+    out[0] = g_qbusy_ms;
+    out[1] = (double)g_qblocks;
+    for (int i = 0; i < 4; ++i) out[2 + i] = g_qstage_ms[i];
 }
 
 void stage_ms(double * out) {
