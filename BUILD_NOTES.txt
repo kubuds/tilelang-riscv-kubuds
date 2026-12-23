@@ -4155,3 +4155,51 @@ variant is the only lever left for the near-tie flips.
        g++ -O3 -fopenmp -ffast-math -fPIC -shared -pthread same MARCH/INC/OBJ/
        LIBS + riscv/prefill_attn_smt.cpp.  Harness
        /work/mahiru/tl-campaign/work/w97/.
+
+128. wave 98 (2026-12-24): X100 tail split + calibrated auto model in Qwen3-0.6B
+     prefill (A100 keeps the wave-90 column-split tail on its remaining blocks).
+     - Background: wave 97 gave X100 the last x blocks and let A100 run
+       ceil((nblk-x)/8) full waves, so an X100 split could not leave a rem
+       1/2/4 tail (nblk 30 x=5 -> 25 = 3 waves + 1 fell back to 4 waves).
+     - riscv/qwen_graph.cpp: the tail now covers the A100 block range per
+       kernel (qkv runs on nblk when X100 does not offload qkv, ffn excludes
+       the last x100x blocks), both block loops stop at their own tail_b0
+       (tail_b0 wins over x100_lim in ilim), the qkv and ffn launches carry
+       separate tail_mode/tail_b0, and the block-mode lm_head runs for either
+       tail.  Auto model re-fit from K3 measurements: A100 FFN wave 1.47 ms,
+       qkv 0.57; X100 FFN 0.95 + 0.72*x ms, qkv 0.50 + 0.21*x ms (linear to
+       x=12; job busy/block measured from get_x100: 3.8-4.1 at x=4, 5.0-5.4
+       at x=6, 6.6-6.9 at x=8, 7.8-8.1 at x=10, 9.3-9.6 ms/layer at x=12);
+       tail extras FFN 0.90/1.10/1.20 and qkv 0.42/0.44/0.55 ms for rem 1/2/4
+       (wave-97 estimates 0.60/0.78/1.085 and 0.212/0.308/0.441 understated
+       the actual tail launches next to an X100 job); the acost lambda applies
+       the tail to the baseline and every candidate x; gain threshold 0.35
+       ms/layer; x=12 is allowed.  Auto picks: N=176 x=2, 320/336/352 x=4,
+       496/512 x=6, 528 x=5, 544 x=6, 656 x=8, 672 x=8, 688 x=7, 704 x=8,
+       800 x=10, 816/832 x=10, 848 x=9, 960/976/992 x=12, 1008 x=11,
+       1024 x=12; N=128/256 x=0, 445 x=4, 477 x=6 unchanged; TL_PREFILL_X100=0
+       restores the x=0 path.
+     - Measured (K3, warm, independent processes alternating old w97 / new
+       w98, 2 processes per arm, 4 reps per process, load 2.5-3.8): N=176
+       119.7 -> 105.5 ms (-11.9 pct), N=320 169.7 -> 159.7 (-5.9), N=336
+       186.5 -> 176.7 (-5.3), N=352 186.7 -> 184.0 (-1.4), N=496 249.9 ->
+       241.1 (-3.5), N=512 250.2 -> 247.5 (-1.1), N=528 263.5 -> 260.1
+       (-1.3), N=544 266.1 -> 263.0 (-1.2), N=656 330.2 -> 318.2 (-3.6),
+       N=672 331.7 -> 325.9 (-1.7), N=688 335.2 -> 328.1 (-2.1), N=704
+       337.2 -> 333.1 (-1.2), N=816 403.1 -> 386.9 (-4.0), N=832 404.8 ->
+       397.3 (-1.9), N=848 416.7 -> 410.1 (-1.6), N=976 487.5 -> 472.2
+       (-3.1), N=992 488.7 -> 480.5 (-1.7), N=1008 489.2 -> 485.9 (-0.7),
+       N=1024 492.0 -> 489.0 (-0.6); unchanged paths 128/192/256/445/477/
+       800/960 within noise and bitwise equal.
+     - Correctness (w97 vs w98, logits npy + greedy 16 ids): 26 lengths
+       N=128..1024 covering tail1/2/4 at 1..6 waves and x up to 12; path-
+       identical Ns 128/192/256/445/477/800/960 BITWISE equal; changed Ns
+       maxdiff 0.48-1.01 rel 1.87-4.20e-2 (int8 FFN/QKV class); greedy 16 ids
+       identical at all 26 N; repeat process bitwise identical (maxdiff 0.0);
+       qkv offload disabled at N=528 (qkv tail1 on 33 blocks, ffn tail4 on
+       28) greedy ids identical.
+     - Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+       llvm 5 files 18 passed.  Install: libime2bridge.so <- w98
+       6224838e785c374dc7d9775d7a0fbf5f (backup .pre-w98.so = w97
+       3e18bef9fc71f94f63e3f4ec14b6f2aa); installed smoke N=1024 490.9 ms.
+       Harness /work/mahiru/tl-campaign/work/w98/.
