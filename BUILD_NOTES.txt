@@ -3994,3 +3994,57 @@ variant is the only lever left for the near-tie flips.
      3 runs each, clean window before the next FlagGems batch).  w93's global
      kernel measured 0% at 688 GFLOPS; helper integration must keep weight
      traffic off DDR (larger M blocks) and leave the host core free.
+
+
+125. wave 95 (2026-12-23): X100 host IME1 int8 FFN helper integrated in the
+     Qwen3-0.6B prefill engine (TL_PREFILL_X100; default auto, 0 = off)
+     Follows wave 94 (int8 BK=128 X100 GEMM kernel + accuracy study).
+     - riscv/x100_ffn.h (new): 7 pinned X100 host threads; takes the last x
+       16-token blocks per layer of the block-mode FFN and runs the complete
+       FFN sublayer (o_proj + residual, ffn rmsnorm, gate/up + silu, down +
+       residual).  Weights are the engine's repacked Q4_0 prefill blobs
+       requantized once to int8 (1.03125 B/weight, 333 MB, per row/col per
+       BK=128 f32 scales); activations quantized per (row, BK=128) block.
+       One team job per layer, stage by stage (8 barriers/layer): threads own
+       contiguous nt ranges and panel over P=16 output tiles (P=32 for K=2048,
+       P=1 for K=3072/down) with b inside so B tiles stay in L1 and A tiles are
+       reused across blocks.  Micro-kernel copied from bench/w94_x100_block8.cpp
+       (8x8, 4x4x8 vmadot).  Vector silu = wave-78 exp2 poly + rec7 x2.
+     - riscv/qwen_graph.cpp: TL_PREFILL_X100 (default -1 auto: requires exact
+       8-worker waves, model A100 1.36 ms/wave vs X100 0.30+1.20*x ms/layer,
+       needs >= 0.80 ms/layer gain; picks x=8 at N=1024).  A100 block loop limit
+       16*(nblk-x); tail_mode disabled when x>0; x100ffn build+start before the
+       spert ffn launches, wait before lm_head/next layer; full g_ffn_ms
+       includes the overlap.  qwen_prefill_set_x100/get_x100_cfg/get_x100
+       (busy/build ms, blocks) + get_x100_stages.  Default off path (x=0) is
+       bitwise identical to wave 91 (logits p/d md5 equal at N=16/128/256/512/
+       1024/445/130).
+     - riscv/prefill_attn_smt.cpp: wave-95 owrite_tok0 in WArgs (default -1):
+       when set, the A16 attention epilogue also writes fp32 O rows for query
+       blocks intersecting tokens >= owrite_tok0, so oa16 stays on for the A100
+       FFN blocks while X100 reads g_pa for its blocks (tl_prefill_attn_set_
+       owrite; ~+3 ms attention at N=1024, avoids ~16 ms oa16-off cost).
+     - Measured (K3, warm, default auto vs forced set_x100(0) in one process,
+       medians of 3, load 2.7): Qwen3-0.6B N=1024 526.7 -> 505.6 ms (-21.0 ms,
+       -4.0%); ffn 307.9 -> 285.2 (-7.4%), attn 93.6 -> 96.3 (+2.7), qkv same.
+       X100 stages per 16-token block in-engine: Aquant 0.063, o_proj 0.171,
+       norm 0.028, gate+up 0.453, silu 0.068, qmid 0.048, down 0.356, res 0.011
+       ms (8.8-block job 9.7 ms/layer vs A100 7 waves ~9.6 ms/layer; solo probe
+       gate 865 / o_proj 715 / down 469 GFLOPS, 7 threads, panel loop; strided
+       nt cost 441 -> 490 GFLOPS from 64 B output-line false sharing).
+       Build 555-560 ms one-time on first x>0 prefill (warm runs exclude).
+       N=16/128/256/512/445/130 auto picks 0 -> bitwise identical, 0.0 maxdiff.
+     - Accuracy (wave-94 predicted logits rel ~4-6e-2 all-matrix; FFN-only):
+       N=1024 x0 vs auto logits maxdiff 0.434 rel 2.306e-2 (en_tail), 0.397 /
+       3.109e-2 (en_mixed), 0.592 / 2.929e-2 (zh_mix); greedy 16 ids 16/16
+       identical on all three; first id same; auto repeat maxdiff 0.000e+00.
+       Forced x=1 at N=128 / x=8 at N=512 / x=4 at N=445 / x=24,25 at N=1024:
+       ids 8/8 same, slower as expected (opt-in knob; auto never picks these).
+     - Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+       llvm 5 files 18 passed (106).  New libs vs w91: ds1b N=128 p/g npy md5
+       equal; dense qwen17 pre/gen npy md5 equal; ds7b N=128 p/g md5 equal.
+     - Install: libime2bridge.so/libds7b.so/libdense.so <- w95 8e193c53/
+       023554b7/af681951 (backups .pre-w95.so = w91 2453a611/1e400714/c65b9ec8).
+       Build: g++ -O3 -fopenmp -ffast-math -fPIC -shared -pthread same MARCH/
+       INC/OBJ/LIBS + riscv/prefill_attn_smt.cpp.  Harness /work/mahiru/
+       tl-campaign/work/w95/ (NUC copy ~/work/tilelang-w95/).

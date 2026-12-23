@@ -699,7 +699,7 @@ static void pack_v_e(const f16 *V, int N, long hs, int kh, f16 *vt) {
 }
 
 struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead; int qs; long khs, vhs; int qbs;
-               uint8_t *a16 = nullptr; int nreal = 0; };
+               uint8_t *a16 = nullptr; int nreal = 0; int owrite_tok0 = -1; };
 
 struct WkE {
     f16 *kp; f16 *vt; f16 *qp; float *s; f16 *pt; f16 *vtcm;
@@ -731,6 +731,11 @@ extern "C" void tl_prefill_attn_set_a16(void * a16, int nreal) {
     g_a16_out = (uint8_t *)a16;
     g_a16_nreal = a16 ? nreal : 0;
 }
+// wave 95: when the X100 FFN helper takes the last token blocks, the attention
+// A16 epilogue also writes the fp32 O rows for query blocks that intersect
+// tokens >= owrite_tok0 (-1 = off, bitwise-identical default path).
+static int g_owrite_tok0 = -1;
+extern "C" void tl_prefill_attn_set_owrite(int tok0) { g_owrite_tok0 = tok0; }
 // wave 72: per-kb u32 gather index for the A16 pack.  After nibble splitting a
 // contiguous kb slice of a16q ([ds 4][row 8][8 dims] -> 128 bytes) the u32
 // lanes are [ds][row]; the output layout wants [row][ds] (row*4 + ds).
@@ -1201,6 +1206,25 @@ const int nqb = N / BM64E;
                         }
                     }
                 }
+                if (a.owrite_tok0 >= 0 && q0 + BM64E > a.owrite_tok0) {
+                    for (int hh = 0; hh < 2; hh++) {
+                        const int g = b * 2 + hh;
+                        const float *acc = ot + g * 1024;
+                        vfloat32m2_t lvv = rowsum8_t(__riscv_vle32_v_f32m2(lv_all + g * 64, vl), ixbc, vl);
+                        float lt[64];
+                        st32(lt, lvv, vl);
+                        for (int q = 0; q < 8; q++) invl[q] = 1.0f / lt[q * 8];
+                        for (int q = 0; q < 8; q++) {
+                            float *dst = a.O + (size_t)h * a.ohead + (size_t)(q0 + g * 8 + q) * a.orow;
+                            float inv = invl[q];
+                            for (int ds = 0; ds < 16; ds++) {
+                                vfloat32m1_t x = __riscv_vle32_v_f32m1(acc + ds * 64 + q * 8, vl8);
+                                x = __riscv_vfmul_vf_f32m1(x, inv, vl8);
+                                __riscv_vse32_v_f32m1(dst + ds * 8, x, vl8);
+                            }
+                        }
+                    }
+                }
             }
         }
         }
@@ -1227,6 +1251,7 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
     WArgs a2 = a;
     a2.a16 = g_a16_out;
     a2.nreal = g_a16_out ? g_a16_nreal : a.N;
+    a2.owrite_tok0 = g_owrite_tok0;
     return st->launch(spert::Grid{4u},
         [](spert::Context * ctx, WArgs a, int wbase, int tbase, int tstep) {
             const uint32_t pid = ctx->program_id(0);

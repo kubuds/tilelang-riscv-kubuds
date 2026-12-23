@@ -1,0 +1,561 @@
+// wave 95 (2026-12-23): X100 host IME1 4x4x8 int8 GEMM helper for the
+// Qwen3-0.6B prefill FFN (riscv/qwen_graph.cpp).
+//
+// The 8 A100 spert workers process whole 16-token blocks in block mode; this
+// header lets the otherwise idle X100 host cores take the last x blocks per
+// layer and run their complete FFN sublayer (o_proj GEMM + residual, ffn
+// rmsnorm + quantize, gate/up GEMM + silu + quantize, down GEMM + residual).
+// Weights are the engine's repacked Q4_0 prefill blobs requantized to int8 with
+// one f32 scale per (row, BK=128 k-block) and one per (col, BK-block); inputs
+// are quantized the same way per (row, BK-block).  The int8 GEMM itself is the
+// wave-94 X100 micro-kernel (bench/w94_x100_block8.cpp), 8x8 tiles, 4x4x8
+// vmadot, int32 over BK then f32 scale accumulate.
+//
+// All x blocks of a layer run as one team job, stage by stage (8 barriers per
+// layer): each worker owns output-column tiles and replays them over all x
+// blocks so the B tile stays in L1/L2 instead of re-reading 12 MB of weights
+// from DDR per block (wave-94 note: big-M reuse is mandatory).
+//
+// All functions here run on X100 host threads; the A100 spert kernels never
+// call this code.  The block's FFN is numerically NOT bitwise with the A100
+// m16 path (int8 requantized weights + BK-128 activation scales; wave-94
+// numpy simulation: full-model logits rel ~4-6e-2 for BK=128, 48/48 greedy ids
+// equal; this integration only moves FFN sublayer blocks).  Off by default,
+// enabled with TL_PREFILL_X100=<blocks per layer> (0 = off, <0 = auto).
+#ifndef X100_FFN_H
+#define X100_FFN_H
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cmath>
+#include <ctime>
+#include <pthread.h>
+#include <sched.h>
+#include <riscv_vector.h>
+
+namespace x100ffn {
+
+enum { NL = 28, HID = 1024, NH = 16, HD = 128, FF = 3072 };
+enum { NW = 7, BK = 128, K16B = BK / 16, BLK_BYTES = K16B * 128 + 32 };
+enum { XMAX = 24, A8STRIDE = 2 * (FF / BK) * BLK_BYTES, YSTRIDE = 16 * FF };
+
+static inline double now_ms() {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e3 + t.tv_nsec * 1e-6;
+}
+
+// ---- wave-94 micro-kernel (copied from bench/w94_x100_block8.cpp) ----------
+static const int32_t kIxS01[8] __attribute__((aligned(64))) = {0,0,0,0,1,1,1,1};
+static const int32_t kIxS23[8] __attribute__((aligned(64))) = {2,2,2,2,3,3,3,3};
+static const int32_t kIxS45[8] __attribute__((aligned(64))) = {4,4,4,4,5,5,5,5};
+static const int32_t kIxS67[8] __attribute__((aligned(64))) = {6,6,6,6,7,7,7,7};
+static const int32_t kIxB0[8] __attribute__((aligned(64))) = {0,1,2,3,0,1,2,3};
+static const int32_t kIxB1[8] __attribute__((aligned(64))) = {4,5,6,7,4,5,6,7};
+
+// a, b point at the first int8 chunk of block 0 of one 8x8 tile.
+// k16b = BK/16, nb = K/BK.  C is 8x8 row-major f32 with stride ldc.
+extern "C" __attribute__((noinline)) void x100_gemm_m8n8_i8_blk(const int8_t* a, const int8_t* b,
+        float* C, int ldc, int k16b, int nb) {
+    float tmp[64] __attribute__((aligned(64)));
+    __asm__ volatile(
+        "vsetvli t0, zero, e32, m1\n\t"
+        "vle32.v v10, (%[ix0])\n\t"
+        "vle32.v v11, (%[ix1])\n\t"
+        "vle32.v v12, (%[ix2])\n\t"
+        "vle32.v v13, (%[ix3])\n\t"
+        "vle32.v v14, (%[ix4])\n\t"
+        "vle32.v v15, (%[ix5])\n\t"
+        "vsetvli t0, zero, e32, m8\n\t"
+        "vxor.vv v24, v24, v24\n\t"
+        "addi t3, %[nb], 0\n\t"
+        "BLOOP%=:\n\t"
+        "vsetvli t0, zero, e32, m8\n\t"
+        "vxor.vv v16, v16, v16\n\t"
+        "addi t1, %[k16b], 0\n\t"
+        "KLOOP%=:\n\t"
+        "vsetvli t0, zero, e8, m2\n\t"
+        "vle8.v v2, (%[bp])\n\t"
+        "addi t2, %[bp], 64\n\t"
+        "vle8.v v4, (t2)\n\t"
+        "addi %[bp], %[bp], 128\n\t"
+        "vle8.v v6, (%[ap])\n\t"
+        "addi t2, %[ap], 64\n\t"
+        "vle8.v v8, (t2)\n\t"
+        "addi %[ap], %[ap], 128\n\t"
+        "vsetvli t0, zero, e8, m1\n\t"
+        "vmadot v16, v6, v2\n\t"
+        "vmadot v18, v6, v4\n\t"
+        "vmadot v20, v8, v2\n\t"
+        "vmadot v22, v8, v4\n\t"
+        "vmadot v16, v7, v3\n\t"
+        "vmadot v18, v7, v5\n\t"
+        "vmadot v20, v9, v3\n\t"
+        "vmadot v22, v9, v5\n\t"
+        "addi t1, t1, -1\n\t"
+        "bnez t1, KLOOP%=\n\t"
+        "vsetvli t0, zero, e32, m1\n\t"
+        "vle32.v v0, (%[ap])\n\t"
+        "vrgather.vv v2, v0, v10\n\t"
+        "vrgather.vv v3, v0, v11\n\t"
+        "vrgather.vv v4, v0, v12\n\t"
+        "vrgather.vv v5, v0, v13\n\t"
+        "vle32.v v0, (%[bp])\n\t"
+        "vrgather.vv v6, v0, v14\n\t"
+        "vrgather.vv v7, v0, v15\n\t"
+        "addi %[ap], %[ap], 32\n\t"
+        "addi %[bp], %[bp], 32\n\t"
+        "vfcvt.f.x.v v16, v16\n\t"
+        "vfcvt.f.x.v v17, v17\n\t"
+        "vfcvt.f.x.v v18, v18\n\t"
+        "vfcvt.f.x.v v19, v19\n\t"
+        "vfcvt.f.x.v v20, v20\n\t"
+        "vfcvt.f.x.v v21, v21\n\t"
+        "vfcvt.f.x.v v22, v22\n\t"
+        "vfcvt.f.x.v v23, v23\n\t"
+        "vfmul.vv v16, v16, v2\n\t"
+        "vfmul.vv v17, v17, v3\n\t"
+        "vfmul.vv v18, v18, v2\n\t"
+        "vfmul.vv v19, v19, v3\n\t"
+        "vfmul.vv v20, v20, v4\n\t"
+        "vfmul.vv v21, v21, v5\n\t"
+        "vfmul.vv v22, v22, v4\n\t"
+        "vfmul.vv v23, v23, v5\n\t"
+        "vfmul.vv v16, v16, v6\n\t"
+        "vfmul.vv v17, v17, v6\n\t"
+        "vfmul.vv v18, v18, v7\n\t"
+        "vfmul.vv v19, v19, v7\n\t"
+        "vfmul.vv v20, v20, v6\n\t"
+        "vfmul.vv v21, v21, v6\n\t"
+        "vfmul.vv v22, v22, v7\n\t"
+        "vfmul.vv v23, v23, v7\n\t"
+        "vfadd.vv v24, v24, v16\n\t"
+        "vfadd.vv v25, v25, v17\n\t"
+        "vfadd.vv v26, v26, v18\n\t"
+        "vfadd.vv v27, v27, v19\n\t"
+        "vfadd.vv v28, v28, v20\n\t"
+        "vfadd.vv v29, v29, v21\n\t"
+        "vfadd.vv v30, v30, v22\n\t"
+        "vfadd.vv v31, v31, v23\n\t"
+        "addi t3, t3, -1\n\t"
+        "bnez t3, BLOOP%=\n\t"
+        "vsetvli t0, zero, e32, m1\n\t"
+        "vse32.v v24, (%[tmp])\n\t"
+        "addi t2, %[tmp], 32\n\t"
+        "vse32.v v25, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vse32.v v26, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vse32.v v27, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vse32.v v28, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vse32.v v29, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vse32.v v30, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vse32.v v31, (t2)\n\t"
+        : [ap] "+r"(a), [bp] "+r"(b)
+        : [k16b] "r"(k16b), [nb] "r"(nb), [tmp] "r"(tmp),
+          [ix0] "r"(kIxS01), [ix1] "r"(kIxS23), [ix2] "r"(kIxS45), [ix3] "r"(kIxS67),
+          [ix4] "r"(kIxB0), [ix5] "r"(kIxB1)
+        : "t0", "t1", "t2", "t3", "cc", "memory");
+    for (int r = 0; r < 8; r++) {
+        int rg = r >> 2, rr = r & 3;
+        int ro = (rr >> 1) * 8 + (rr & 1) * 4;
+        for (int c = 0; c < 8; c++) {
+            int cg = c >> 2, cc = c & 3;
+            C[r * ldc + c] = tmp[(rg * 2 + cg) * 16 + ro + cc];
+        }
+    }
+}
+
+
+// ---- int8 weight layout from the engine's repacked Q4_0 blobs --------------
+// Engine prefill layout (ime2_repack_q4): [N/32][K/32] blocks of 576 B; each
+// block has f16 d[32] (one per output row) followed by qs[32][16] nibble bytes;
+// byte b of a row holds k=2b in the low nibble and k=2b+1 in the high nibble,
+// value = ((nib & 15) - 8) * d.
+static void build_B8_q4(const void * q4, int N, int K, int8_t * out) {
+    const int kb32 = K / 32, nb = K / BK;
+    const size_t src_tile = (size_t)kb32 * 576;
+    for (int t = 0; t < N / 8; ++t) {
+        for (int blk = 0; blk < nb; ++blk) {
+            uint8_t * base = (uint8_t *)out + ((size_t)t * nb + blk) * BLK_BYTES;
+            float * sc = (float *)(base + (size_t)K16B * 128);
+            for (int j = 0; j < 8; ++j) {
+                const int n = t * 8 + j;
+                const uint8_t * tbase = (const uint8_t *)q4 + (size_t)(n / 32) * src_tile;
+                const int row = n % 32, cg = j / 4, ii = j % 4;
+                float vals[BK];
+                for (int kk = 0; kk < 4; ++kk) {
+                    const int kb = blk * 4 + kk;
+                    const uint8_t * bp = tbase + (size_t)kb * 576;
+                    _Float16 dh;
+                    memcpy(&dh, bp + 2 * row, 2);
+                    const float d = (float)dh;
+                    const uint8_t * qs = bp + 64 + 16 * row;
+                    float * v = vals + kk * 32;
+                    for (int b = 0; b < 16; ++b) {
+                        v[2 * b]     = (float)((int)(qs[b] & 0x0F) - 8) * d;
+                        v[2 * b + 1] = (float)((int)(qs[b] >> 4) - 8) * d;
+                    }
+                }
+                float mx = 0.0f;
+                for (int k = 0; k < BK; ++k) {
+                    const float a = fabsf(vals[k]);
+                    if (a > mx) mx = a;
+                }
+                float d = mx / 127.0f;
+                if (d < 1e-30f) d = 1e-30f;
+                sc[j] = d;
+                for (int k = 0; k < BK; ++k) {
+                    int qi = (int)lrintf(vals[k] / d);
+                    if (qi > 127) qi = 127;
+                    else if (qi < -127) qi = -127;
+                    const int c = k / 16, kh = (k % 16) / 8, jj = k % 8;
+                    base[(size_t)c * 128 + (cg * 2 + kh) * 32 + ii * 8 + jj] =
+                        (uint8_t)(int8_t)qi;
+                }
+            }
+        }
+    }
+}
+
+// Quantize one row of a 16-row activation tile into the A8 layout
+// (two 8-row tiles, per BK block: (BK/16)*128 B int8 chunks then 32 B scales).
+static void a8_set_row(uint8_t * A8, int K, int row, const float * x, int valid) {
+    const int nb = K / BK;
+    const int r8 = row % 8, rg = r8 / 4, rl = r8 % 4;
+    for (int blk = 0; blk < nb; ++blk) {
+        uint8_t * base = A8 + (((size_t)(row / 8) * nb) + blk) * BLK_BYTES;
+        float * sc = (float *)(base + (size_t)K16B * 128);
+        if (valid) {
+            const float * xb = x + (size_t)blk * BK;
+            float mx = 0.0f;
+            for (int k = 0; k < BK; ++k) {
+                const float a = fabsf(xb[k]);
+                if (a > mx) mx = a;
+            }
+            float d = mx / 127.0f;
+            if (d < 1e-30f) d = 1e-30f;
+            sc[r8] = d;
+            for (int k = 0; k < BK; ++k) {
+                int qi = (int)lrintf(xb[k] / d);
+                if (qi > 127) qi = 127;
+                else if (qi < -127) qi = -127;
+                const int c = k / 16, kh = (k % 16) / 8, jj = k % 8;
+                base[(size_t)c * 128 + (rg * 2 + kh) * 32 + rl * 8 + jj] =
+                    (uint8_t)(int8_t)qi;
+            }
+        } else {
+            sc[r8] = 1e-30f;
+            for (int k = 0; k < BK; ++k) {
+                const int c = k / 16, kh = (k % 16) / 8, jj = k % 8;
+                base[(size_t)c * 128 + (rg * 2 + kh) * 32 + rl * 8 + jj] = 0;
+            }
+        }
+    }
+}
+
+// One team job runs a GEMM over all xb block tiles; the outer loop is the output
+// tile so the B tile (8-25 KB for one 8-col strip) is reused across blocks.
+static void team_gemm_multi(const uint8_t * A8, const uint8_t * B8, int N, int K,
+                            float * Y, int tid, int xb) {
+    const int nb = K / BK;
+    const int ntl = N / 8;
+    const size_t tile_bytes = (size_t)nb * BLK_BYTES;
+    // Contiguous nt range per worker (adjacent tiles share 64 B output cache
+    // lines; striding by NW caused false sharing, measured 441 -> 490 GFLOPS).
+    // Panel over P output tiles with b inside so the A tiles stay in L1 while
+    // the B tile is reused across blocks (probe: gate 3072x1024 xb=8 441 -> 865
+    // GFLOPS at P=16; down K=3072 prefers P=1, 469 GFLOPS).
+    const int P = (K >= FF) ? 1 : ((K >= 2048) ? 32 : 16);
+    const int nt0 = (ntl * tid) / NW, nt1 = (ntl * (tid + 1)) / NW;
+    for (int p = nt0; p < nt1; p += P) {
+        const int pe = (p + P < nt1) ? p + P : nt1;
+        for (int b = 0; b < xb; ++b) {
+            const uint8_t * ab = A8 + (size_t)b * A8STRIDE;
+            float * yb = Y + (size_t)b * YSTRIDE;
+            for (int nt = p; nt < pe; ++nt) {
+                const uint8_t * bn = B8 + (size_t)nt * tile_bytes;
+                for (int rg = 0; rg < 2; ++rg)
+                    x100_gemm_m8n8_i8_blk((const int8_t *)(ab + (size_t)rg * tile_bytes),
+                                          (const int8_t *)bn,
+                                          yb + (size_t)(rg * 8) * N + nt * 8,
+                                          N, K16B, nb);
+            }
+        }
+    }
+}
+
+// Vector silu(g) * u over one row (same exp2 poly + rec7 arithmetic as the
+// engine's wave-78 f16 silu; o may alias g).
+static void silu_mul_row(const float * g, const float * u, float * o, int n) {
+    const float NL2E = -1.4426950408889634f;
+    const float EC0 = 0.054602537f, EC1 = 0.241924296f, EC2 = 0.693316513f;
+    int j = 0;
+    while (j < n) {
+        size_t vl = __riscv_vsetvl_e32m1((size_t)(n - j));
+        vfloat32m1_t x = __riscv_vle32_v_f32m1(g + j, vl);
+        vfloat32m1_t uu = __riscv_vle32_v_f32m1(u + j, vl);
+        vfloat32m1_t z = __riscv_vfmul_vf_f32m1(x, NL2E, vl);
+        z = __riscv_vfmax_vf_f32m1(z, -115.4156f, vl);
+        z = __riscv_vfmin_vf_f32m1(z, 115.4156f, vl);
+        vint32m1_t ni = __riscv_vfcvt_x_f_v_i32m1(z, vl);
+        vfloat32m1_t f = __riscv_vfsub_vv_f32m1(z, __riscv_vfcvt_f_x_v_f32m1(ni, vl), vl);
+        vfloat32m1_t p = __riscv_vfmul_vf_f32m1(f, EC0, vl);
+        p = __riscv_vfadd_vf_f32m1(p, EC1, vl);
+        p = __riscv_vfmul_vv_f32m1(p, f, vl);
+        p = __riscv_vfadd_vf_f32m1(p, EC2, vl);
+        p = __riscv_vfmul_vv_f32m1(p, f, vl);
+        p = __riscv_vfadd_vf_f32m1(p, 1.0f, vl);
+        vint32m1_t eb = __riscv_vsll_vx_i32m1(__riscv_vadd_vx_i32m1(ni, 127, vl), 23, vl);
+        vfloat32m1_t e = __riscv_vfmul_vv_f32m1(p, __riscv_vreinterpret_v_i32m1_f32m1(eb), vl);
+        vfloat32m1_t den = __riscv_vfadd_vf_f32m1(e, 1.0f, vl);
+        vfloat32m1_t sig = __riscv_vfrec7_v_f32m1(den, vl);
+        sig = __riscv_vfmul_vv_f32m1(sig, __riscv_vfrsub_vf_f32m1(__riscv_vfmul_vv_f32m1(den, sig, vl), 2.0f, vl), vl);
+        sig = __riscv_vfmul_vv_f32m1(sig, __riscv_vfrsub_vf_f32m1(__riscv_vfmul_vv_f32m1(den, sig, vl), 2.0f, vl), vl);
+        vfloat32m1_t r = __riscv_vfmul_vv_f32m1(__riscv_vfmul_vv_f32m1(x, sig, vl), uu, vl);
+        __riscv_vse32_v_f32m1(o + j, r, vl);
+        j += (int)vl;
+    }
+}
+
+// ---- weight preparation ----------------------------------------------------
+struct Mat { int N, K; };
+static const Mat kMats[4] = {{HID, NH * HD}, {FF, HID}, {FF, HID}, {HID, FF}};
+static const int8_t * g_W[NL][4] = {{nullptr}};
+static int8_t * g_wb = nullptr;
+static uint8_t * g_A8 = nullptr;
+static float * g_Y0 = nullptr, * g_Y1 = nullptr;
+static double g_build_ms = 0.0, g_busy_ms = 0.0;
+static long g_blocks = 0;
+static int g_ready = 0;
+
+void ensure_pool();
+static void * worker_main(void * arg);
+
+int build_weights(const void * const * wo, const void * const * wg,
+                  const void * const * wu, const void * const * wd) {
+    if (g_ready) return 0;
+    const double t0 = now_ms();
+    size_t moff[4], per_layer = 0;
+    for (int m = 0; m < 4; ++m) {
+        moff[m] = per_layer;
+        per_layer += (size_t)(kMats[m].N / 8) * (kMats[m].K / BK) * BLK_BYTES;
+    }
+    g_wb = (int8_t *)aligned_alloc(64, per_layer * NL);
+    if (!g_wb) return -1;
+#pragma omp parallel for schedule(static)
+    for (int l = 0; l < NL; ++l) {
+        const void * p[4] = {wo[l], wg[l], wu[l], wd[l]};
+        int8_t * base = g_wb + (size_t)l * per_layer;
+        for (int m = 0; m < 4; ++m) {
+            g_W[l][m] = base + moff[m];
+            build_B8_q4(p[m], kMats[m].N, kMats[m].K, base + moff[m]);
+        }
+    }
+    g_A8 = (uint8_t *)aligned_alloc(64, (size_t)XMAX * A8STRIDE);
+    g_Y0 = (float *)aligned_alloc(64, (size_t)XMAX * YSTRIDE * sizeof(float));
+    g_Y1 = (float *)aligned_alloc(64, (size_t)XMAX * YSTRIDE * sizeof(float));
+    if (!g_A8 || !g_Y0 || !g_Y1) return -1;
+    ensure_pool();
+    g_build_ms = now_ms() - t0;
+    g_ready = 1;
+    return 0;
+}
+
+inline int ready() { return g_ready; }
+inline double build_ms() { return g_build_ms; }
+inline double busy_ms() { return g_busy_ms; }
+inline long blocks() { return g_blocks; }
+
+// ---- job dispatch / team worker -------------------------------------------
+struct Job {
+    int layer;
+    const float * pa;
+    const float * fn;
+    float * xb;
+    int b0, nblk, n;
+};
+static Job g_job;
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_done_cv = PTHREAD_COND_INITIALIZER;
+static pthread_barrier_t g_bar;
+static unsigned g_gen = 0;
+static int g_done = 0;
+static bool g_quit = false;
+static double g_job_t0 = 0.0, g_job_last = 0.0;
+static double g_stage_ms[8] = {0.0};
+
+static void run_team(int tid, const Job & J) {
+    const int l = J.layer;
+    const int OK = NH * HD;
+    const int b0 = J.b0;
+    const int xb = J.nblk - J.b0;
+    double st_t = now_ms();
+#define XSTAGE(k) do { if (tid == 0) { const double tn = now_ms(); g_stage_ms[k] += tn - st_t; st_t = tn; } } while (0)
+    // A. quantize pa rows (zero-pad partial block)
+    for (int rbi = tid; rbi < xb * 16; rbi += NW) {
+        const int b = rbi >> 4, r = rbi & 15;
+        const int i0 = 16 * (b0 + b);
+        int m = J.n - i0;
+        if (m > 16) m = 16;
+        a8_set_row(g_A8 + (size_t)b * A8STRIDE, OK, r,
+                   J.pa + (size_t)(i0 + r) * OK, r < m);
+    }
+    pthread_barrier_wait(&g_bar);
+    XSTAGE(0);
+    // B. o_proj GEMM (N=HID, K=NH*HD)
+    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][0], HID, OK, g_Y0, tid, xb);
+    pthread_barrier_wait(&g_bar);
+    XSTAGE(1);
+    // C. residual add into xb + ffn rmsnorm + quantize (K=HID)
+    for (int rbi = tid; rbi < xb * 16; rbi += NW) {
+        const int b = rbi >> 4, r = rbi & 15;
+        const int i0 = 16 * (b0 + b);
+        int m = J.n - i0;
+        if (m > 16) m = 16;
+        uint8_t * a8b = g_A8 + (size_t)b * A8STRIDE;
+        if (r < m) {
+            float * xr = J.xb + (size_t)(i0 + r) * HID;
+            const float * yo = g_Y0 + (size_t)b * YSTRIDE + (size_t)r * HID;
+            float ss = 0.0f;
+            for (int j = 0; j < HID; ++j) {
+                const float v = xr[j] + yo[j];
+                xr[j] = v;
+                ss += v * v;
+            }
+            const float rstd = 1.0f / sqrtf(ss / (float)HID + 1e-6f);
+            float hr[HID];
+            for (int j = 0; j < HID; ++j) hr[j] = xr[j] * rstd * J.fn[j];
+            a8_set_row(a8b, HID, r, hr, 1);
+        } else {
+            a8_set_row(a8b, HID, r, nullptr, 0);
+        }
+    }
+    pthread_barrier_wait(&g_bar);
+    XSTAGE(2);
+    // D. gate and up GEMMs (N=FF, K=HID)
+    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][1], FF, HID, g_Y0, tid, xb);
+    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][2], FF, HID, g_Y1, tid, xb);
+    pthread_barrier_wait(&g_bar);
+    XSTAGE(3);
+    // E. silu(gate) * up -> Y0
+    for (int rbi = tid; rbi < xb * 16; rbi += NW) {
+        const int b = rbi >> 4, r = rbi & 15;
+        const size_t off = (size_t)b * YSTRIDE + (size_t)r * FF;
+        silu_mul_row(g_Y0 + off, g_Y1 + off, g_Y0 + off, FF);
+    }
+    pthread_barrier_wait(&g_bar);
+    XSTAGE(4);
+    // F. quantize mid (K=FF)
+    for (int rbi = tid; rbi < xb * 16; rbi += NW) {
+        const int b = rbi >> 4, r = rbi & 15;
+        const int i0 = 16 * (b0 + b);
+        int m = J.n - i0;
+        if (m > 16) m = 16;
+        a8_set_row(g_A8 + (size_t)b * A8STRIDE, FF, r,
+                   g_Y0 + (size_t)b * YSTRIDE + (size_t)r * FF, r < m);
+    }
+    pthread_barrier_wait(&g_bar);
+    XSTAGE(5);
+    // G. down GEMM (N=HID, K=FF)
+    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][3], HID, FF, g_Y1, tid, xb);
+    pthread_barrier_wait(&g_bar);
+    XSTAGE(6);
+    // H. residual add into xb
+    for (int rbi = tid; rbi < xb * 16; rbi += NW) {
+        const int b = rbi >> 4, r = rbi & 15;
+        const int i0 = 16 * (b0 + b);
+        int m = J.n - i0;
+        if (m > 16) m = 16;
+        if (r < m) {
+            float * xr = J.xb + (size_t)(i0 + r) * HID;
+            const float * yd = g_Y1 + (size_t)b * YSTRIDE + (size_t)r * HID;
+            for (int j = 0; j < HID; ++j) xr[j] += yd[j];
+        }
+    }
+    pthread_barrier_wait(&g_bar);
+    XSTAGE(7);
+#undef XSTAGE
+}
+
+static void * worker_main(void * arg) {
+    const int tid = (int)(intptr_t)arg;
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(tid, &cs);
+    sched_setaffinity(0, sizeof(cs), &cs);
+    unsigned seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_mu);
+        while (g_gen == seen && !g_quit) pthread_cond_wait(&g_cv, &g_mu);
+        if (g_quit) {
+            pthread_mutex_unlock(&g_mu);
+            break;
+        }
+        seen = g_gen;
+        const Job J = g_job;
+        pthread_mutex_unlock(&g_mu);
+        run_team(tid, J);
+        pthread_mutex_lock(&g_mu);
+        g_done++;
+        if (g_done == NW) {
+            g_job_last = now_ms() - g_job_t0;
+            pthread_cond_signal(&g_done_cv);
+        }
+        pthread_mutex_unlock(&g_mu);
+    }
+    return nullptr;
+}
+
+void ensure_pool() {
+    static bool started = false;
+    if (started) return;
+    pthread_barrier_init(&g_bar, nullptr, NW);
+    pthread_t th[NW];
+    for (int t = 0; t < NW; ++t) {
+        pthread_create(&th[t], nullptr, worker_main, (void *)(intptr_t)t);
+        pthread_detach(th[t]);
+    }
+    started = true;
+}
+
+void start(int layer, const float * pa, const float * fn, float * xb,
+           int b0, int nblk, int n) {
+    if (!g_ready) return;
+    if (nblk - b0 > XMAX) return;
+    if (const char * e = getenv("TL_PREFILL_X100_DRY")) {
+        if (atoi(e)) b0 = nblk;   // debug: A100 skips the blocks, X100 does nothing
+    }
+    pthread_mutex_lock(&g_mu);
+    g_job = Job{layer, pa, fn, xb, b0, nblk, n};
+    g_done = 0;
+    g_job_t0 = now_ms();
+    g_gen++;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+}
+
+void wait() {
+    if (!g_ready) return;
+    pthread_mutex_lock(&g_mu);
+    while (g_done < NW) pthread_cond_wait(&g_done_cv, &g_mu);
+    const int done_blocks = g_job.nblk - g_job.b0;
+    g_busy_ms += g_job_last;
+    g_blocks += done_blocks;
+    pthread_mutex_unlock(&g_mu);
+}
+
+void stage_ms(double * out) {
+    for (int i = 0; i < 8; ++i) out[i] = g_stage_ms[i];
+}
+
+}  // namespace x100ffn
+
+#endif  // X100_FFN_H
