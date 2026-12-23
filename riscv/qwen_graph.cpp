@@ -2440,33 +2440,57 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         // the A100 block round-robin and run their complete FFN sublayer
         // (o_proj+residual, ffn rmsnorm, gate+up+silu, down+residual) on the
         // otherwise idle X100 host cores. Auto (g_x100<0) picks x minimising
-        // max(A100 waves*A, XF + x*XP) and needs >= 0.80 ms per layer gain.
+        // the combined FFN+qkv wall time and needs >= 0.30 ms per layer gain.
         // wave 96: constants re-measured in a clean window (A100 1.40 ms/wave,
         // X100 BK=256 FFN job 0.15 + 0.84*x ms/layer; wave-95 values were taken
         // under FlagGems load and overestimated X100 by ~35 pct).  The updated
         // model now also enables x=8 at nblk=48/56 (N=768/896) where it removes
         // one A100 wave, not just at nblk>=64.
+        // wave 97: the auto model now also covers non-multiple-of-8 block counts
+        // (partial last wave).  Baseline includes the wave-90 tail path when it
+        // applies (rem 1/2/4: extra FFN 0.60/0.78/1.085 ms and qkv 0.212/0.308/
+        // 0.441 ms per layer), and the X100 jobs use the measured curve (FFN
+        // 0.95 + 0.725*x ms, qkv 0.50 + 0.21*x ms for x=1..8; A100 FFN wave
+        // 1.38 ms, qkv wave 0.545 ms).  x need not leave a multiple of 8: the
+        // partial last block is always inside the X100 tail range, so every
+        // A100 block is a full 16-token block.  Measured wins at rem 1..6:
+        // N=130 -15%, 408 -8%, 425 -15%, 445 -10%, 461 -13%, 477 -7%,
+        // 576 -9%, 640 -5% (N=1024 path unchanged: x=8).
         int x100x = 0;
         if (st2 && blk && !col2 && g_x100 != 0 && g_cap_layer < 0 && g_nw != 4) {
             if (g_x100 > 0) {
                 x100x = std::min((int)g_x100, (int)nblk - 1);
             } else {
-                const double A = 1.40;               // A100 ms per 8-block wave
-                const double XF = 0.15, XP = 0.84;   // X100 job fixed + per block (clean window, BK=256)
-                const double base = (double)((nblk + 7) / 8) * A;
+                const double A = 1.38;               // A100 FFN ms per 8-block wave
+                const double Aq = 0.545;             // A100 qkv ms per 8-block wave
+                const double XF = 0.95, XP = 0.725;  // X100 FFN job ms (x=1..8 fit)
+                const double XQF = 0.50, XQP = 0.21; // X100 qkv job ms (x=1..8 fit)
+                const double tf[8] = {0, 0.60, 0.78, 0, 1.085, 0, 0, 0};  // tail FFN extra
+                const double tq[8] = {0, 0.212, 0.308, 0, 0.441, 0, 0, 0}; // tail qkv extra
+                const int rem = nblk & 7;
+                const bool tail_ok = g_blk < 0 && g_tail && st2 && nblk >= 9 &&
+                                     (rem == 1 || rem == 2 || rem == 4);
+                const bool qkv_ok = direct_kv && g_attn_mode == 1 && g_cap_layer < 0 &&
+                                    !need_pq && g_x100_qkv;
+                const double base_f = tail_ok ? (double)(nblk / 8) * A + tf[rem]
+                                              : (double)((nblk + 7) / 8) * A;
+                const double base_q = tail_ok ? (double)(nblk / 8) * Aq + tq[rem]
+                                              : (double)((nblk + 7) / 8) * Aq;
+                const double base = base_f + (qkv_ok ? base_q : 0.0);
                 double best = 1e30;
                 int bx = 0;
                 for (int x = 1; x < nblk && x <= 24; ++x) {
-                    const double w = std::max((double)((nblk - x + 7) / 8) * A,
-                                              XF + (double)x * XP);
+                    const double wf = std::max((double)((nblk - x + 7) / 8) * A,
+                                               XF + (double)x * XP);
+                    const double wq = qkv_ok
+                        ? std::max((double)((nblk - x + 7) / 8) * Aq, XQF + (double)x * XQP)
+                        : 0.0;
+                    const double w = wf + wq;
                     if (w < best - 1e-9) { best = w; bx = x; }
                 }
-                if (best < base - 0.80) x100x = bx;
+                if (best < base - 0.30) x100x = bx;
             }
             if (x100x < 0) x100x = 0;
-            // auto stays on exact 8-worker waves so the wave-90 tail path (qkv
-            // and ffn) is never displaced (nblk=9 auto measured +10.8 ms at N=130)
-            if (g_x100 < 0 && (nblk & 7) != 0) x100x = 0;
             if (x100x > 24) x100x = 24;   // x100ffn::XMAX scratch block slots
         }
         // wave 96: build the X100 int8 weights (7 matrices) once; when the

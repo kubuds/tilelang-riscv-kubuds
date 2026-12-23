@@ -4106,3 +4106,52 @@ variant is the only lever left for the near-tie flips.
        qwen_graph.cpp).  Build: g++ -O3 -fopenmp -ffast-math -fPIC -shared
        -pthread same MARCH/INC/OBJ/LIBS + riscv/prefill_attn_smt.cpp.
        Harness /work/mahiru/tl-campaign/work/w96/ (NUC copy ~/work/tilelang-w96/).
+
+
+127. wave 97 (2026-12-23): X100 helper auto also takes the partial last A100
+     wave in Qwen3-0.6B prefill (block counts not a multiple of 8)
+     Follows wave 96 (BK=256 scales + qkv offload).  The wave-96 auto model
+     bailed out when nblk % 8 != 0 and the wave-90 tail path handled the
+     remainder on the A100.  For prompts whose 16-token block count is not a
+     multiple of 8 the last A100 wave leaves 1..7 workers idle; the X100
+     helper can instead take the last x = nblk % 8 blocks and the A100 runs
+     exact 8-block waves.
+     - riscv/qwen_graph.cpp: auto model now includes the wave-90 tail path in
+       the baseline (extra FFN 0.60/0.78/1.085 ms and qkv 0.212/0.308/0.441 ms
+       per layer for rem 1/2/4) and the measured X100 job curves (FFN
+       0.95 + 0.725*x ms, qkv 0.50 + 0.21*x ms, x=1..8; A100 FFN wave 1.38 ms,
+       qkv wave 0.545 ms).  It evaluates every x in 1..min(24,nblk-1) using
+       the combined FFN+qkv wall time (qkv term only when the qkv offload path
+       is active) and needs >= 0.30 ms/layer gain (wave 96 used 0.80, which
+       rejected the rem 1/2/6 wins).  The nblk%8 auto veto is removed; x need
+       not leave a multiple of 8 because the partial last block is always in
+       the X100 tail range [nblk-x,nblk), so every A100 block is a full 16-row
+       block.  Forced TL_PREFILL_X100 / set_x100 semantics unchanged; auto
+       still picks x=0 for exact multiples of 8 unless a full wave is saved
+       (N=768/896/1024 as in wave 96; N=640 now picks x=8: 4 waves + 8 blocks
+       -> 4 waves on A100, X100 8 blocks, -4%).
+     - Auto selection observed: N=130 x=1, 408 x=2, 425 x=3, 445 x=4,
+       461 x=5, 477 x=6, 576 x=4 (rem 4), 640 x=8, 768/896/1024 x=8;
+       N=16/128/256/512 stay x=0.
+     - Measured (K3, warm, independent processes, 4 reps/process, load
+       2.3-3.8): N=130 87.25 -> 74.5 ms (-14.7%), N=408 219.4 -> 202.8
+       (-7.6%), N=425 242.6 -> 205.6 (-15.3%), N=445 231.8 -> 208.2 (-10.2%),
+       N=461 248.4 -> 217.5 (-12.4%), N=477 249.4 -> 231.5 (-7.2%), N=576
+       295.6 -> 271.3 (-8.2%), N=640 315.0 -> 302.5 (-4.0%); N=1024 496.2 ->
+       496.1 min (same x=8 path).  Phase examples N=445 qkv 58.4 -> 52.0,
+       ffn 146.6 -> 128.5, attn 26.6 -> 28.5 (+1.9 owrite fp32 O for X100
+       blocks).  One-time X100 weight build (~725 ms) on the first x>0
+       prefill is unchanged.
+     - Correctness (old w96d vs w97, logits npy + greedy 16 ids): N=128/256/
+       512/1024 BITWISE equal; N=130 maxdiff 0.516 rel 2.24e-2, N=408
+       0.663/2.82e-2, N=425 0.594/2.36e-2, N=445 0.795/3.35e-2, N=461
+       0.705/2.97e-2, N=477 0.587/2.28e-2, N=576 1.011/2.92e-2, N=640
+       0.744/2.51e-2; greedy 16 ids identical at all these N and on zh_mix
+       N=445 (maxdiff 0.608/2.22e-2); w97 repeat logits maxdiff 0.0.
+     - Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+       llvm 5 files 18 passed.  DS-1.5B N=128 prefill smoke runs (358.9 ms).
+       Install: libime2bridge.so <- w97 3e18bef9fc71f94f63e3f4ec14b6f2aa
+       (backup .pre-w97.so = w96d 96fcfcb7e9b28d3f89c2b2149683db5e).  Build:
+       g++ -O3 -fopenmp -ffast-math -fPIC -shared -pthread same MARCH/INC/OBJ/
+       LIBS + riscv/prefill_attn_smt.cpp.  Harness
+       /work/mahiru/tl-campaign/work/w97/.
