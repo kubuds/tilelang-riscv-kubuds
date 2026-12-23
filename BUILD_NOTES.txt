@@ -3950,3 +3950,47 @@ variant is the only lever left for the near-tie flips.
        integration; per-128k block scales are the suggested middle path.
      Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
      llvm 5 files 18 passed.  Harness /work/mahiru/tl-campaign/work/w93/.
+
+124. wave 94 (2026-12-23): X100 IME1 4x4x8 int8 GEMM kernel with per-block
+     (BK) scales + full-model accuracy study (probe, no library changes)
+     Follows wave 93 (global-scale int8 kernel: 149.6 GFLOPS/core single, ~750
+     8-thread; requant rel 7.7-9.0e-3 on real Q4-dequant weights).  Per-block
+     scales are the accuracy middle path between exact per-32k Q4 and global
+     int8.
+     - bench/w94_x100_block8.cpp: same M=8,N=8 vmadot tile and int8 A/B layout
+       as w93_x100_int8, one f32 scale per (row, BK-block) and (col, BK-block);
+       per-block layout = (BK/16)*128 B int8 then 32 B scales; int32 accumulate
+       over the block, then independent in-place vfcvt / vfmul(row) / vfmul(col)
+       / vfadd into f32 accumulators (f32 acc stays in registers; a serial
+       single-temp version of the scale phase was 1.4x slower at BK=128).
+       Verify vs scalar block-dequant: rel 3.6e-8..1.8e-7 (N=16 K=1024/3072,
+       BK=32..K).
+       Single-core GFLOPS (M=16, 50 iters, independent process per arm):
+       1024x3072 BK64/128/256/1024 95.7/109.7/121.5/128.2 (w93 global 148.3);
+       2048x1024 103.5/127.9/146.1/167.8 (176.1); 3072x1024 103.7/124.2/141.4/
+       149.4 (154.5); 4096x1024 101.0/119.0/132.9/133.7 (133.0); 6144x1024
+       95.2/108.5/118.9/120.1 (116.4).  8-thread aggregate: 3072x1024 BK128/
+       256 722.4/771.6 (global 760.9); 6144x1024 682.5/717.5 (747.7);
+       2048x1024 691.8/749.8 (740.3).  sustain 7 threads 6144x1024: BK128
+       636.7 GFLOPS (91.0/core), BK256 671.8 (96.0/core), w93 global 688.7.
+       BK=K beats w93 global at equal setup because the f32 accumulator stays
+       in registers (no 64-float tmp store/reload per tile).
+     - accuracy (w94_acc.py / w94_multi.py, harness work/w94): real Qwen3-0.6B
+       Q4_0-dequant weights + 128-token prompt.  Layer-0 per-GEMM rel vs exact
+       W4 f32: engine-sim A_i8_32k+W4 3.1-8.8e-3; BK64 4.8-12.5e-3; BK128
+       5.8-15.1e-3; BK256 7.3-17.8e-3; global 1.16-3.0e-2; weight-only
+       B_bk128 6.1-6.4e-3.  Layer-0 MLP end-to-end rel: engine 1.12e-2, BK64
+       1.71e-2, BK128 1.93e-2, BK256 2.26e-2, global 3.51e-2.
+       Full 28-layer numpy forward, 3 prompts x 128-token prefill + 16 greedy
+       ids (numpy ref argmax 6551 matches engine; numpy ref vs engine logits
+       rel 4.9e-2): logits rel mean vs ref: engine-sim A_i8_32k 2.5e-2, BK64
+       4.3e-2, BK128 6.0e-2, BK256 5.9e-2, global 1.40e-1; 48/48 greedy ids
+       identical for every scheme, 0 prefill top1 flips.  Real-engine A/B
+       (integration) still required before enabling.
+     Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+     llvm 5 files 18 passed.  Harness /work/mahiru/tl-campaign/work/w94/.
+     Coexist: 7 X100 threads at 633.4 GFLOPS (BK128 sustain 6144x1024, same
+     process test) with qwen06 N=1024 SMT prefill: 521.0 -> 554.7 ms (+6.5%;
+     3 runs each, clean window before the next FlagGems batch).  w93's global
+     kernel measured 0% at 688 GFLOPS; helper integration must keep weight
+     traffic off DDR (larger M blocks) and leave the host core free.
