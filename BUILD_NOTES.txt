@@ -4271,3 +4271,37 @@ variant is the only lever left for the near-tie flips.
        qwen17 N=1024 auto x=8 ids 16/16, qwen06 494.1 ms ids identical.
        Harness /work/mahiru/tl-campaign/work/w99/ (w99_dense.py,
        w99_peval.py); NUC copy ~/work/tilelang-w99/k3record/w99/.
+
+130. wave 100 (2026-12-24): Qwen3-8B int8 accuracy of the X100 dense offload
+     localized against an exact f32 numpy reference (no library change).
+     - New reference harness bench/w100_dense_exact.py (from
+       w100_exact3.py): full f32 forward of a Qwen3 dense GGUF (per-layer
+       deq, f32 attention, exact rmsnorm/rope/silu) -> last-token logits
+       npy.  Validated against the installed w99c A100 prefill (x=0) at
+       N=521: Qwen3-1.7B rel 3.8e-2 (maxdiff 0.63), Qwen3-4B rel 4.4e-2
+       (0.82); Qwen3-8B N=64 rel 1.7e-2, N=144 rel 5.9e-2, N=521 en_mixed
+       rel 7.1e-2.  Engine-vs-engine at same shape: qwen17 N=128 3.7e-2.
+     - Wave-99 qwen8 x=1 rel 0.54 is prompt-specific, not an X100 defect:
+       on the repeated en_tail prompt the A100-only arm is already rel
+       0.312/maxdiff 9.34 off exact (X100 arm rel 0.484/16.66), while on
+       en_mixed N=521 arm0 rel 0.0714 and arm1 (x=1 FFN+qkv) rel 0.0465 vs
+       exact (arm1 vs arm0 0.077, ids 2/2 same).  x=0 en_tail knobs: FFNFUSE=0
+       and OA16=0 and XOR=0 bitwise identical (0.3117), QF16=0 and
+       HFUSE=0 give 0.2944; a rebuilt libdense with the wave-64 lazy max
+       gate disabled (N>=999999) gives identical 0.3117 -> not the lazy
+       max, not a fast-path bug.  Isolated checks: X100 qkv unit test vs
+       OpenBLAS rel 6.7e-3; standalone X100 FFN with real layer-0 int8
+       blobs on rows 512..520 rel 1.66e-2 vs numpy.
+     - Speed N=521: en_tail arm0 3227 -> arm1 3085 ms (-142.7, -4.4 pct),
+       qkv-offload-off arm1 3131 (-121.6), build 11.0 s / 7.06 GB;
+       en_mixed arm0 3216 -> arm1 3161 (-55, -1.7 pct).
+       qwen8 en_mixed N=1024 auto x=6: 6635 -> 8386 ms (+26 pct) and ids
+       diverge (0/2) with logits rel 0.102 -> auto x>1 must not be used
+       for 7 GB models.
+     - Decision: keep the 4600 MB cap default (qwen8 stays A100; opt-in
+       TL_PREFILL_X100_CAPMB=0).  Note memory: the 7.06 GB x=1 build
+       concurrent with a 12 GB FlagGems pytest triggered an OOM kill on
+       the K3 (systemd-oomd); do not run it alongside the FlagGems suite.
+     - Harness /work/mahiru/tl-campaign/work/w100/ (w100_peval.py = wave
+       99 peval, w100_exact2.py/w100_exact3.py, w100_sim.py, w100_hyb.py,
+       logs); NUC copy ~/work/tilelang-w100/k3record/w100/.
