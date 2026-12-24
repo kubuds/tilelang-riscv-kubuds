@@ -4305,3 +4305,47 @@ variant is the only lever left for the near-tie flips.
      - Harness /work/mahiru/tl-campaign/work/w100/ (w100_peval.py = wave
        99 peval, w100_exact2.py/w100_exact3.py, w100_sim.py, w100_hyb.py,
        logs); NUC copy ~/work/tilelang-w100/k3record/w100/.
+
+131. wave 101 (2026-12-24): X100 host FFN helper ported to the DeepSeek-R1-
+     Distill-Qwen-1.5B prefill engine (riscv/ds1b_prefill.cpp).
+     - Includes x100_ffn.h; new TL_PREFILL_X100 (-1 auto, 0 off, >0 force),
+       TL_PREFILL_X100_CAPMB (default 4600 MB) and
+       ds1b_prefill_set/get_x100[_cfg|_stages|_capmb].  Only full 8-block
+       waves (nblk % 8 == 0, block mode, no col2/tail) are touched, so all
+       other lengths stay bitwise on the pre-existing path.  Attention sets
+       tl_prefill_attn_set_owrite(16*(nblk-x)) so the X100 blocks get fp32 O
+       while A100 blocks keep the A16 fast path; x100ffn::wait() runs before
+       lm_head and the next layer.
+     - Auto constants (K3, warm, independent processes): A100 FFN 8-block
+       wave 4.79 ms/layer; X100 busy 27.2 ms/layer at x=8 (stages/layer:
+       o 0.87, norm+res 0.41, gate+up 10.71, silu 1.31, qmid 1.00, down
+       12.38, res 0.16; job 755 ms / 28 layers), fit X0=0.10 + 3.39*x; only
+       x<=8 (measured point) and gain >= 0.35 ms/layer.  Auto chooses x=8
+       for nblk 48..72+ (N=760/768/896/1024/1152) and x=0 for N<=640 and
+       for non-multiple-of-8 block counts.
+     - Speed (same lib, independent processes, warm, load 2-3): N=768 921.2
+       -> 870.9 ms (-5.5 pct), N=896 1120.2 -> 1058.9 (-5.5), N=1024 1237.0
+       -> 1184.8 (-4.2 pct; three more pairs 1238.2->1184.7, 1237.5->1188.3,
+       zh_mix 1238.1->1184.2), N=1152 1460.1 -> 1368.7 (-6.3); N=640 x=0
+       unchanged 784.0 -> 780.9; forced x=8 at N=512 is slower (611.5 ->
+       778.9) and auto rejects it.  FFN bucket at N=1024 1072.8 -> 1019.8;
+       A100 split 970 ms (7 waves) vs X100 busy 755 ms -> X100 fits under
+       the 7 A100 waves; the remainder of the 1-wave saving is A100
+       contention from the X100 threads (remaining 7 waves +3-8 pct).
+       One-time int8 weight build 2.09 s / 1269 MB per process (first x>0
+       call); N=1024 warmup 1443 -> 3489 ms includes it.
+     - Correctness (w101d vs x0, same lib): N=128/256/445/512/640 BITWISE
+       logits maxdiff 0.0 (x=0 path unchanged; matches installed w99 at
+       N=1024 x=0 bitwise too); N=760 (nblk 48, partial last block in X100
+       range), 768, 896, 1024 and zh_mix N=1024 logits maxdiff 0.34-0.52
+       rel 2.5-3.3e-2, greedy 16 ids identical at every length and prompt;
+       auto repeat and auto vs forced x=8 bitwise identical; cap test
+       CAPMB=100 prints one message and falls back to x=0 bitwise equal.
+     - Regression: TL_PRELOAD=1 via tlrun per file: cpu 9 files 88 passed,
+       llvm 5 files 18 passed; qwen06 prefill smoke N=128 64.7 ms first 6551;
+       installed smoke ds1b N=1024 auto 1184.8 ms ids 16/16.
+     - Install: libime2bridge.so <- w101d 10dac7a72d1515c6dec9e86f6f092539
+       (backup libime2bridge.pre-w101.so = w99 46d5381a27a3ec639ab9ec608c14daea;
+       libime2bridge.w101.so saved); libds7b.so/libdense.so unchanged.
+       Harness /work/mahiru/tl-campaign/work/w101/ (w101_ds1b.py);
+       NUC copy ~/work/tilelang-w101/k3record/w101/.
