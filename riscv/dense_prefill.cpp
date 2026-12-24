@@ -309,6 +309,11 @@ extern "C" void dense_prefill_set_x100_qkv(int v) { dpf::g_x100_qkv = v ? 1 : 0;
 extern "C" int dense_prefill_get_x100_qkv_cfg() { return dpf::g_x100_qkv; }
 extern "C" void dense_prefill_get_x100_qkv(double * out) { if (out) x100ffn::qkv_stats(out); }
 extern "C" void dense_prefill_set_x100_capmb(int v) { dpf::g_x100_capmb = v; dpf::g_x100_denied = 0; }
+// wave 102: X100 panel byte budget per worker (0 = default 532480 B)
+extern "C" void dense_prefill_set_x100_pb(long long v) { x100ffn::set_panel_budget((size_t)v); }
+extern "C" long long dense_prefill_get_x100_pb() { return (long long)x100ffn::panel_budget(); }
+// wave 102: row-group-outer GEMM order (-1 auto, 0 off, 1 on)
+extern "C" void dense_prefill_set_x100_rgo(int v) { x100ffn::set_rgo(v); }
 
 // st_main: the caller's 4-core stream (the decode graph's own stream).
 extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb, int n, int maxT) {
@@ -379,6 +384,8 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     if (const char * e = getenv("TL_PREFILL_X100")) g_x100 = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_QKV")) g_x100_qkv = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_X100_CAPMB")) g_x100_capmb = atoi(e);
+    if (const char * e = getenv("TL_PREFILL_X100_PB")) x100ffn::set_panel_budget((size_t)atoll(e));
+    if (const char * e = getenv("TL_PREFILL_X100_RGO")) x100ffn::set_rgo(atoi(e));
     if (g_xor_want && ensure_xor(a) != 0 && !g_xor_built) {
         fprintf(stderr, "dense_prefill: pre-XOR weights unavailable, in-kernel XOR kept\n");
         g_xor_want = 0;
@@ -643,22 +650,39 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 // against qwen4/qwen25/llama (M = millions of weights per layer;
                 // the FFN bucket includes o_proj).  A100 waves are linear in M.
                 // X100 job(x) = first-block DDR read of all int8 weights (14.8 GB/s)
-                // + x * compute (0.075 ms/M) + (x-1) * DDR re-read of the matrices
-                // whose 7-worker panel set exceeds the ~4 MB L2 (llama/4B K>=2560).
-                // This keeps x>1 off the large models where panels thrash.
+                // + x * compute (0.075 ms/M; 0.087 on the wave-102 rgo shapes) +
+                // (x-1) * DDR re-read of any matrix whose 7-worker panel set still
+                // exceeds the ~4 MB L2 after the wave-102 panel cap.
                 const int qw = nh * hd, kw = nkv * hd;
                 const double Mff = ((double)qw * hid + 3.0 * ff * hid) / 1e6;
                 const double Mq = ((double)qw * hid + 2.0 * kw * hid) / 1e6;
                 const double A = 0.264 + 0.1046 * Mff, Aq = 0.111 + 0.1095 * Mq;
+                // wave 102: mirrors x100_ffn.h team_gemm_multi (rgo auto when
+                // 3*tile_bytes > 57344, panel byte budget 166400 there else
+                // 532480), so the wave-99 thrash term drops to 0 on llama/qwen4.
                 auto xpanel = [&](int K) {
-                    const int P = (K >= ff) ? 1 : ((K >= 2048) ? 32 : 16);
-                    return 7.0 * P * 8.0 * K * 1.016;
+                    int P = (K >= ff) ? 1 : ((K >= 2048) ? 32 : 16);
+                    const double tb = (double)(K / 256) * 2080.0;
+                    if (K < ff) {
+                        const double budget = (3.0 * tb > 57344.0) ? 166400.0 : 532480.0;
+                        const int pmax = (int)(budget / tb);
+                        if (pmax >= 1 && P > pmax) P = pmax;
+                    }
+                    return 7.0 * (double)P * tb;
                 };
                 auto xthrash = [&](int Nm, int Km) {
                     return xpanel(Km) > 4.0e6 ? (double)Nm * Km * 1.016 / 1e6 / 15.0 : 0.0;
                 };
                 const double XF = Mff * 1.016 / 14.8;
-                const double XPc = 0.075 * Mff;
+                // wave 102: measured per-block rate.  rgo shapes: 0.085 ms/M
+                // (qwen4 x=8 63.7 ms/layer at the 166400 B cap, llama 66.2).
+                // Non-rgo dense: 0.075 for FF<=6144 (qwen17 calibration) and a
+                // linear FF penalty that reproduces qwen25 ff=11008 (0.108 ms/M,
+                // x=8 measured 66.9 ms/layer vs 62.0 A100 8 waves -> must stay x=0).
+                const bool rgo_shape = (hid >= 2560);
+                const double xrate = rgo_shape ? 0.085
+                    : 0.075 * (1.0 + std::max(0.0, (double)(ff - 6144)) / 8192.0);
+                const double XPc = xrate * Mff;
                 const double XPt = xthrash(hid, qw) + xthrash(ff, hid) + xthrash(ff, hid) + xthrash(hid, ff);
                 const double XQF = Mq * 1.016 / 14.8;
                 const double XQPc = 0.058 * Mq;
@@ -682,6 +706,11 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 double best = 1e30;
                 int bx = 0;
                 for (int x = 1; x < nblk && x <= 24; ++x) {
+                    // wave 102: dense auto only takes whole-wave x values (no
+                    // tail-mode reliance): qwen4 x=4 at N=512 and x=6 at N=768
+                    // measured 8 and 5 pct SLOWER, qwen25 x=6 at N=1024 1.6 pct
+                    // slower (the tail model undercosted the dense tail path).
+                    if ((((int)nblk - x) & 7) != 0) continue;
                     const int nr = (int)nblk - x;
                     const double jf = XF + (double)x * XPc + (double)(x - 1) * XPt;
                     const double jq = XQF + (double)x * XQPc + (double)(x - 1) * XQPt;

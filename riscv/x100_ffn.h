@@ -281,6 +281,24 @@ static void a8_set_row(uint8_t * A8, int K, int row, const float * x, int valid)
     }
 }
 
+// wave 102: panel cap.  The wave-95 heuristic used a fixed 32 output tiles for
+// K>=2048; at K>=2560 that makes the 4 sibling workers B panels exceed the
+// 4 MB cluster L2 (qwen4/llama/qwen8 shapes) and B is re-read from DDR every
+// block (x>1 thrash).  Cap P so 4 workers x P x tile_bytes stays under the
+// budget (default 532480 B per worker = 32 x the 16640 B qwen06/qwen17 tile
+// that measured fine).  dense_prefill_set_x100_pb() / TL_PREFILL_X100_PB
+// override the budget in bytes (0 = default).
+static size_t g_pbudget = 0;   // 0 = auto per shape (166400 rgo, 532480 else)
+static void set_panel_budget(size_t v) { g_pbudget = v; }
+static size_t panel_budget() { return g_pbudget; }
+// wave 102: row-group-outer order inside a panel (for K >= ~2560): with
+// rg outer, one 8-row A tile (8.125*K bytes) stays in the 64 KB L1 across
+// the whole P-tile panel while B streams from L2, instead of A0+A1+B
+// (24.4*K) exceeding L1 and re-reading A per tile (llama K=3072, qwen4
+// K=2560).  -1 auto (3*tile_bytes > 57344), 0 off, 1 on.
+static int g_rgo = -1;
+static void set_rgo(int v) { g_rgo = v; }
+
 // One team job runs a GEMM over all xb block tiles; the outer loop is the output
 // tile so the B tile (8-25 KB for one 8-col strip) is reused across blocks.
 static void team_gemm_multi(const uint8_t * A8, const uint8_t * B8, int N, int K,
@@ -293,20 +311,37 @@ static void team_gemm_multi(const uint8_t * A8, const uint8_t * B8, int N, int K
     // Panel over P output tiles with b inside so the A tiles stay in L1 while
     // the B tile is reused across blocks (probe: gate 3072x1024 xb=8 441 -> 865
     // GFLOPS at P=16; down K=3072 prefers P=1, 469 GFLOPS).
-    const int P = (K >= D_FF) ? 1 : ((K >= 2048) ? 32 : 16);
+    int P = (K >= D_FF) ? 1 : ((K >= 2048) ? 32 : 16);
     const int nt0 = (ntl * tid) / NW, nt1 = (ntl * (tid + 1)) / NW;
+    const bool rgo_auto = (3 * tile_bytes > 57344);
+    const bool rgo = (g_rgo >= 0) ? (g_rgo != 0) : rgo_auto;
+    if (K < D_FF) {
+        const size_t budget = g_pbudget ? g_pbudget : (rgo_auto ? 166400 : 532480);
+        const int pmax = (int)(budget / tile_bytes);
+        if (pmax >= 1 && P > pmax) P = pmax;
+    }
     for (int p = nt0; p < nt1; p += P) {
         const int pe = (p + P < nt1) ? p + P : nt1;
         for (int b = 0; b < xb; ++b) {
             const uint8_t * ab = A8 + (size_t)b * D_A8STRIDE;
             float * yb = Y + (size_t)b * D_YSTRIDE;
-            for (int nt = p; nt < pe; ++nt) {
-                const uint8_t * bn = B8 + (size_t)nt * tile_bytes;
-                for (int rg = 0; rg < 2; ++rg)
-                    x100_gemm_m8n8_i8_blk((const int8_t *)(ab + (size_t)rg * tile_bytes),
-                                          (const int8_t *)bn,
-                                          yb + (size_t)(rg * 8) * N + nt * 8,
-                                          N, K16B, nb);
+            if (rgo) {
+                for (int rg = 0; rg < 2; ++rg) {
+                    const int8_t * ar = (const int8_t *)(ab + (size_t)rg * tile_bytes);
+                    float * yr = yb + (size_t)(rg * 8) * N;
+                    for (int nt = p; nt < pe; ++nt)
+                        x100_gemm_m8n8_i8_blk(ar, (const int8_t *)(B8 + (size_t)nt * tile_bytes),
+                                              yr + nt * 8, N, K16B, nb);
+                }
+            } else {
+                for (int nt = p; nt < pe; ++nt) {
+                    const uint8_t * bn = B8 + (size_t)nt * tile_bytes;
+                    for (int rg = 0; rg < 2; ++rg)
+                        x100_gemm_m8n8_i8_blk((const int8_t *)(ab + (size_t)rg * tile_bytes),
+                                              (const int8_t *)bn,
+                                              yb + (size_t)(rg * 8) * N + nt * 8,
+                                              N, K16B, nb);
+                }
             }
         }
     }

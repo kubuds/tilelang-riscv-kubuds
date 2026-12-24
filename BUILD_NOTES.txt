@@ -4349,3 +4349,61 @@ variant is the only lever left for the near-tie flips.
        libime2bridge.w101.so saved); libds7b.so/libdense.so unchanged.
        Harness /work/mahiru/tl-campaign/work/w101/ (w101_ds1b.py);
        NUC copy ~/work/tilelang-w101/k3record/w101/.
+
+132. wave 102 (2026-12-24): dense X100 GEMM panel cap + row-group-outer order
+     (qwen4 N=1024 x=8 -5.7 pct, llama -1.8 pct, in-panel bitwise).
+     - Background: wave 99 kept P=32 output tiles for K>=2048 in
+       x100ffn::team_gemm_multi.  At K>=2560 the 7-worker panel set exceeds the
+       4 MB cluster L2 and B is re-read from DDR per block; the loop order
+       (for nt: rg 0,1) also has A0+A1+B = 24.4*K bytes exceeding the 64 KB L1
+       at K>=2560, re-reading A per output tile.  Measured X100 FFN job at x=8
+       was 83.0 ms/layer on qwen4 and 95.6 on llama (old P=32).
+     - Change (riscv/x100_ffn.h): (1) panel byte budget: P capped so
+       P*tile_bytes <= budget; auto per shape 166400 B when 3*tile_bytes >
+       57344 (rgo shapes: qwen4 K=2560, llama 3072, qwen8 4096) else 532480 B;
+       TL_PREFILL_X100_PB / dense_prefill_set_x100_pb override (0 = auto).
+       (2) row-group-outer order (for rg 0,1: for nt in panel) when
+       3*tile_bytes > 57344, so one 8-row A tile (8.125*K bytes) stays in L1
+       across the panel; TL_PREFILL_X100_RGO / dense_prefill_set_x100_rgo
+       (-1 auto, 0 off, 1 on).  qwen06/qwen17/ds1b shapes keep old P and loop
+       order (K<=2048, 3*tile_bytes <= 49920 < 57344).
+     - Bitwise: every panel budget and rgo on/off gives identical logits
+       (qwen4 N=1024 x=8 maxdiff 0.0 across pb 2e9/532480/332800/166400/83200,
+       llama same); x=8 vs x=0 logits maxdiff 0.51 rel 4.58e-2 (qwen4), 0.24
+       rel 1.82e-2 (llama), greedy ids 4/4.
+     - Speed, same-process alternating A/B (w102_ab.py, 3 rounds, en_mixed,
+       N=1024, load 2.7, med of 3): qwen4 x=0 3393.8 -> x=8 3200.6 ms (-5.7 pct;
+       samples 3361/3394/3401 vs 3188/3201/3248), X100 busy 63.3 ms/layer
+       (old P=32 83.0, pb-cap-only 67.9); llama x=0 2707.3 -> x=8 2659.7 ms
+       (-1.8 pct; 2687/2707/2734 vs 2632/2660/2718), X100 busy 74.1 ms/layer
+       (old 95.6, pb-cap-only 82.9).  Stage split qwen4 (pb166+rgo): o 6.2,
+       gate+up 26.2, silu 1.7, qmid 1.4, down 27.9 ms/layer vs old P=32:
+       10.4/36.9/1.7/1.4/22.7; qwen4 qkv offload saves 42 ms at N=1024.
+     - Auto model (riscv/dense_prefill.cpp): xpanel mirrors the cap (thrash
+       term 0 on qwen4/llama); xrate 0.085 ms/M rgo shapes, 0.075 at ff<=6144
+       rising by (ff-6144)/8192 for non-rgo (qwen25 ff=11008 -> 0.108 ms/M);
+       candidate x must leave whole 8-block waves ((nblk-x)%8==0) on every
+       dense model.  Without the mask auto picked tail x values that measured
+       SLOWER: qwen4 x=4 N=512 +7.9 pct, x=6 N=768 +4.6 pct, qwen25 x=6
+       N=1024 +1.6 pct (the dense tail path is weaker than the wave-98 model).
+       Tradeoff: qwen17 N=512 now stays x=0 (wave 99 picked x=4, -1.5 pct at
+       that length); qwen17 N=445 x=4 (-7.3 pct) and N=1024 x=8 (-5.6 pct)
+       unchanged; qwen4/llama N=521 x=1 (-2.6 / -0.2..-0.9 pct) unchanged.
+     - Validation (w102f): qwen25 N=1024 auto x=0 bitwise equal (wave-99 model
+       picks x=8 = +7.6 pct regression); qwen4 N=512/768 x=0 bitwise; qwen4
+       N=1024 en_tail x=8 maxdiff 0.68 rel 6.0e-2 ids 2/2; llama N=1024 x=8
+       ids 2/2; qwen06 prefill smoke vs w101: N=128 64.3 vs 64.2 ms first 6551,
+       N=1024 1208.2 vs 1202.6 ms first 311.
+     - Regression: TL_PRELOAD=1 via tlrun per file: cpu 9 files 88 passed,
+       llvm 5 files 18 passed.  Install: libdense.so <- w102f
+       b4ff91d10ebfdc60cb25c039f6790574 (backup libdense.pre-w102.so = w99c
+       40c7d5c0044936e2f1c07c9eb873f149); libime2bridge.so <- w102f
+       ce78d3343fb377149909ddeacbc01967 (backup libime2bridge.pre-w102.so =
+       w101d 10dac7a72d1515c6dec9e86f6f092539); libds7b.so unchanged.
+       Harness /work/mahiru/tl-campaign/work/w102/ (w102_peval.py, w102_ab.py);
+       NUC copy ~/work/tilelang-w102/k3record/w102/.
+     - Next: (a) DS-7B FFN helper now has rgo + 166400 cap ready for K=3584,
+       blocked only by the 6.6 GB int8 blob cap/memory; (b) down GEMM is L2
+       bandwidth bound (~35 GB/s aggregate, 23-31 ms/layer, 40 pct of job);
+       needs K-chunked accumulation, not a panel tweak; (c) ~10 pct contention
+       on the 7 A100 waves while X100 runs 7 threads caps the N=1024 win.
