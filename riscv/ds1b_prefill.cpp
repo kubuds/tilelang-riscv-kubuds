@@ -518,15 +518,16 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             if (g_x100 > 0) {
                 if (align_ok) x100x = std::min((int)g_x100, (int)nblk - 1);
             } else if (align_ok) {
-                // wave 101 constants for DS-1.5B, measured on K3 (warm,
-                // independent processes): A100 FFN 8-block wave A = 4.79
-                // ms/layer (ffn bucket 1073 ms / 28 layers / 8 waves); X100
-                // FFN job busy = 27.2 ms/layer at x=8 (get_x100; stages
-                // o 0.9 + gu 10.7 + down 12.2 + silu/quant/norm 2.6), fitted
-                // as X0 + x * 3.39.  Auto only considers x <= 8 (the measured
-                // point); a candidate must drop whole A100 waves.
+                // wave 101 constants for DS-1.5B, re-measured in wave 104
+                // after the wave-103 down-GEMM change (warm, K3): A100 FFN
+                // 8-block wave A = 4.79 ms/layer unchanged; X100 FFN job busy
+                // = 25.1 ms/layer at x=8 (get_x100; stages o 1.09 + gu 13.89
+                // + down 6.66 + silu/quant/norm 3.2), fitted as X0 + x * 3.11.
+                // Auto only considers x <= 8 (the measured point); a candidate
+                // must drop whole A100 waves (nblk 40 / N=640 is still rejected:
+                // 25.1 vs 5 A100 waves 23.95).
                 const double A = 4.79;
-                const double X0 = 0.10, XPB = 3.39;
+                const double X0 = 0.20, XPB = 3.11;
                 const double base = (double)(nblk / 8) * A;
                 double best = 1e30;
                 int bx = 0;

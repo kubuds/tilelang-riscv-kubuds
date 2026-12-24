@@ -674,14 +674,14 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                     return xpanel(Km) > 4.0e6 ? (double)Nm * Km * 1.016 / 1e6 / 15.0 : 0.0;
                 };
                 const double XF = Mff * 1.016 / 14.8;
-                // wave 102: measured per-block rate.  rgo shapes: 0.085 ms/M
-                // (qwen4 x=8 63.7 ms/layer at the 166400 B cap, llama 66.2).
-                // Non-rgo dense: 0.075 for FF<=6144 (qwen17 calibration) and a
-                // linear FF penalty that reproduces qwen25 ff=11008 (0.108 ms/M,
-                // x=8 measured 66.9 ms/layer vs 62.0 A100 8 waves -> must stay x=0).
+                // wave 104: refit after the wave-103 down-GEMM change (warm,
+                // K3 x=8 get_x100 busy/layer: qwen17 26.9, qwen4 58.3,
+                // qwen25 45.9, llama 61.5 ms).  Per-block rate = (busy - XF)/8:
+                // qwen17 0.0716 ms/M, qwen25 0.0713 (ff=11008 is now the same
+                // as ff=6144: the wave-102 FF penalty described the old down
+                // stage), qwen4 0.0770, llama 0.0819; rgo shapes keep 0.080.
                 const bool rgo_shape = (hid >= 2560);
-                const double xrate = rgo_shape ? 0.085
-                    : 0.075 * (1.0 + std::max(0.0, (double)(ff - 6144)) / 8192.0);
+                const double xrate = rgo_shape ? 0.080 : 0.0715;
                 const double XPc = xrate * Mff;
                 const double XPt = xthrash(hid, qw) + xthrash(ff, hid) + xthrash(ff, hid) + xthrash(hid, ff);
                 const double XQF = Mq * 1.016 / 14.8;
@@ -705,7 +705,11 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 const double base = base_f + (qkv_ok ? base_q : 0.0);
                 double best = 1e30;
                 int bx = 0;
-                for (int x = 1; x < nblk && x <= 24; ++x) {
+                // wave 104: cap the search at x=11 (qwen25 N=1060 x=11 and
+                // N=1200 x=11 win 1.7/5.0 pct; x=12 at N=1216 was measured
+                // +0.25 pct, and the FP32 Y staging grows linearly with x,
+                // pushing past the 4 MB L2 for FF >= 8192 at large x).
+                for (int x = 1; x < nblk && x <= 11; ++x) {
                     // wave 102: dense auto only takes whole-wave x values (no
                     // tail-mode reliance): qwen4 x=4 at N=512 and x=6 at N=768
                     // measured 8 and 5 pct SLOWER, qwen25 x=6 at N=1024 1.6 pct
@@ -714,11 +718,16 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                     const int nr = (int)nblk - x;
                     const double jf = XF + (double)x * XPc + (double)(x - 1) * XPt;
                     const double jq = XQF + (double)x * XQPc + (double)(x - 1) * XQPt;
-                    const double wf = std::max(acost(nr, A, tf), jf);
-                    const double wq = qkv_ok ? std::max(acost(nr, Aq, tq), jq) : 0.0;
-                    // small shared-DDR contention term (0.3 x the int8 read time)
-                    const double cont = 0.30 * (Mff + (qkv_ok ? Mq : 0.0)) * 1.016 / 20.0;
-                    const double w = wf + wq + cont;
+                    // wave 104: while the X100 job runs, the A100 waves slow by
+                    // ~12 pct of the overlap (measured x=8 vs x=0: qwen17
+                    // 32.1 -> 34.9 ms/layer, qwen4 62.8 -> 70.6, qwen25 54.7 ->
+                    // 58.2, llama 65.9 -> 68.9; qwen17 nblk 67 x=11 32.6 -> 36.5
+                    // with a 35.5 ms job); the X100 job itself is nearly
+                    // untouched (wall = max(A100 + 0.12 * job, job)).
+                    const double wf = std::max(acost(nr, A, tf) + 0.12 * jf, jf);
+                    const double wq = qkv_ok
+                        ? std::max(acost(nr, Aq, tq) + 0.12 * jq, jq) : 0.0;
+                    const double w = wf + wq;
                     if (w < best - 1e-9) { best = w; bx = x; }
                 }
                 if (best < base - 0.35) x100x = bx;
