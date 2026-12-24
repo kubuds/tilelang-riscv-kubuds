@@ -386,36 +386,70 @@ static void build_B8_q4(const void * q4, int N, int K, int8_t * out) {
 
 // Quantize one row of a 16-row activation tile into the A8 layout
 // (two 8-row tiles, per BK block: (BK/16)*128 B int8 chunks then 32 B scales).
+// wave 105: vectorized (absmax m4, quantize m4 -> vfcvt RNE -> clamp -> i16m2
+// -> i8m1, four 8-byte slot stores per 32 k elements).  Same arithmetic as the
+// scalar path: d = mx * (1/127), q = round_even(x * (127/mx)) clamped +-127
+// (the scalar source x/d is contracted to x * (127/mx) by -ffast-math; the
+// vector path reproduces the same mul+round per element, bitwise equal --
+// verified in w105_probe.cpp and engine logits maxdiff 0.0).
 static void a8_set_row(uint8_t * A8, int K, int row, const float * x, int valid) {
     const int nb = K / BK;
     const int r8 = row % 8, rg = r8 / 4, rl = r8 % 4;
+    const float INV127 = 1.0f / 127.0f;
     for (int blk = 0; blk < nb; ++blk) {
         uint8_t * base = A8 + (((size_t)(row / 8) * nb) + blk) * BLK_BYTES;
         float * sc = (float *)(base + (size_t)K16B * 128);
-        if (valid) {
-            const float * xb = x + (size_t)blk * BK;
-            float mx = 0.0f;
-            for (int k = 0; k < BK; ++k) {
-                const float a = fabsf(xb[k]);
-                if (a > mx) mx = a;
-            }
-            float d = mx / 127.0f;
-            if (d < 1e-30f) d = 1e-30f;
-            sc[r8] = d;
-            for (int k = 0; k < BK; ++k) {
-                int qi = (int)lrintf(xb[k] / d);
-                if (qi > 127) qi = 127;
-                else if (qi < -127) qi = -127;
-                const int c = k / 16, kh = (k % 16) / 8, jj = k % 8;
-                base[(size_t)c * 128 + (rg * 2 + kh) * 32 + rl * 8 + jj] =
-                    (uint8_t)(int8_t)qi;
-            }
-        } else {
+        if (!valid) {
             sc[r8] = 1e-30f;
-            for (int k = 0; k < BK; ++k) {
-                const int c = k / 16, kh = (k % 16) / 8, jj = k % 8;
-                base[(size_t)c * 128 + (rg * 2 + kh) * 32 + rl * 8 + jj] = 0;
+            uint64_t z = 0;
+            for (int c = 0; c < K16B; ++c) {
+                memcpy(base + (size_t)c * 128 + (size_t)(rg * 2) * 32 + rl * 8, &z, 8);
+                memcpy(base + (size_t)c * 128 + (size_t)(rg * 2 + 1) * 32 + rl * 8, &z, 8);
             }
+            continue;
+        }
+        const float * xb = x + (size_t)blk * BK;
+        const size_t vlmax = __riscv_vsetvl_e32m4((size_t)BK);
+        vfloat32m4_t vmx = __riscv_vfmv_v_f_f32m4(0.0f, vlmax);
+        int k = 0;
+        while (k < BK) {
+            size_t vl = __riscv_vsetvl_e32m4((size_t)(BK - k));
+            vfloat32m4_t v = __riscv_vle32_v_f32m4(xb + k, vl);
+            vmx = __riscv_vfmax_vv_f32m4(vmx, __riscv_vfabs_v_f32m4(v, vl), vl);
+            k += (int)vl;
+        }
+        const size_t vl1 = __riscv_vsetvl_e32m1((size_t)1);
+        vfloat32m1_t vz = __riscv_vfmv_v_f_f32m1(0.0f, vl1);
+        vfloat32m1_t vred = __riscv_vfredmax_vs_f32m4_f32m1(vmx, vz, vlmax);
+        const float mx = __riscv_vfmv_f_s_f32m1_f32(vred);
+        float d = mx * INV127;
+        const float invd = (d < 1e-30f) ? 1e30f : (127.0f / mx);
+        if (d < 1e-30f) d = 1e-30f;
+        sc[r8] = d;
+        k = 0;
+        while (k < BK) {
+            size_t vl = __riscv_vsetvl_e32m4((size_t)(BK - k < 32 ? BK - k : 32));
+            vfloat32m4_t xv = __riscv_vle32_v_f32m4(xb + k, vl);
+            vfloat32m4_t qv = __riscv_vfmul_vf_f32m4(xv, invd, vl);
+            vint32m4_t qi = __riscv_vfcvt_x_f_v_i32m4(qv, vl);
+            qi = __riscv_vmax_vx_i32m4(qi, -127, vl);
+            qi = __riscv_vmin_vx_i32m4(qi, 127, vl);
+            vint16m2_t hi = __riscv_vncvt_x_x_w_i16m2(qi, vl);
+            vint8m1_t bi = __riscv_vncvt_x_x_w_i8m1(hi, vl);
+            const int c = k / 16;
+            int8_t * p0 = (int8_t *)(base + (size_t)c * 128 + (size_t)(rg * 2) * 32 + rl * 8);
+            int8_t * p1 = (int8_t *)(base + (size_t)c * 128 + (size_t)(rg * 2 + 1) * 32 + rl * 8);
+            int8_t * p2 = (int8_t *)(base + (size_t)(c + 1) * 128 + (size_t)(rg * 2) * 32 + rl * 8);
+            int8_t * p3 = (int8_t *)(base + (size_t)(c + 1) * 128 + (size_t)(rg * 2 + 1) * 32 + rl * 8);
+            const size_t vl32 = __riscv_vsetvl_e8m1((size_t)32);
+            __riscv_vse8_v_i8m1(p0, bi, 8);
+            vint8m1_t b1 = __riscv_vslidedown_vx_i8m1(bi, 8, vl32);
+            __riscv_vse8_v_i8m1(p1, b1, 8);
+            vint8m1_t b2 = __riscv_vslidedown_vx_i8m1(bi, 16, vl32);
+            __riscv_vse8_v_i8m1(p2, b2, 8);
+            vint8m1_t b3 = __riscv_vslidedown_vx_i8m1(bi, 24, vl32);
+            __riscv_vse8_v_i8m1(p3, b3, 8);
+            k += 32;
         }
     }
 }
@@ -550,34 +584,35 @@ static void team_gemm_multi(const uint8_t * A8, const uint8_t * B8, int N, int K
 }
 
 // Vector silu(g) * u over one row (same exp2 poly + rec7 arithmetic as the
-// engine's wave-78 f16 silu; o may alias g).
+// engine's wave-78 f16 silu; o may alias g).  wave 105: LMUL m1 -> m4 (X100
+// VLEN=256: 8 -> 32 lanes per vector op, bitwise equal per element).
 static void silu_mul_row(const float * g, const float * u, float * o, int n) {
     const float NL2E = -1.4426950408889634f;
     const float EC0 = 0.054602537f, EC1 = 0.241924296f, EC2 = 0.693316513f;
     int j = 0;
     while (j < n) {
-        size_t vl = __riscv_vsetvl_e32m1((size_t)(n - j));
-        vfloat32m1_t x = __riscv_vle32_v_f32m1(g + j, vl);
-        vfloat32m1_t uu = __riscv_vle32_v_f32m1(u + j, vl);
-        vfloat32m1_t z = __riscv_vfmul_vf_f32m1(x, NL2E, vl);
-        z = __riscv_vfmax_vf_f32m1(z, -115.4156f, vl);
-        z = __riscv_vfmin_vf_f32m1(z, 115.4156f, vl);
-        vint32m1_t ni = __riscv_vfcvt_x_f_v_i32m1(z, vl);
-        vfloat32m1_t f = __riscv_vfsub_vv_f32m1(z, __riscv_vfcvt_f_x_v_f32m1(ni, vl), vl);
-        vfloat32m1_t p = __riscv_vfmul_vf_f32m1(f, EC0, vl);
-        p = __riscv_vfadd_vf_f32m1(p, EC1, vl);
-        p = __riscv_vfmul_vv_f32m1(p, f, vl);
-        p = __riscv_vfadd_vf_f32m1(p, EC2, vl);
-        p = __riscv_vfmul_vv_f32m1(p, f, vl);
-        p = __riscv_vfadd_vf_f32m1(p, 1.0f, vl);
-        vint32m1_t eb = __riscv_vsll_vx_i32m1(__riscv_vadd_vx_i32m1(ni, 127, vl), 23, vl);
-        vfloat32m1_t e = __riscv_vfmul_vv_f32m1(p, __riscv_vreinterpret_v_i32m1_f32m1(eb), vl);
-        vfloat32m1_t den = __riscv_vfadd_vf_f32m1(e, 1.0f, vl);
-        vfloat32m1_t sig = __riscv_vfrec7_v_f32m1(den, vl);
-        sig = __riscv_vfmul_vv_f32m1(sig, __riscv_vfrsub_vf_f32m1(__riscv_vfmul_vv_f32m1(den, sig, vl), 2.0f, vl), vl);
-        sig = __riscv_vfmul_vv_f32m1(sig, __riscv_vfrsub_vf_f32m1(__riscv_vfmul_vv_f32m1(den, sig, vl), 2.0f, vl), vl);
-        vfloat32m1_t r = __riscv_vfmul_vv_f32m1(__riscv_vfmul_vv_f32m1(x, sig, vl), uu, vl);
-        __riscv_vse32_v_f32m1(o + j, r, vl);
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - j));
+        vfloat32m4_t x = __riscv_vle32_v_f32m4(g + j, vl);
+        vfloat32m4_t uu = __riscv_vle32_v_f32m4(u + j, vl);
+        vfloat32m4_t z = __riscv_vfmul_vf_f32m4(x, NL2E, vl);
+        z = __riscv_vfmax_vf_f32m4(z, -115.4156f, vl);
+        z = __riscv_vfmin_vf_f32m4(z, 115.4156f, vl);
+        vint32m4_t ni = __riscv_vfcvt_x_f_v_i32m4(z, vl);
+        vfloat32m4_t f = __riscv_vfsub_vv_f32m4(z, __riscv_vfcvt_f_x_v_f32m4(ni, vl), vl);
+        vfloat32m4_t p = __riscv_vfmul_vf_f32m4(f, EC0, vl);
+        p = __riscv_vfadd_vf_f32m4(p, EC1, vl);
+        p = __riscv_vfmul_vv_f32m4(p, f, vl);
+        p = __riscv_vfadd_vf_f32m4(p, EC2, vl);
+        p = __riscv_vfmul_vv_f32m4(p, f, vl);
+        p = __riscv_vfadd_vf_f32m4(p, 1.0f, vl);
+        vint32m4_t eb = __riscv_vsll_vx_i32m4(__riscv_vadd_vx_i32m4(ni, 127, vl), 23, vl);
+        vfloat32m4_t e = __riscv_vfmul_vv_f32m4(p, __riscv_vreinterpret_v_i32m4_f32m4(eb), vl);
+        vfloat32m4_t den = __riscv_vfadd_vf_f32m4(e, 1.0f, vl);
+        vfloat32m4_t sig = __riscv_vfrec7_v_f32m4(den, vl);
+        sig = __riscv_vfmul_vv_f32m4(sig, __riscv_vfrsub_vf_f32m4(__riscv_vfmul_vv_f32m4(den, sig, vl), 2.0f, vl), vl);
+        sig = __riscv_vfmul_vv_f32m4(sig, __riscv_vfrsub_vf_f32m4(__riscv_vfmul_vv_f32m4(den, sig, vl), 2.0f, vl), vl);
+        vfloat32m4_t r = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vv_f32m4(x, sig, vl), uu, vl);
+        __riscv_vse32_v_f32m4(o + j, r, vl);
         j += (int)vl;
     }
 }
@@ -588,6 +623,7 @@ static const int8_t * g_W[XNLMAX][7] = {{nullptr}};
 static int8_t * g_wb = nullptr;
 static uint8_t * g_A8 = nullptr;
 static float * g_Y0 = nullptr, * g_Y1 = nullptr;
+static float * g_S = nullptr;   // wave 105: per-thread row scratch for the fused silu+quant stage
 static double g_build_ms = 0.0, g_busy_ms = 0.0;
 static long g_blocks = 0;
 static int g_ready = 0;
@@ -614,8 +650,8 @@ static int build_weights(const void * const * wq, const void * const * wk, const
         bool same = (wq[0] == g_wq0);
         for (int i = 0; i < 5; ++i) if (sig[i] != g_sig[i]) same = false;
         if (same) return 0;
-        free(g_wb); free(g_A8); free(g_Y0); free(g_Y1);
-        g_wb = nullptr; g_A8 = nullptr; g_Y0 = nullptr; g_Y1 = nullptr;
+        free(g_wb); free(g_A8); free(g_Y0); free(g_Y1); free(g_S);
+        g_wb = nullptr; g_A8 = nullptr; g_Y0 = nullptr; g_Y1 = nullptr; g_S = nullptr;
         g_ready = 0;
     }
     if (hid <= 0 || nl <= 0 || nl > XNLMAX || hid > XHIDMAX) return -1;
@@ -644,7 +680,8 @@ static int build_weights(const void * const * wq, const void * const * wk, const
     g_A8 = (uint8_t *)aligned_alloc(64, (size_t)XMAX * D_A8STRIDE);
     g_Y0 = (float *)aligned_alloc(64, (size_t)XMAX * D_YSTRIDE * sizeof(float));
     g_Y1 = (float *)aligned_alloc(64, (size_t)XMAX * D_YSTRIDE * sizeof(float));
-    if (!g_A8 || !g_Y0 || !g_Y1) return -1;
+    g_S = (float *)aligned_alloc(64, (size_t)NW * D_FF * sizeof(float));
+    if (!g_A8 || !g_Y0 || !g_Y1 || !g_S) return -1;
     ensure_pool();
     for (int i = 0; i < 5; ++i) g_sig[i] = sig[i];
     g_wq0 = wq[0];
@@ -796,25 +833,29 @@ static void run_team(int tid, const Job & J) {
     team_gemm_multi(g_A8, (const uint8_t *)g_W[l][5], D_FF, D_HID, g_Y1, tid, xb);
     pthread_barrier_wait(&g_bar);
     XSTAGE(3);
-    // E. silu(gate) * up -> Y0
-    for (int rbi = tid; rbi < xb * 16; rbi += NW) {
-        const int b = rbi >> 4, r = rbi & 15;
-        const size_t off = (size_t)b * D_YSTRIDE + (size_t)r * D_FF;
-        silu_mul_row(g_Y0 + off, g_Y1 + off, g_Y0 + off, D_FF);
-    }
-    pthread_barrier_wait(&g_bar);
-    XSTAGE(4);
-    // F. quantize mid (K=FF)
+    // E+F (wave 105): fused silu(gate) * up + mid quantize.  The silu row goes
+    // into a per-thread L1-resident scratch (g_S) and is quantized straight to
+    // A8, dropping the Y0 write + re-read (2 x 16 x FF x 4 bytes per block) and
+    // one barrier.  Same per-element arithmetic as the separate stages
+    // (bitwise equal).
     for (int rbi = tid; rbi < xb * 16; rbi += NW) {
         const int b = rbi >> 4, r = rbi & 15;
         const int i0 = 16 * (b0 + b);
         int m = J.n - i0;
         if (m > 16) m = 16;
-        a8_set_row(g_A8 + (size_t)b * D_A8STRIDE, D_FF, r,
-                   g_Y0 + (size_t)b * D_YSTRIDE + (size_t)r * D_FF, r < m);
+        uint8_t * a8b = g_A8 + (size_t)b * D_A8STRIDE;
+        if (r < m) {
+            const size_t off = (size_t)b * D_YSTRIDE + (size_t)r * D_FF;
+            float * sr = g_S + (size_t)tid * D_FF;
+            silu_mul_row(g_Y0 + off, g_Y1 + off, sr, D_FF);
+            a8_set_row(a8b, D_FF, r, sr, 1);
+        } else {
+            a8_set_row(a8b, D_FF, r, nullptr, 0);
+        }
     }
     pthread_barrier_wait(&g_bar);
-    XSTAGE(5);
+    XSTAGE(4);
+    XSTAGE(5);   // stage 5 retired into 4
     // G. down GEMM (N=HID, K=FF)
     team_gemm_multi(g_A8, (const uint8_t *)g_W[l][6], D_HID, D_FF, g_Y1, tid, xb);
     pthread_barrier_wait(&g_bar);

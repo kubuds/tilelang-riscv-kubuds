@@ -2163,6 +2163,14 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_X100_QKV")) {
         g_x100_qkv = atoi(e) ? 1 : 0;
     }
+    // wave 105: expose the wave-102 X100 GEMM panel budget / row-group-outer
+    // knobs to this engine too (dense already had them); default auto.
+    if (const char * e = getenv("TL_PREFILL_X100_PB")) {
+        x100ffn::set_panel_budget((size_t)atoll(e));
+    }
+    if (const char * e = getenv("TL_PREFILL_X100_RGO")) {
+        x100ffn::set_rgo(atoi(e));
+    }
     m16_init_consts();
     struct timespec tt0;
     clock_gettime(CLOCK_MONOTONIC, &tt0);
@@ -2473,8 +2481,10 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 // X100 job curves stay linear to x=12 (job busy/block measured
                 // from get_x100: x=4 3.8-4.1, x=6 5.2-5.4, x=8 6.6-6.9, x=10
                 // 7.8-8.1, x=12 9.3-9.6 ms/layer FFN; qkv 0.21/block).
-                const double XF = 0.95, XP = 0.72;
-                const double XQF = 0.50, XQP = 0.21;
+                // wave 105: refit after the vectorized X100 staging + fused
+                // silu/quant (get_x100 busy curves measured warm on K3).
+                const double XF = 1.05, XP = 0.540;
+                const double XQF = 0.19, XQP = 0.244;
                 // measured tail extras (ms/layer over full waves): the wave-97
                 // estimates 0.60/0.78/1.085 and 0.212/0.308/0.441 understated
                 // the actual tail launches next to an X100 job (x>0 runs showed
@@ -3020,6 +3030,9 @@ extern "C" void qwen_prefill_get_times(double * attn_ms, double * total_ms,
 extern "C" void qwen_prefill_set_xor(int mode) { qg::g_xor_want = mode ? 1 : 0; }
 extern "C" int qwen_prefill_get_xor() { return qg::g_xor_on() ? 1 : 0; }
 extern "C" void qwen_prefill_set_x100(int v) { qg::g_x100 = v; }
+extern "C" void qwen_prefill_set_x100_pb(long long v) { x100ffn::set_panel_budget((size_t)v); }
+extern "C" long long qwen_prefill_get_x100_pb() { return (long long)x100ffn::panel_budget(); }
+extern "C" void qwen_prefill_set_x100_rgo(int v) { x100ffn::set_rgo(v); }
 extern "C" int qwen_prefill_get_x100_cfg() { return qg::g_x100; }
 // wave 95: X100 FFN helper stats: out[0]=busy ms summed over layers (start->all
 // workers done), out[1]=int8 weight build ms (first use), out[2]=blocks done.

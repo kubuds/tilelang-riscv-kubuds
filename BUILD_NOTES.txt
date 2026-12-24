@@ -4546,3 +4546,40 @@ variant is the only lever left for the near-tie flips.
        per-block cost rises above x=8 when x*16*FF*4 Y staging exceeds L2 (qwen25
        ~5.1 ms/block at x=8, 5.7-5.9 at x=11/12); an f16 Y staging variant could
        halve the footprint and lift the x<=11 cap.
+
+135. wave 105 (2026-12-25): X100 staging vectorized + fused silu/quant; qwen06
+     X100 auto refit (N=512 -1.7 pct, N=1024 -2.4 pct, logits bitwise for
+     unchanged selections).
+     - Change (riscv/x100_ffn.h): a8_set_row quantize loop vectorized (m4 absmax,
+       vfcvt RNE, clamp, i16m2/i8m1 narrow, four 8-byte slot stores; same mul+round
+       as the scalar -ffast-math path, verified bitwise in bench/w105_probe.cpp);
+       silu_mul_row LMUL m1->m4 (8->32 lanes on X100 VLEN=256, bitwise); silu+qmid
+       fused with a per-thread g_S row scratch (drops the Y0 write+re-read and one
+       barrier); affects every x>0 engine (qwen06, dense, ds1b).
+     - Change (riscv/qwen_graph.cpp): auto X100 job curves refit (XF 1.05, XP 0.54,
+       XQF 0.19, XQP 0.244 ms/layer; measured busy x=8/12/16 = 5.28/7.18/9.78 and
+       qkv 2.14/3.04/4.10 ms/layer) and TL_PREFILL_X100_PB/_RGO + qwen_prefill_
+       set_x100_pb/_rgo knobs exposed (default 0 = unchanged).
+     - Correctness: w105d vs installed lib, unchanged selections bitwise: qwen06
+       N=128/256/512/1024 logits maxdiff 0.0 (ids0 6551/6777/2613/311), dense qwen17
+       N=1024 maxdiff 0.0 (ids 16/16), ds1b N=1024 ids 16/16 (1197.5 -> 1187.8 ms).
+       Final w105e vs old at Ns 130/445/512/768/1024: 130/445/768 bitwise equal;
+       512 changed x (6->7) logits maxdiff 0.56 rel 2.1e-2; 1024 changed x (12->16)
+       0.57/2.1e-2 (int8 class); greedy 16 ids identical at all five Ns.
+     - Measured (K3, warm, independent processes, load 2.2-3.5): same-lib N=1024
+       x=16 probe 476.1 vs x=12 487.3 ms; X100 FFN job x=16 10.18 -> 9.36 ms/layer
+       (stages aquant 0.55->0.48, norm 0.36->0.30, silu+qmid 1.24->0.73, o 1.77->
+       1.63 with PB=266240); PB=266240 x=16 472.7 ms, default left 0. Final A/B
+       (2 reps): N=512 244.4 -> 240.3 ms, N=1024 487.8 -> 476.0 min (494.2 ->
+       476.5 med), N=768 353.1 -> 355.1 (+0.6 pct noise, bitwise), N=130/445 flat.
+       Dense qwen17 N=1024 1282.4 -> 1277.3 ms (job -2 pct); ds1b N=1024 -0.8 pct.
+     - Regression (TL_PRELOAD=1 via tlrun): cpu 9 files 88 passed, llvm 5 files
+       18 passed. Install: libime2bridge.so <- w105e d67589b2da6bed14e9cd68511f1925af
+       (backup .pre-w105.so = w104c 29a19f2fa3abfdeb2c02235c7841abb1);
+       libdense.so <- w105d a66eca4e95cd948b5c0f00aa6cede122 (backup .pre-w105.so =
+       w104c 43d737745466d5f5e4e8d34de4d8113e); libds7b.so unchanged.
+     - Next: (a) PB=266240 default for libime2bridge (x=16 472.7 vs 476.1) not yet
+       wired; (b) f16 gate/up staging halves the remaining Y traffic (job x=16
+       9.36 -> ~8.6 est) to lift qwen06 to x=16 with margin; (c) ds1b/dense auto
+       curves not refit (selections unchanged, conservative); (d) f16 Y staging for
+       dense x<=11 cap (wave-104 item d) still open.
