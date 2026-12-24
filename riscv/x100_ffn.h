@@ -194,6 +194,145 @@ static __attribute__((noinline)) void x100_gemm_m8n8_i8_blk(const int8_t* a, con
 }
 
 
+// wave 103: chunked-accumulate 8x8 kernel.  ctmp holds the 64 f32
+// accumulators in the internal register layout (the same 8 x 8-float order the
+// full-K kernel stores to its tmp[64]).  The caller zeroes ctmp, then calls
+// this once per K chunk in increasing block order; each BK block adds its f32
+// term to the same accumulator in the same order, so the result is bitwise
+// identical to a single full-K x100_gemm_m8n8_i8_blk call.
+static __attribute__((noinline)) void x100_gemm_m8n8_i8_blk_acc(const int8_t* a, const int8_t* b,
+        float* ctmp, int k16b, int nb) {
+    __asm__ volatile(
+        "vsetvli t0, zero, e32, m1\n\t"
+        "vle32.v v10, (%[ix0])\n\t"
+        "vle32.v v11, (%[ix1])\n\t"
+        "vle32.v v12, (%[ix2])\n\t"
+        "vle32.v v13, (%[ix3])\n\t"
+        "vle32.v v14, (%[ix4])\n\t"
+        "vle32.v v15, (%[ix5])\n\t"
+        "vle32.v v24, (%[ct])\n\t"
+        "addi t2, %[ct], 32\n\t"
+        "vle32.v v25, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vle32.v v26, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vle32.v v27, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vle32.v v28, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vle32.v v29, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vle32.v v30, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vle32.v v31, (t2)\n\t"
+        "vsetvli t0, zero, e32, m8\n\t"
+        "addi t3, %[nb], 0\n\t"
+        "BLOOP%=:\n\t"
+        "vsetvli t0, zero, e32, m8\n\t"
+        "vxor.vv v16, v16, v16\n\t"
+        "addi t1, %[k16b], 0\n\t"
+        "KLOOP%=:\n\t"
+        "vsetvli t0, zero, e8, m2\n\t"
+        "vle8.v v2, (%[bp])\n\t"
+        "addi t2, %[bp], 64\n\t"
+        "vle8.v v4, (t2)\n\t"
+        "addi %[bp], %[bp], 128\n\t"
+        "vle8.v v6, (%[ap])\n\t"
+        "addi t2, %[ap], 64\n\t"
+        "vle8.v v8, (t2)\n\t"
+        "addi %[ap], %[ap], 128\n\t"
+        "vsetvli t0, zero, e8, m1\n\t"
+        "vmadot v16, v6, v2\n\t"
+        "vmadot v18, v6, v4\n\t"
+        "vmadot v20, v8, v2\n\t"
+        "vmadot v22, v8, v4\n\t"
+        "vmadot v16, v7, v3\n\t"
+        "vmadot v18, v7, v5\n\t"
+        "vmadot v20, v9, v3\n\t"
+        "vmadot v22, v9, v5\n\t"
+        "addi t1, t1, -1\n\t"
+        "bnez t1, KLOOP%=\n\t"
+        "vsetvli t0, zero, e32, m1\n\t"
+        "vle32.v v0, (%[ap])\n\t"
+        "vrgather.vv v2, v0, v10\n\t"
+        "vrgather.vv v3, v0, v11\n\t"
+        "vrgather.vv v4, v0, v12\n\t"
+        "vrgather.vv v5, v0, v13\n\t"
+        "vle32.v v0, (%[bp])\n\t"
+        "vrgather.vv v6, v0, v14\n\t"
+        "vrgather.vv v7, v0, v15\n\t"
+        "addi %[ap], %[ap], 32\n\t"
+        "addi %[bp], %[bp], 32\n\t"
+        "vfcvt.f.x.v v16, v16\n\t"
+        "vfcvt.f.x.v v17, v17\n\t"
+        "vfcvt.f.x.v v18, v18\n\t"
+        "vfcvt.f.x.v v19, v19\n\t"
+        "vfcvt.f.x.v v20, v20\n\t"
+        "vfcvt.f.x.v v21, v21\n\t"
+        "vfcvt.f.x.v v22, v22\n\t"
+        "vfcvt.f.x.v v23, v23\n\t"
+        "vfmul.vv v16, v16, v2\n\t"
+        "vfmul.vv v17, v17, v3\n\t"
+        "vfmul.vv v18, v18, v2\n\t"
+        "vfmul.vv v19, v19, v3\n\t"
+        "vfmul.vv v20, v20, v4\n\t"
+        "vfmul.vv v21, v21, v5\n\t"
+        "vfmul.vv v22, v22, v4\n\t"
+        "vfmul.vv v23, v23, v5\n\t"
+        "vfmul.vv v16, v16, v6\n\t"
+        "vfmul.vv v17, v17, v6\n\t"
+        "vfmul.vv v18, v18, v7\n\t"
+        "vfmul.vv v19, v19, v7\n\t"
+        "vfmul.vv v20, v20, v6\n\t"
+        "vfmul.vv v21, v21, v6\n\t"
+        "vfmul.vv v22, v22, v7\n\t"
+        "vfmul.vv v23, v23, v7\n\t"
+        "vfadd.vv v24, v24, v16\n\t"
+        "vfadd.vv v25, v25, v17\n\t"
+        "vfadd.vv v26, v26, v18\n\t"
+        "vfadd.vv v27, v27, v19\n\t"
+        "vfadd.vv v28, v28, v20\n\t"
+        "vfadd.vv v29, v29, v21\n\t"
+        "vfadd.vv v30, v30, v22\n\t"
+        "vfadd.vv v31, v31, v23\n\t"
+        "addi t3, t3, -1\n\t"
+        "bnez t3, BLOOP%=\n\t"
+        "vsetvli t0, zero, e32, m1\n\t"
+        "vse32.v v24, (%[ct])\n\t"
+        "addi t2, %[ct], 32\n\t"
+        "vse32.v v25, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vse32.v v26, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vse32.v v27, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vse32.v v28, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vse32.v v29, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vse32.v v30, (t2)\n\t"
+        "addi t2, t2, 32\n\t"
+        "vse32.v v31, (t2)\n\t"
+        : [ap] "+r"(a), [bp] "+r"(b)
+        : [k16b] "r"(k16b), [nb] "r"(nb), [ct] "r"(ctmp),
+          [ix0] "r"(kIxS01), [ix1] "r"(kIxS23), [ix2] "r"(kIxS45), [ix3] "r"(kIxS67),
+          [ix4] "r"(kIxB0), [ix5] "r"(kIxB1)
+        : "t0", "t1", "t2", "t3", "cc", "memory");
+}
+
+// wave 103: scatter one internal-layout 8x8 f32 tile (ctmp) to C with row
+// stride ldc (same mapping as the tail of x100_gemm_m8n8_i8_blk).
+static inline void m8n8_scatter(const float* __restrict tmp, float* __restrict C, int ldc) {
+    for (int r = 0; r < 8; r++) {
+        int rg = r >> 2, rr = r & 3;
+        int ro = (rr >> 1) * 8 + (rr & 1) * 4;
+        for (int c = 0; c < 8; c++) {
+            int cg = c >> 2, cc = c & 3;
+            C[r * ldc + c] = tmp[(rg * 2 + cg) * 16 + ro + cc];
+        }
+    }
+}
+
 // ---- int8 weight layout from the engine's repacked Q4_0 blobs --------------
 // Engine prefill layout (ime2_repack_q4): [N/32][K/32] blocks of 576 B; each
 // block has f16 d[32] (one per output row) followed by qs[32][16] nibble bytes;
@@ -299,10 +438,73 @@ static size_t panel_budget() { return g_pbudget; }
 static int g_rgo = -1;
 static void set_rgo(int v) { g_rgo = v; }
 
+// wave 103: K-chunked accumulation for the down GEMM (K == D_FF).  The wave-102
+// P=1 down path re-reads every A and B tile per output tile per token block
+// (16 K bytes per 8x8 tile call), leaving it aggregate L2 bandwidth bound
+// (~29 GB/s; qwen4 27.9 ms/layer at 229 GFLOPS, ~44 pct of the X100 FFN job).
+// Chunking K into KC BK-blocks with a f32 C panel kept across chunks lets one
+// A chunk pair (both row groups) serve all P output tiles of the panel (A
+// loads /P) and one B chunk serve both row groups (B loads /2).  At P=16,
+// KC=4 the per-chunk B panel is P*KC*2080 = 133 KB per worker (0.93 MB across
+// 7 workers) and stays in the 4 MB L2 across the xb block loop, so B is read
+// from DDR once per layer; the total L2->L1 load traffic drops ~3.5x.
+// f32 accumulator order is unchanged, so the output is bitwise-equal to the
+// full-K path (verified in bench/w103_x100_down_probe.cpp).
+static int g_dchunk = 1;      // 1 on, 0 old P=1 path
+static int g_dkc = 4;         // BK blocks per chunk (0 = whole K)
+static int g_dpanel = 16;    // output tiles per panel (16 = probe optimum all shapes)
+static void set_dchunk(int v) { g_dchunk = v ? 1 : 0; }
+static void set_dkc(int v) { g_dkc = v; }
+static void set_dpanel(int v) { g_dpanel = v; }
+
+static void team_gemm_down_chunked(const uint8_t * A8, const uint8_t * B8, int N, int K,
+                                   float * Y, int tid, int xb) {
+    const int nb = K / BK;
+    const int ntl = N / 8;
+    const size_t tile_bytes = (size_t)nb * BLK_BYTES;
+    const int nt0 = (ntl * tid) / NW, nt1 = (ntl * (tid + 1)) / NW;
+    int P = g_dpanel;
+    if (P <= 0) P = 16;
+    if (P > 16) P = 16;
+    int KC = g_dkc;
+    if (KC <= 0 || KC > nb) KC = nb;
+    static __thread float ct[XMAX * 2 * 16 * 64];
+    for (int p = nt0; p < nt1; p += P) {
+        const int pe = (p + P < nt1) ? p + P : nt1;
+        const int np = pe - p;
+        memset(ct, 0, (size_t)xb * 2 * np * 64 * sizeof(float));
+        for (int c0 = 0; c0 < nb; c0 += KC) {
+            const int nbc = (c0 + KC < nb) ? KC : nb - c0;
+            for (int b = 0; b < xb; ++b) {
+                const uint8_t * ab = A8 + (size_t)b * D_A8STRIDE + (size_t)c0 * BLK_BYTES;
+                for (int nt = p; nt < pe; ++nt) {
+                    const uint8_t * bn = B8 + (size_t)nt * tile_bytes + (size_t)c0 * BLK_BYTES;
+                    for (int rg = 0; rg < 2; ++rg)
+                        x100_gemm_m8n8_i8_blk_acc((const int8_t *)(ab + (size_t)rg * tile_bytes),
+                                                  (const int8_t *)bn,
+                                                  ct + (((size_t)b * 2 + rg) * np + (nt - p)) * 64,
+                                                  K16B, nbc);
+                }
+            }
+        }
+        for (int b = 0; b < xb; ++b) {
+            float * yb = Y + (size_t)b * D_YSTRIDE;
+            for (int nt = p; nt < pe; ++nt)
+                for (int rg = 0; rg < 2; ++rg)
+                    m8n8_scatter(ct + (((size_t)b * 2 + rg) * np + (nt - p)) * 64,
+                                 yb + (size_t)(rg * 8) * N + nt * 8, N);
+        }
+    }
+}
+
 // One team job runs a GEMM over all xb block tiles; the outer loop is the output
 // tile so the B tile (8-25 KB for one 8-col strip) is reused across blocks.
 static void team_gemm_multi(const uint8_t * A8, const uint8_t * B8, int N, int K,
                             float * Y, int tid, int xb) {
+    if (K == D_FF && g_dchunk) {
+        team_gemm_down_chunked(A8, B8, N, K, Y, tid, xb);
+        return;
+    }
     const int nb = K / BK;
     const int ntl = N / 8;
     const size_t tile_bytes = (size_t)nb * BLK_BYTES;
@@ -738,6 +940,9 @@ static void * worker_main(void * arg) {
 }
 
 static void ensure_pool() {
+    if (const char * e = getenv("TL_PREFILL_X100_DCHUNK")) g_dchunk = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_X100_DKC")) g_dkc = atoi(e);
+    if (const char * e = getenv("TL_PREFILL_X100_DP")) g_dpanel = atoi(e);
     static bool started = false;
     if (started) return;
     pthread_barrier_init(&g_bar, nullptr, NW);
