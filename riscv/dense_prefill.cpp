@@ -705,11 +705,15 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 const double base = base_f + (qkv_ok ? base_q : 0.0);
                 double best = 1e30;
                 int bx = 0;
-                // wave 104: cap the search at x=11 (qwen25 N=1060 x=11 and
-                // N=1200 x=11 win 1.7/5.0 pct; x=12 at N=1216 was measured
-                // +0.25 pct, and the FP32 Y staging grows linearly with x,
-                // pushing past the 4 MB L2 for FF >= 8192 at large x).
-                for (int x = 1; x < nblk && x <= 11; ++x) {
+                // wave 104 capped the search at x=11 because the fp32 Y
+                // staging grows linearly with x and pushed past the 4 MB L2
+                // for FF >= 8192 (x=12 at qwen25 N=1216 was +0.25 pct).
+                // wave 106 f16 gate/up staging halves that footprint, and the
+                // x=12 arm now wins: qwen25 N=1216 -9.6 pct (3307 -> 2989 ms),
+                // qwen17 N=1088 -6.5 pct (1416 -> 1325 ms), llama N=1344
+                // -9.6 pct (3844 -> 3475 ms), greedy ids identical on all
+                // three (x 4 -> 12 removes one A100 wave for nblk = 4 mod 8).
+                for (int x = 1; x < nblk && x <= 12; ++x) {
                     // wave 102: dense auto only takes whole-wave x values (no
                     // tail-mode reliance): qwen4 x=4 at N=512 and x=6 at N=768
                     // measured 8 and 5 pct SLOWER, qwen25 x=6 at N=1024 1.6 pct

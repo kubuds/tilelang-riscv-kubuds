@@ -4583,3 +4583,51 @@ variant is the only lever left for the near-tie flips.
        9.36 -> ~8.6 est) to lift qwen06 to x=16 with margin; (c) ds1b/dense auto
        curves not refit (selections unchanged, conservative); (d) f16 Y staging for
        dense x<=11 cap (wave-104 item d) still open.
+
+136. wave 106 (2026-12-25): fp16 gate/up staging in the X100 helper; dense auto
+     cap x<=12 (qwen25 N=1216 -7.9 pct vs x=4, qwen17 N=1088 -6.5 pct, llama
+     N=1344 -9.6 pct; greedy ids equal).
+     - Change (riscv/x100_ffn.h): the gate/up GEMMs now write fp16 staging
+       buffers g_YH0/g_YH1 (XMAX*16*FF halves each) instead of the fp32 g_Y0/g_Y1.
+       team_gemm_multi_f16 uses a vectorized fp16 scatter (m4 gather per 4-row
+       group + vfncvt f32->f16 + four 8-half row stores; bench/w106_probe.cpp
+       verifies it is bitwise equal to (_Float16) of the fp32 tile, nb=1 and 12),
+       and the silu stage reads f16 via vle16 + vfwcvt (bitwise equal to the fp32
+       silu fed the same f16-rounded values).  o_proj, down and the qkv job stay
+       on the fp32 staging.  TL_PREFILL_X100_YF16=0 restores the wave-105 path.
+       The only numeric change is the fp16 rounding of gate/up activations:
+       qwen06 logits maxdiff 0.55-0.75 (rel 2.0-2.8e-2) at N=512/1024, the same
+       int8 class as waves 98-105; greedy 16 ids identical everywhere tested.
+     - Change (riscv/dense_prefill.cpp): dense auto search cap x<=11 -> x<=12.
+       The f16 staging halves the Y footprint, so x=12 is no longer L2-bound and
+       wins where it removes one A100 wave (nblk = 4 mod 8).  Dense auto model
+       constants are unchanged, so selections only move where the model already
+       wanted x=12: nblk 68/76/84/92.
+     - Measured same-lib A/B (K3, warm, independent processes, load 2.2-6.6):
+       qwen06 N=1024 X100 FFN job 8.98 -> 8.58 ms/layer (gate+up 3.866 -> 3.587,
+       silu 0.670 -> 0.572), TTFT 475.5 -> 475.3 min / 478.3 -> 476.0 med; N=512
+       243.0 -> 240.7 med; N=128/256 bitwise (x=0).  ds1b N=1024 1182.9 -> 1162.0
+       med; qwen17 N=1024 1279.5 -> 1263.0, N=768 927.5 -> 916.3; qwen4 N=1024
+       3240.6 -> 3191.5; llama N=896 2179.3 -> 2156.5; qwen25 N=1200 2879.0 ->
+       2792.6 (-3.0 pct).
+     - Correctness: qwen06 N=128/256 bitwise, N=512/1024 maxdiff 0.55-0.75 ids
+       16/16; zh prompt N=445/1024 ids 16/16 (maxdiff 0.41/0.60); ds1b N=1024 ids
+       16/16; dense qwen17/qwen4/qwen25/llama ids identical except llama N=896
+       en_mixed flips one near-tie id at step 3 (degenerate 20x-repeat prompt,
+       same class as wave 99 llama zh_mix 14/16).  Cap raise validated at qwen25
+       N=1216 (x=4 3307 -> x=12 2989 ms, auto x=12 3048), qwen17 N=1088 (1416 ->
+       1325), llama N=1344 (3844 -> 3475), ids all equal.
+     - Not done: qwen06 X100 auto curves stay at the wave-105 constants.  A refit
+       (XF 0.99, XP 0.512) with or without the dense 0.12 contention term
+       mispredicts at nblk 24/37/75/86 (nblk 24 predicted an x=6 gain but measured
+       194.9 vs 186.8 ms at x=0), so the selector was left alone; N=512 still
+       picks x=7 (240.7) while x=8 measures 236.6.
+     - Regression (TL_PRELOAD=1 via tlrun): cpu 9 files 88 passed, llvm 5 files
+       18 passed.  Install: libime2bridge.so <- w106a b5b244fde75956c62a418dc529307db9
+       (backup .pre-w106.so = w105e d67589b2da6bed14e9cd68511f1925af); libdense.so
+       <- w106b 687f4747be74f01e5f1bef41b775ca84 (backup .pre-w106.so = w105d
+       a66eca4e95cd948b5c0f00aa6cede122); libds7b.so unchanged.
+     - Next: (a) qwen06 auto refit with a proper contention calibration (N=512
+       x=8 and N=1024 x=16 are known wins); (b) PB=266240 default for
+       libime2bridge still open; (c) dense auto xrate refit for the faster f16
+       jobs; (d) attention again the largest non-GEMM bucket.

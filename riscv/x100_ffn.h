@@ -77,10 +77,12 @@ static const int32_t kIxB0[8] __attribute__((aligned(64))) = {0,1,2,3,0,1,2,3};
 static const int32_t kIxB1[8] __attribute__((aligned(64))) = {4,5,6,7,4,5,6,7};
 
 // a, b point at the first int8 chunk of block 0 of one 8x8 tile.
-// k16b = BK/16, nb = K/BK.  C is 8x8 row-major f32 with stride ldc.
-static __attribute__((noinline)) void x100_gemm_m8n8_i8_blk(const int8_t* a, const int8_t* b,
-        float* C, int ldc, int k16b, int nb) {
-    float tmp[64] __attribute__((aligned(64)));
+// k16b = BK/16, nb = K/BK.  wave 106: the asm core leaves the 64 f32
+// accumulators in `tmp` (internal 8x8 tile layout); the callers scatter them
+// to fp32 or fp16 row-major output.  (Before wave 106 the asm and the fp32
+// scatter lived in one function; the f32 result is bitwise unchanged.)
+static __attribute__((noinline)) void x100_gemm_m8n8_i8_tmp(const int8_t* a, const int8_t* b,
+        float* tmp, int k16b, int nb) {
     __asm__ volatile(
         "vsetvli t0, zero, e32, m1\n\t"
         "vle32.v v10, (%[ix0])\n\t"
@@ -183,6 +185,10 @@ static __attribute__((noinline)) void x100_gemm_m8n8_i8_blk(const int8_t* a, con
           [ix0] "r"(kIxS01), [ix1] "r"(kIxS23), [ix2] "r"(kIxS45), [ix3] "r"(kIxS67),
           [ix4] "r"(kIxB0), [ix5] "r"(kIxB1)
         : "t0", "t1", "t2", "t3", "cc", "memory");
+}
+
+// Scatter one internal-layout 8x8 f32 tile to fp32 C with row stride ldc.
+static inline void m8n8_scatter(const float* __restrict tmp, float* __restrict C, int ldc) {
     for (int r = 0; r < 8; r++) {
         int rg = r >> 2, rr = r & 3;
         int ro = (rr >> 1) * 8 + (rr & 1) * 4;
@@ -191,6 +197,45 @@ static __attribute__((noinline)) void x100_gemm_m8n8_i8_blk(const int8_t* a, con
             C[r * ldc + c] = tmp[(rg * 2 + cg) * 16 + ro + cc];
         }
     }
+}
+
+static __attribute__((noinline)) void x100_gemm_m8n8_i8_blk(const int8_t* a, const int8_t* b,
+        float* C, int ldc, int k16b, int nb) {
+    float tmp[64] __attribute__((aligned(64)));
+    x100_gemm_m8n8_i8_tmp(a, b, tmp, k16b, nb);
+    m8n8_scatter(tmp, C, ldc);
+}
+
+// wave 106: fp16 scatter for the gate/up staging path.  One m4 gather per
+// 4-row group rebuilds the 4x8 row-major tile from the internal layout, then
+// vfncvt f32->f16 and four 8-half row stores.  Same tile mapping as
+// m8n8_scatter, only the element type and the store path differ.
+static const uint32_t kIxF16Gather[32] __attribute__((aligned(64))) = {
+    0, 1, 2, 3, 16, 17, 18, 19,  4, 5, 6, 7, 20, 21, 22, 23,
+    8, 9, 10, 11, 24, 25, 26, 27,  12, 13, 14, 15, 28, 29, 30, 31 };
+static inline void m8n8_scatter_f16(const float* __restrict tmp, _Float16* __restrict C, int ldc) {
+    const size_t vl32 = __riscv_vsetvl_e32m4((size_t)32);
+    const vuint32m4_t idx = __riscv_vle32_v_u32m4(kIxF16Gather, vl32);
+    const size_t vl8 = __riscv_vsetvl_e16m2((size_t)8);
+    for (int rg = 0; rg < 2; ++rg) {
+        vfloat32m4_t t = __riscv_vle32_v_f32m4(tmp + rg * 32, vl32);
+        vfloat32m4_t r = __riscv_vrgather_vv_f32m4(t, idx, vl32);
+        vfloat16m2_t h = __riscv_vfncvt_f_f_w_f16m2(r, vl32);
+        __riscv_vse16_v_f16m2(C + (size_t)(rg * 4 + 0) * ldc, h, vl8);
+        __riscv_vse16_v_f16m2(C + (size_t)(rg * 4 + 1) * ldc,
+                              __riscv_vslidedown_vx_f16m2(h, 8, vl32), vl8);
+        __riscv_vse16_v_f16m2(C + (size_t)(rg * 4 + 2) * ldc,
+                              __riscv_vslidedown_vx_f16m2(h, 16, vl32), vl8);
+        __riscv_vse16_v_f16m2(C + (size_t)(rg * 4 + 3) * ldc,
+                              __riscv_vslidedown_vx_f16m2(h, 24, vl32), vl8);
+    }
+}
+
+static __attribute__((noinline)) void x100_gemm_m8n8_i8_blk_f16(const int8_t* a, const int8_t* b,
+        _Float16* C, int ldc, int k16b, int nb) {
+    float tmp[64] __attribute__((aligned(64)));
+    x100_gemm_m8n8_i8_tmp(a, b, tmp, k16b, nb);
+    m8n8_scatter_f16(tmp, C, ldc);
 }
 
 
@@ -320,18 +365,7 @@ static __attribute__((noinline)) void x100_gemm_m8n8_i8_blk_acc(const int8_t* a,
         : "t0", "t1", "t2", "t3", "cc", "memory");
 }
 
-// wave 103: scatter one internal-layout 8x8 f32 tile (ctmp) to C with row
-// stride ldc (same mapping as the tail of x100_gemm_m8n8_i8_blk).
-static inline void m8n8_scatter(const float* __restrict tmp, float* __restrict C, int ldc) {
-    for (int r = 0; r < 8; r++) {
-        int rg = r >> 2, rr = r & 3;
-        int ro = (rr >> 1) * 8 + (rr & 1) * 4;
-        for (int c = 0; c < 8; c++) {
-            int cg = c >> 2, cc = c & 3;
-            C[r * ldc + c] = tmp[(rg * 2 + cg) * 16 + ro + cc];
-        }
-    }
-}
+// wave 103: m8n8_scatter moved above x100_gemm_m8n8_i8_blk in wave 106.
 
 // ---- int8 weight layout from the engine's repacked Q4_0 blobs --------------
 // Engine prefill layout (ime2_repack_q4): [N/32][K/32] blocks of 576 B; each
@@ -583,6 +617,49 @@ static void team_gemm_multi(const uint8_t * A8, const uint8_t * B8, int N, int K
     }
 }
 
+// wave 106: fp16-output variant of team_gemm_multi for the gate/up staging.
+// Same panel / row-group-outer policy as the fp32 path (K < D_FF shapes only).
+static void team_gemm_multi_f16(const uint8_t * A8, const uint8_t * B8, int N, int K,
+                                _Float16 * Y, int tid, int xb) {
+    const int nb = K / BK;
+    const int ntl = N / 8;
+    const size_t tile_bytes = (size_t)nb * BLK_BYTES;
+    int P = (K >= D_FF) ? 1 : ((K >= 2048) ? 32 : 16);
+    const int nt0 = (ntl * tid) / NW, nt1 = (ntl * (tid + 1)) / NW;
+    const bool rgo_auto = (3 * tile_bytes > 57344);
+    const bool rgo = (g_rgo >= 0) ? (g_rgo != 0) : rgo_auto;
+    if (K < D_FF) {
+        const size_t budget = g_pbudget ? g_pbudget : (rgo_auto ? 166400 : 532480);
+        const int pmax = (int)(budget / tile_bytes);
+        if (pmax >= 1 && P > pmax) P = pmax;
+    }
+    for (int p = nt0; p < nt1; p += P) {
+        const int pe = (p + P < nt1) ? p + P : nt1;
+        for (int b = 0; b < xb; ++b) {
+            const uint8_t * ab = A8 + (size_t)b * D_A8STRIDE;
+            _Float16 * yb = Y + (size_t)b * D_YSTRIDE;
+            if (rgo) {
+                for (int rg = 0; rg < 2; ++rg) {
+                    const int8_t * ar = (const int8_t *)(ab + (size_t)rg * tile_bytes);
+                    _Float16 * yr = yb + (size_t)(rg * 8) * N;
+                    for (int nt = p; nt < pe; ++nt)
+                        x100_gemm_m8n8_i8_blk_f16(ar, (const int8_t *)(B8 + (size_t)nt * tile_bytes),
+                                                  yr + nt * 8, N, K16B, nb);
+                }
+            } else {
+                for (int nt = p; nt < pe; ++nt) {
+                    const uint8_t * bn = B8 + (size_t)nt * tile_bytes;
+                    for (int rg = 0; rg < 2; ++rg)
+                        x100_gemm_m8n8_i8_blk_f16((const int8_t *)(ab + (size_t)rg * tile_bytes),
+                                                  (const int8_t *)bn,
+                                                  yb + (size_t)(rg * 8) * N + nt * 8,
+                                                  N, K16B, nb);
+                }
+            }
+        }
+    }
+}
+
 // Vector silu(g) * u over one row (same exp2 poly + rec7 arithmetic as the
 // engine's wave-78 f16 silu; o may alias g).  wave 105: LMUL m1 -> m4 (X100
 // VLEN=256: 8 -> 32 lanes per vector op, bitwise equal per element).
@@ -617,12 +694,49 @@ static void silu_mul_row(const float * g, const float * u, float * o, int n) {
     }
 }
 
+// wave 106: same silu(g)*u arithmetic reading fp16 gate/up staging (the f16
+// values are widened before the polynomial; identical per-element math).
+static void silu_mul_row_f16(const _Float16 * g, const _Float16 * u, float * o, int n) {
+    const float NL2E = -1.4426950408889634f;
+    const float EC0 = 0.054602537f, EC1 = 0.241924296f, EC2 = 0.693316513f;
+    int j = 0;
+    while (j < n) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(n - j));
+        vfloat16m2_t gh = __riscv_vle16_v_f16m2(g + j, vl);
+        vfloat16m2_t uh = __riscv_vle16_v_f16m2(u + j, vl);
+        vfloat32m4_t x = __riscv_vfwcvt_f_f_v_f32m4(gh, vl);
+        vfloat32m4_t uu = __riscv_vfwcvt_f_f_v_f32m4(uh, vl);
+        vfloat32m4_t z = __riscv_vfmul_vf_f32m4(x, NL2E, vl);
+        z = __riscv_vfmax_vf_f32m4(z, -115.4156f, vl);
+        z = __riscv_vfmin_vf_f32m4(z, 115.4156f, vl);
+        vint32m4_t ni = __riscv_vfcvt_x_f_v_i32m4(z, vl);
+        vfloat32m4_t f = __riscv_vfsub_vv_f32m4(z, __riscv_vfcvt_f_x_v_f32m4(ni, vl), vl);
+        vfloat32m4_t p = __riscv_vfmul_vf_f32m4(f, EC0, vl);
+        p = __riscv_vfadd_vf_f32m4(p, EC1, vl);
+        p = __riscv_vfmul_vv_f32m4(p, f, vl);
+        p = __riscv_vfadd_vf_f32m4(p, EC2, vl);
+        p = __riscv_vfmul_vv_f32m4(p, f, vl);
+        p = __riscv_vfadd_vf_f32m4(p, 1.0f, vl);
+        vint32m4_t eb = __riscv_vsll_vx_i32m4(__riscv_vadd_vx_i32m4(ni, 127, vl), 23, vl);
+        vfloat32m4_t e = __riscv_vfmul_vv_f32m4(p, __riscv_vreinterpret_v_i32m4_f32m4(eb), vl);
+        vfloat32m4_t den = __riscv_vfadd_vf_f32m4(e, 1.0f, vl);
+        vfloat32m4_t sig = __riscv_vfrec7_v_f32m4(den, vl);
+        sig = __riscv_vfmul_vv_f32m4(sig, __riscv_vfrsub_vf_f32m4(__riscv_vfmul_vv_f32m4(den, sig, vl), 2.0f, vl), vl);
+        sig = __riscv_vfmul_vv_f32m4(sig, __riscv_vfrsub_vf_f32m4(__riscv_vfmul_vv_f32m4(den, sig, vl), 2.0f, vl), vl);
+        vfloat32m4_t r = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vv_f32m4(x, sig, vl), uu, vl);
+        __riscv_vse32_v_f32m4(o + j, r, vl);
+        j += (int)vl;
+    }
+}
+
 // ---- weight preparation ----------------------------------------------------
 // wave 96: q/k/v GEMM matrices first (qkv phase offload), then the FFN four.
 static const int8_t * g_W[XNLMAX][7] = {{nullptr}};
 static int8_t * g_wb = nullptr;
 static uint8_t * g_A8 = nullptr;
 static float * g_Y0 = nullptr, * g_Y1 = nullptr;
+static _Float16 * g_YH0 = nullptr, * g_YH1 = nullptr;   // wave 106: f16 gate/up staging
+static int g_yf16 = 1;                                  // TL_PREFILL_X100_YF16=0 -> fp32 staging
 static float * g_S = nullptr;   // wave 105: per-thread row scratch for the fused silu+quant stage
 static double g_build_ms = 0.0, g_busy_ms = 0.0;
 static long g_blocks = 0;
@@ -650,8 +764,9 @@ static int build_weights(const void * const * wq, const void * const * wk, const
         bool same = (wq[0] == g_wq0);
         for (int i = 0; i < 5; ++i) if (sig[i] != g_sig[i]) same = false;
         if (same) return 0;
-        free(g_wb); free(g_A8); free(g_Y0); free(g_Y1); free(g_S);
+        free(g_wb); free(g_A8); free(g_Y0); free(g_Y1); free(g_S); free(g_YH0); free(g_YH1);
         g_wb = nullptr; g_A8 = nullptr; g_Y0 = nullptr; g_Y1 = nullptr; g_S = nullptr;
+        g_YH0 = nullptr; g_YH1 = nullptr;
         g_ready = 0;
     }
     if (hid <= 0 || nl <= 0 || nl > XNLMAX || hid > XHIDMAX) return -1;
@@ -681,7 +796,9 @@ static int build_weights(const void * const * wq, const void * const * wk, const
     g_Y0 = (float *)aligned_alloc(64, (size_t)XMAX * D_YSTRIDE * sizeof(float));
     g_Y1 = (float *)aligned_alloc(64, (size_t)XMAX * D_YSTRIDE * sizeof(float));
     g_S = (float *)aligned_alloc(64, (size_t)NW * D_FF * sizeof(float));
-    if (!g_A8 || !g_Y0 || !g_Y1 || !g_S) return -1;
+    g_YH0 = (_Float16 *)aligned_alloc(64, (size_t)XMAX * D_YSTRIDE * sizeof(_Float16));
+    g_YH1 = (_Float16 *)aligned_alloc(64, (size_t)XMAX * D_YSTRIDE * sizeof(_Float16));
+    if (!g_A8 || !g_Y0 || !g_Y1 || !g_S || !g_YH0 || !g_YH1) return -1;
     ensure_pool();
     for (int i = 0; i < 5; ++i) g_sig[i] = sig[i];
     g_wq0 = wq[0];
@@ -828,9 +945,15 @@ static void run_team(int tid, const Job & J) {
     }
     pthread_barrier_wait(&g_bar);
     XSTAGE(2);
-    // D. gate and up GEMMs (N=FF, K=HID)
-    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][4], D_FF, D_HID, g_Y0, tid, xb);
-    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][5], D_FF, D_HID, g_Y1, tid, xb);
+    // D. gate and up GEMMs (N=FF, K=HID); wave 106 default writes the f16
+    // staging pair g_YH0/g_YH1 (half the write + silu read traffic).
+    if (g_yf16) {
+        team_gemm_multi_f16(g_A8, (const uint8_t *)g_W[l][4], D_FF, D_HID, g_YH0, tid, xb);
+        team_gemm_multi_f16(g_A8, (const uint8_t *)g_W[l][5], D_FF, D_HID, g_YH1, tid, xb);
+    } else {
+        team_gemm_multi(g_A8, (const uint8_t *)g_W[l][4], D_FF, D_HID, g_Y0, tid, xb);
+        team_gemm_multi(g_A8, (const uint8_t *)g_W[l][5], D_FF, D_HID, g_Y1, tid, xb);
+    }
     pthread_barrier_wait(&g_bar);
     XSTAGE(3);
     // E+F (wave 105): fused silu(gate) * up + mid quantize.  The silu row goes
@@ -847,7 +970,8 @@ static void run_team(int tid, const Job & J) {
         if (r < m) {
             const size_t off = (size_t)b * D_YSTRIDE + (size_t)r * D_FF;
             float * sr = g_S + (size_t)tid * D_FF;
-            silu_mul_row(g_Y0 + off, g_Y1 + off, sr, D_FF);
+            if (g_yf16) silu_mul_row_f16(g_YH0 + off, g_YH1 + off, sr, D_FF);
+            else silu_mul_row(g_Y0 + off, g_Y1 + off, sr, D_FF);
             a8_set_row(a8b, D_FF, r, sr, 1);
         } else {
             a8_set_row(a8b, D_FF, r, nullptr, 0);
@@ -984,6 +1108,7 @@ static void ensure_pool() {
     if (const char * e = getenv("TL_PREFILL_X100_DCHUNK")) g_dchunk = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_X100_DKC")) g_dkc = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_DP")) g_dpanel = atoi(e);
+    if (const char * e = getenv("TL_PREFILL_X100_YF16")) g_yf16 = atoi(e) ? 1 : 0;
     static bool started = false;
     if (started) return;
     pthread_barrier_init(&g_bar, nullptr, NW);
