@@ -516,24 +516,30 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             const int align_ok = ((HID % 256) == 0) && ((FF % 256) == 0) &&
                                  (((NH * HD) % 256) == 0) && (((NKV * HD) % 256) == 0);
             if (g_x100 > 0) {
-                if (align_ok) x100x = std::min((int)g_x100, (int)nblk - 1);
+                if (align_ok) x100x = std::min(std::min((int)g_x100, (int)nblk - 1), 24);
             } else if (align_ok) {
-                // wave 101 constants for DS-1.5B, re-measured in wave 104
-                // after the wave-103 down-GEMM change (warm, K3): A100 FFN
-                // 8-block wave A = 4.79 ms/layer unchanged; X100 FFN job busy
-                // = 25.1 ms/layer at x=8 (get_x100; stages o 1.09 + gu 13.89
-                // + down 6.66 + silu/quant/norm 3.2), fitted as X0 + x * 3.11.
-                // Auto only considers x <= 8 (the measured point); a candidate
-                // must drop whole A100 waves (nblk 40 / N=640 is still rejected:
-                // 25.1 vs 5 A100 waves 23.95).
-                const double A = 4.79;
-                const double X0 = 0.20, XPB = 3.11;
+                // wave 109 refit after the wave-106 f16 gate/up staging made
+                // the X100 FFN job ~1.4x faster (K3 warm, get_x100 busy/layer):
+                // A100 FFN 8-block wave A = 4.80 ms/layer (x=0 phases 19.3 /
+                // 24.2 / 38.4 at nblk 32/40/64); X100 job = 2.30 + 1.90x over
+                // x=8..16 (measured 17.1-19.2 at x=8 for N=512..1152, 32.7-
+                // 35.7 at x=16, 44.4 at x=24).  While the job runs the A100
+                // waves slow by 0.12 * job (x8 vs x0: +1.9 ms/layer at
+                // N=1024, +2.6 at N=640) and the attention owrite adds 0.006
+                // ms/layer per offloaded block.  Candidates x <= 16 (measured
+                // up to 16; x100ffn XMAX is 24): nblk 32/40 now pick x=8
+                // (N=512 -7.8 pct, N=640 -9.1 pct), nblk 64/72 pick x=16
+                // (N=1024 -6.3 pct, N=1152 -4..6 pct), nblk 48/56 stay x=8
+                // (x=16 job 32.7 > 6-wave A100 28.8).
+                const double A = 4.80;
+                const double X0 = 2.30, XPB = 1.90, CONT = 0.12, AC = 0.006;
                 const double base = (double)(nblk / 8) * A;
                 double best = 1e30;
                 int bx = 0;
-                for (int x = 1; x < nblk && x <= 8; ++x) {
+                for (int x = 1; x < nblk && x <= 16; ++x) {
                     const int na = (nblk - x + 7) / 8;
-                    const double w = std::max((double)na * A, X0 + (double)x * XPB);
+                    const double job = X0 + (double)x * XPB;
+                    const double w = std::max((double)na * A + CONT * job, job) + AC * (double)x;
                     if (w < best - 1e-9) { best = w; bx = x; }
                 }
                 if (best < base - 0.35) x100x = bx;

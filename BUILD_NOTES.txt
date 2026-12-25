@@ -4715,3 +4715,40 @@ variant is the only lever left for the near-tie flips.
        (b) qwen8 int8 precision knob; (c) DS-7B FFN helper 6.6 GB int8 blob
        decision; (d) cold-build awareness for small N (int8 build 2-6 s is not
        in the auto cost; N=144-272 picks still enable it).
+
+139. wave 109 (2026-12-25): DS-1.5B X100 auto FFN selector refit after the
+     wave-106 f16 gate/up staging (riscv/ds1b_prefill.cpp).
+     - Data (K3 warm, independent processes, load 3.1-6.7): A100 FFN 8-block
+       wave A = 4.80 ms/layer (x=0 phases 19.3/24.2/38.4 ms/layer at nblk
+       32/40/64); get_x100 job busy/layer = 17.1-19.2 at x=8 (N=512..1152;
+       wave 104 measured 25.1 before the f16 staging), 32.7-35.7 at x=16,
+       44.4 at x=24; fit job = 2.30 + 1.90x.  Overlap: A100 waves slow by
+       0.12 * job while the job runs (x8 vs x0: +1.9 ms/layer at N=1024,
+       +2.6 at N=640); attention owrite 0.006 ms/layer per offloaded block.
+     - Change: X0 0.20 -> 2.30, XPB 3.11 -> 1.90, A 4.79 -> 4.80; new model
+       w = max(na*A + 0.12*job, job) + 0.006*x; search cap x<=16 (was 8);
+       forced x clamped to 24 (x100ffn XMAX: x>24 used to skip the X100 job
+       while the A100 side already dropped those blocks).  Picks: nblk 32/40
+       (N=512/640) 0 -> 8; nblk 64/72+ (N=1024/1152) 8 -> 16; nblk 48/56
+       (N=768/896) stay 8; N=128/256/384/445/576/760 picks unchanged.
+     - Timing (independent process per arm, 2 reps, two A/B orders): N=512
+       611.6/610.6 -> 559.1/560.8 ms (-8.4 pct); N=640 774.0/772.3 ->
+       720.7/722.9 (-6.6 pct); N=1024 1158.8/1155.3 -> 1092.1/1084.1 (-5.9
+       pct); N=1152 1358.1/1352.5 -> 1294.9/1287.4 (-4.8 pct); N=768 846.2
+       vs 845.7, N=896 1015.4 vs 1018.6, N=128/256/445/760 neutral.
+     - Correctness (old .pre-w109 vs new, logits npy + greedy 16 ids):
+       unchanged picks N=128/256/445/760/768/896 bitwise equal (maxdiff 0.0,
+       ids 16/16); changed picks N=512 maxdiff 0.41 rel 1.9e-2, 640
+       0.39/1.8e-2, 1024 0.40/1.7e-2, 1152 0.39/1.5e-2, zh 1024 0.41/1.9e-2
+       (int8 class), greedy 16 ids identical at all five; new auto equals
+       forced x=16 (N=1024) and forced x=8 (N=512) bitwise.
+     - Regression (TL_PRELOAD=1 via tlrun, 23:17-23:23): cpu 9 files 88
+       passed, llvm 5 files 18 passed; smokes after install: qwen06 N=1024
+       473.5 ms ids0 311, ds7b N=128 1633.2 ms, dense qwen17 N=445 545.1 ms.
+     - Install: libime2bridge.so <- w109 7dfe4883abd614db633c469bcb04483c
+       (backup libime2bridge.pre-w109.so = w107 5cb7228c4f40420784ad037115acb893);
+       libdense.so / libds7b.so unchanged.
+     - Next: (a) attention 3.14 ms/layer remains the largest non-GEMM bucket;
+       (b) qwen8 int8 precision knob; (c) DS-7B FFN helper 6.6 GB int8 blob
+       decision; (d) cold-build awareness (ds1b int8 build 2.1 s is not in
+       the auto cost; N=512-640 picks pay it on the first call).
