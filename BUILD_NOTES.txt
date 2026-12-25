@@ -4668,3 +4668,50 @@ variant is the only lever left for the near-tie flips.
      - Next: (a) dense auto xrate refit for the faster f16 jobs (wave 106 item
        c); (b) attention 3.14 ms/layer is again the largest non-GEMM bucket;
        (c) qwen8 int8 precision knob; (d) DS-7B FFN helper int8 blob decision.
+
+138. wave 108 (2026-12-25): dense auto X100 cost model refit after the wave-106
+     f16 gate/up staging (riscv/dense_prefill.cpp).
+     - Data: clean-window K3 (21:52-22:12) N=1024 x-sweeps on all four dense
+       models (warm, 2 reps, independent process per model), forced x =
+       0,1,2,4,8,12, get_x100 FFN/qkv busy/layer and phases.  FFN busy fits
+       x1..8: qwen17 2.36+2.13x, qwen4 5.29+4.83x, qwen25 3.13+3.89x, llama
+       5.11+5.34x ms/layer; linear out to x=12 (pred/meas 1.005/0.988/1.002/
+       0.983).  Per-block rates 0.0509/0.0567/0.0542/0.0628 ms/M; the code
+       keeps three classes by hid (2048 mean 0.05252, 2560 0.05668, 3072
+       0.06284) and XF = Mff*1.016/14.8 - 0.80.  qkv job (qk-norm models)
+       already matched the old 0.058 rate (pred 4.47/8.38 vs measured 4.35/
+       8.71 ms/layer at x=8), left unchanged.  Overlap refit with the
+       unchanged A model: cont_ff 0.13 (raw 0.080/0.148/0.118/0.204 spread
+       absorbed by the model A), cont_q 0.10, attention owrite 0.0131
+       ms/layer per offloaded block (measured 0.009-0.018); threshold 0.8
+       ms/layer (old picks all keep >=0.8 predicted gain; drops marginal new
+       picks at N=176/496 only).
+     - Selection vs wave 107: 13-16 changed nblk per model over 8..100, no
+       old pick dropped.  Examples: qwen17 N=656 1->9, 832 4->12, 944 3->11;
+       qwen4 768 0->8, 944 3->11, 1088 4->12; qwen25 944 3->11, 960 4->12,
+       1088 4->12; llama 768 0->8, 944 3->11, 1216 4->12.
+     - Timing (K3 warm, independent process per arm, en_mixed, load 2.4-11
+       incl. own workers): qwen17 N=656 847.3 -> 794.9 ms (-6.2 pct), N=832
+       1044.0 -> 1017.2 (-2.6 pct), N=1024 1263.8 -> 1265.4 (unchanged pick x=8,
+       neutral); qwen4 N=768 2491.4 -> 2302.6 (-7.6 pct), N=944 3087.7 ->
+       2861.1 (-7.3 pct); qwen25 N=944 2340.9 -> 2215.7 (-5.3 pct), N=960
+       2345.4 -> 2259.9 (-3.6 pct); llama N=768 1908.0 -> 1825.3 (-4.3 pct),
+       N=944 2481.7 -> 2330.9 (-6.1 pct).
+     - Correctness (logits npy + greedy 16 ids): qwen17 N=1024 unchanged pick
+       bitwise equal (maxdiff 0.0); qwen17 656 maxdiff 4.80 rel 1.16e-1 and
+       832 1.23 rel 3.1e-2 (ids 16/16); qwen4 768 0.61 rel 1.8e-2, 944 0.45
+       rel 1.4e-2; qwen25 944 0.32 rel 1.2e-2, 960 0.43 rel 1.6e-2; all ids
+       16/16.  llama 768/944 logits maxdiff 0.22/0.23 (rel 2.3/2.9e-2) but
+       greedy ids diverge on the repeated-paragraph prompt, whose old top-2
+       margin is 0.049/0.134 (near-tie class, same as wave 99 llama zh_mix
+       14/16; both sequences are degenerate repeats).  llama N=448 (new pick
+       x=4): maxdiff 0.19 rel 1.6e-2, ids 16/16 identical.
+     - Regression (TL_PRELOAD=1 via tlrun, 22:12-22:18): cpu 9 files 88
+       passed, llvm 5 files 18 passed.  Install: libdense.so <- w108
+       35da1f0285fece78ac56b39d7e013784 (backup libdense.pre-w108.so = w106b
+       687f4747be74f01e5f1bef41b775ca84); libime2bridge.so / libds7b.so
+       unchanged.
+     - Next: (a) attention 3.14 ms/layer remains the largest non-GEMM bucket;
+       (b) qwen8 int8 precision knob; (c) DS-7B FFN helper 6.6 GB int8 blob
+       decision; (d) cold-build awareness for small N (int8 build 2-6 s is not
+       in the auto cost; N=144-272 picks still enable it).

@@ -673,15 +673,15 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 auto xthrash = [&](int Nm, int Km) {
                     return xpanel(Km) > 4.0e6 ? (double)Nm * Km * 1.016 / 1e6 / 15.0 : 0.0;
                 };
-                const double XF = Mff * 1.016 / 14.8;
-                // wave 104: refit after the wave-103 down-GEMM change (warm,
-                // K3 x=8 get_x100 busy/layer: qwen17 26.9, qwen4 58.3,
-                // qwen25 45.9, llama 61.5 ms).  Per-block rate = (busy - XF)/8:
-                // qwen17 0.0716 ms/M, qwen25 0.0713 (ff=11008 is now the same
-                // as ff=6144: the wave-102 FF penalty described the old down
-                // stage), qwen4 0.0770, llama 0.0819; rgo shapes keep 0.080.
-                const bool rgo_shape = (hid >= 2560);
-                const double xrate = rgo_shape ? 0.080 : 0.0715;
+                // wave 108: refit after the wave-106 f16 gate/up staging made
+                // the X100 jobs faster (K3 clean window, N=1024 x-sweeps,
+                // warm get_x100 busy/layer fits x1..8: qwen17 2.36+2.13x,
+                // qwen4 5.29+4.83x, qwen25 3.13+3.89x, llama 5.11+5.34x ms).
+                // Per-block rates: qwen17 0.0509, qwen4 0.0567, qwen25 0.0542,
+                // llama 0.0628 ms/M (hid 2048 uses the qwen17/qwen25 mean).
+                // XF keeps the first-block DDR term minus the measured offset.
+                const double XF = Mff * 1.016 / 14.8 - 0.80;
+                const double xrate = (hid >= 3072) ? 0.06284 : ((hid >= 2560) ? 0.05668 : 0.05252);
                 const double XPc = xrate * Mff;
                 const double XPt = xthrash(hid, qw) + xthrash(ff, hid) + xthrash(ff, hid) + xthrash(hid, ff);
                 const double XQF = Mq * 1.016 / 14.8;
@@ -722,19 +722,16 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                     const int nr = (int)nblk - x;
                     const double jf = XF + (double)x * XPc + (double)(x - 1) * XPt;
                     const double jq = XQF + (double)x * XQPc + (double)(x - 1) * XQPt;
-                    // wave 104: while the X100 job runs, the A100 waves slow by
-                    // ~12 pct of the overlap (measured x=8 vs x=0: qwen17
-                    // 32.1 -> 34.9 ms/layer, qwen4 62.8 -> 70.6, qwen25 54.7 ->
-                    // 58.2, llama 65.9 -> 68.9; qwen17 nblk 67 x=11 32.6 -> 36.5
-                    // with a 35.5 ms job); the X100 job itself is nearly
-                    // untouched (wall = max(A100 + 0.12 * job, job)).
-                    const double wf = std::max(acost(nr, A, tf) + 0.12 * jf, jf);
+                    // wave 108: overlap refit (A100 waves slow by cont * job
+                    // while the X100 job runs, measured x8 vs x0 phases with the
+                    // unchanged A model; attention owrite adds axf per block).
+                    const double wf = std::max(acost(nr, A, tf) + 0.130 * jf, jf) + 0.0131 * x;
                     const double wq = qkv_ok
-                        ? std::max(acost(nr, Aq, tq) + 0.12 * jq, jq) : 0.0;
+                        ? std::max(acost(nr, Aq, tq) + 0.100 * jq, jq) : 0.0;
                     const double w = wf + wq;
                     if (w < best - 1e-9) { best = w; bx = x; }
                 }
-                if (best < base - 0.35) x100x = bx;
+                if (best < base - 0.80) x100x = bx;
             }
             if (x100x < 0) x100x = 0;
             if (x100x > 24) x100x = 24;
