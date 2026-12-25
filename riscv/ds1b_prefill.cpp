@@ -144,6 +144,7 @@ static int g_of16 = 1;             // wave 60: 1 = f16 o_proj/down staging (bloc
 static int g_nq = 1;               // wave 67: fused rmsnorm + A16 pack for prefill norms (bitwise)
 static int g_x100 = -1;            // wave 101: X100 host FFN helper blocks per layer (-1 auto, 0 off, >0 force)
 static int g_x100_capmb = 4600;    // wave 101: int8 weight blob cap in MB (0 = unlimited)
+static int g_x100_qkv = 1;         // wave 111: X100 qkv GEMM+head offload for the same x blocks
 static int g_x100_denied = 0;      // one-shot guard for cap / build refusal
 // q workers per KV head: fill the slots, then reduce until nkvg divides.
 static int pick_attn_qs(int workers, int nkvh, int nkvg) {
@@ -213,6 +214,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_NQ")) g_nq = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_X100")) g_x100 = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_CAPMB")) g_x100_capmb = atoi(e);
+    if (const char * e = getenv("TL_PREFILL_X100_QKV")) g_x100_qkv = atoi(e) ? 1 : 0;
     const int npad = (n + 63) & ~63;
     if (npad > maxT) return -2;
     m16_init_consts();
@@ -332,7 +334,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         auto qkv_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
                              float * xb, _Float16 * pqh, _Float16 * pkh, _Float16 * pvh,
                              int n, int npad, int l, int wbase, int nw, int blk,
-                             int sid, int col2, int tail_mode, int tail_b0) {
+                             int sid, int col2, int tail_mode, int tail_b0, int x100_lim) {
             const uint32_t pid = ctx->program_id(0);
             const uint32_t wid = (uint32_t)wbase + pid;
             const bool tail = tail_mode > 0;
@@ -359,7 +361,8 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 m16_gemm_x16(a16, b, dst, HD, K / 32, HD, g_xor_on());
             };
             const int qf16 = (blk && g_qf16 && g_hfuse && a->KC16 && a->VC16) ? 1 : 0;
-            const int ilim = (blk && tail) ? 16 * tail_b0 : n;
+            const int ilim = (blk && tail) ? 16 * tail_b0
+                             : ((blk && x100_lim > 0) ? 16 * x100_lim : n);
             const int itail = tail ? (tail_mode == 4 ? tail_b0 + (int)sid * 2 + grp
                                                       : tail_b0 + (int)sid) : 0;
             const int istep = blk ? 16 * nw : (tail ? (1 << 20) : (col2 ? 32 : 16));
@@ -562,18 +565,35 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
             }
         }
+        // wave 111: X100 qkv GEMM+head offload for the same last x blocks as
+        // the FFN job (qwen06 wave 96 / dense wave 99 path, extended to the
+        // Qwen2 bias+rope head stage).  The A100 qkv kernel skips those blocks
+        // and attention waits for the X100 job before launching.
+        int qkvx = 0;
+        if (x100x > 0 && g_x100_qkv && blk && !col2 && tail_mode == 0 &&
+            (nblk % 8) == 0 && g_qf16 && g_hfuse && a.KC16 && a.VC16) {
+            const char * qkx = getenv("TL_PREFILL_X100_QKVX");
+            const int qkforce = (qkx && atoi(qkx) > 0) ? atoi(qkx) : 0;
+            qkvx = qkforce > 0 ? std::min(qkforce, (int)nblk - 1) : x100x;
+        }
+        const int qlim = qkvx > 0 ? nblk - qkvx : 0;
+        if (qkvx > 0)
+            x100ffn::start_qkv(l, xb, a.an[l], nblk - qkvx, nblk, n,
+                               nullptr, nullptr, a.cosT, a.sinT,
+                               g_qh, a.KC16, a.VC16, 16 * (nblk - qkvx), npad, a.maxT,
+                               g_kh, g_vh, 1, a.bq[l], a.bk[l], a.bv[l]);
         const int nw = (blk && st2) ? 8 : 4;
         auto fa = st->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh, g_kh, g_vh,
-                             n, npad, l, 0, nw, blk, 0, col2, tail_mode, tail_b0);
+                             n, npad, l, 0, nw, blk, 0, col2, tail_mode, tail_b0, qlim);
         if (blk && st2) {
             auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh, g_kh,
-                                   g_vh, n, npad, l, 4, 8, 1, 0, 0, tail_mode, tail_b0);
+                                   g_vh, n, npad, l, 4, 8, 1, 0, 0, tail_mode, tail_b0, qlim);
             if (!fa2.valid()) fprintf(stderr, "ds1b_prefill: qkv stream2 launch not admitted\n");
             fa.sync();
             fa2.sync();
         } else if (col2) {
             auto fa2 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh, g_kh,
-                                   g_vh, n, npad, l, 4, 4, 0, 1, 1, 0, 0);
+                                   g_vh, n, npad, l, 4, 4, 0, 1, 1, 0, 0, qlim);
             if (!fa2.valid()) fprintf(stderr, "prefill col2: qkv stream2 launch not admitted\n");
             fa.sync();
             fa2.sync();
@@ -582,11 +602,11 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         }
         if (tail_mode) {
             auto ft0 = st->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh, g_kh,
-                                  g_vh, n, npad, l, 0, 4, 0, 0, 0, tail_mode, tail_b0);
+                                  g_vh, n, npad, l, 0, 4, 0, 0, 0, tail_mode, tail_b0, qlim);
             if (!ft0.valid()) fprintf(stderr, "wave90: qkv tail stream0 launch not admitted\n");
             if (tail_mode == 2 || tail_mode == 4) {
                 auto ft1 = st2->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh,
-                                       g_kh, g_vh, n, npad, l, 4, 4, 0, 1, 0, tail_mode, tail_b0);
+                                       g_kh, g_vh, n, npad, l, 4, 4, 0, 1, 0, tail_mode, tail_b0, qlim);
                 if (!ft1.valid()) fprintf(stderr, "wave90: qkv tail stream1 launch not admitted\n");
                 ft0.sync();
                 ft1.sync();
@@ -594,6 +614,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 ft0.sync();
             }
         }
+        if (qkvx > 0) x100ffn::wait();   // X100 wrote g_qh / g_kh / g_vh / KC16 / VC16
         clock_gettime(CLOCK_MONOTONIC, &tq1);
         g_qkv_ms += (tq1.tv_sec - tq0.tv_sec) * 1e3 + (tq1.tv_nsec - tq0.tv_nsec) * 1e-6;
 
@@ -964,5 +985,8 @@ extern "C" void ds1b_prefill_get_x100(double * out) {
 }
 extern "C" void ds1b_prefill_get_x100_stages(double * out) { if (out) x100ffn::stage_ms(out); }
 extern "C" void ds1b_prefill_set_x100_capmb(int v) { dsp::g_x100_capmb = v; dsp::g_x100_denied = 0; }
+extern "C" void ds1b_prefill_set_x100_qkv(int v) { dsp::g_x100_qkv = v ? 1 : 0; }
+extern "C" int ds1b_prefill_get_x100_qkv_cfg() { return dsp::g_x100_qkv; }
+extern "C" void ds1b_prefill_get_x100_qkv(double * out) { if (out) x100ffn::qkv_stats(out); }
 
 extern "C" void * ds1b_prefill_stream2() { return (void *)dsp::get_stream2(); }

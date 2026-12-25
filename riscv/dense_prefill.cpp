@@ -753,16 +753,80 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                     fprintf(stderr, "dense_prefill: x100 weight build failed, A100 only\n");
                 g_x100_denied = 1;
                 x100x = 0;
-            } else if (blk && !col2 && qknorm && !bias && g_qf16 && g_hfuse &&
-                       a.KC16 && a.VC16 && g_x100_qkv) {
-                qkvx = x100x;
             }
         }
-        const int qlim = qkvx > 0 ? nblk - x100x : 0;
-        if (qkvx > 0) x100ffn::start_qkv(l, xb, a.an[l], nblk - x100x, nblk, n,
-                                         a.qn[l], a.kn[l], a.cosT, a.sinT,
-                                         g_qh, a.KC16, a.VC16, 16 * (nblk - x100x), npad, a.maxT,
-                                         g_kh, g_vh);
+        // wave 111: qkv offload covers the Qwen2 bias+rope layout too
+        // (qwen25_3b / llama3b) and the offloaded block count xq is chosen
+        // independently of the FFN x.  The X100 qkv job runs concurrently with
+        // the A100 qkv kernel and the attention launch waits for it, so its
+        // wall cost is max(A100 qkv(nblk - xq), X100 qkv job(xq)).  Forced
+        // block counts (g_x100 > 0) keep qkv at the same x.
+        if (x100x > 0 && blk && !col2 && (qknorm || bias) && g_qf16 && g_hfuse &&
+            a.KC16 && a.VC16 && g_x100_qkv) {
+            const char * qkx = getenv("TL_PREFILL_X100_QKVX");
+            const int qkforce = (qkx && atoi(qkx) > 0) ? atoi(qkx) : 0;
+            if (qkforce > 0) {
+                qkvx = std::min(qkforce, (int)nblk - 1);
+            } else if (g_x100 > 0) {
+                qkvx = x100x;
+            } else {
+                const int qw = nh * hd, kw = nkv * hd;
+                const double Mq = ((double)qw * hid + 2.0 * kw * hid) / 1e6;
+                const double Aq = 0.111 + 0.1095 * Mq;
+                auto xpanel = [&](int K) {
+                    int P = (K >= ff) ? 1 : ((K >= 2048) ? 32 : 16);
+                    const double tb = (double)(K / 256) * 2080.0;
+                    if (K < ff) {
+                        const double budget = (3.0 * tb > 57344.0) ? 166400.0 : 532480.0;
+                        const int pmax = (int)(budget / tb);
+                        if (pmax >= 1 && P > pmax) P = pmax;
+                    }
+                    return 7.0 * (double)P * tb;
+                };
+                auto xthrash = [&](int Nm, int Km) {
+                    return xpanel(Km) > 4.0e6 ? (double)Nm * Km * 1.016 / 1e6 / 15.0 : 0.0;
+                };
+                const double XQF = Mq * 1.016 / 14.8;
+                const double XQPc = 0.058 * Mq;
+                const double XQPt = xthrash(qw, hid) + xthrash(kw, hid) + xthrash(kw, hid);
+                const double tq1 = 0.30 * Aq + 0.1, tq4 = 0.60 * Aq + 0.05;
+                const double tq[8] = {0, tq1, 1.1 * tq1, 0, tq4, 0, 0, 0};
+                auto acost = [&](int nb, double wave, const double * t) {
+                    const int r = nb & 7;
+                    if (g_blk < 0 && g_tail && st2 && nb >= 9 &&
+                        (r == 1 || r == 2 || r == 4))
+                        return (double)(nb / 8) * wave + t[r];
+                    return (double)((nb + 7) / 8) * wave;
+                };
+                const double base_q = acost((int)nblk, Aq, tq);
+                double best_q = base_q;
+                int bqx = 0;
+                for (int x = 1; x < nblk && x <= 12; ++x) {
+                    const int nr = (int)nblk - x;
+                    const double jq = XQF + (double)x * XQPc + (double)(x - 1) * XQPt;
+                    const double wq = std::max(acost(nr, Aq, tq) + 0.100 * jq, jq);
+                    if (wq < best_q - 1e-9) { best_q = wq; bqx = x; }
+                }
+                if (base_q - best_q >= 0.30) qkvx = bqx;
+                // Keep the wave-99/108 behavior (qkv at the FFN x) when the
+                // independent scan is indifferent, for the qk-norm layouts
+                // that had qkv offload enabled before this wave.
+                else if (qknorm && !bias) qkvx = x100x;
+            }
+        }
+        const int qlim = qkvx > 0 ? nblk - qkvx : 0;
+        if (qkvx > 0) {
+            if (!qknorm && bias)
+                x100ffn::start_qkv(l, xb, a.an[l], nblk - qkvx, nblk, n,
+                                   nullptr, nullptr, a.cosT, a.sinT,
+                                   g_qh, a.KC16, a.VC16, 16 * (nblk - qkvx), npad, a.maxT,
+                                   g_kh, g_vh, 1, a.bq[l], a.bk[l], a.bv[l]);
+            else
+                x100ffn::start_qkv(l, xb, a.an[l], nblk - qkvx, nblk, n,
+                                   a.qn[l], a.kn[l], a.cosT, a.sinT,
+                                   g_qh, a.KC16, a.VC16, 16 * (nblk - qkvx), npad, a.maxT,
+                                   g_kh, g_vh);
+        }
         // wave 89/98: blocks left after the full 8-worker waves run with a column
         // split so the idle workers help (rem 1: cw4 one stream, rem 2: cw4 both
         // streams, rem 4: cw2 two blocks per stream).  The tail covers the A100
@@ -777,7 +841,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         };
         int tail_mode = 0, tail_b0 = 0;
         int tail_mode_f = 0, tail_b0_f = 0;
-        tail_of((int)(qkvx > 0 ? nblk - x100x : nblk), &tail_mode, &tail_b0);
+        tail_of((int)(qkvx > 0 ? nblk - qkvx : nblk), &tail_mode, &tail_b0);
         tail_of((int)(x100x > 0 ? nblk - x100x : nblk), &tail_mode_f, &tail_b0_f);
         const int nw = (blk && st2) ? 8 : 4;
         auto fa = st->launch(spert::Grid{4u}, qkv_kernel, &a, xb, g_qh, g_kh, g_vh,

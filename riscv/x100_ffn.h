@@ -964,6 +964,64 @@ static inline void f32_to_f16_x(_Float16 * __restrict d, const float * __restric
     }
 }
 
+
+// wave 111: Qwen2 bias+rope head stage for the X100 qkv job.  The A100 qf16
+// path rounds the per-head GEMM output to fp16, then widens it back to f32,
+// adds the per-head bias, applies rope (half-split cos/sin) and rounds to
+// fp16 once more (bias_rope_head16 / bias_head_f16_16 in prefill_m16.h).
+// These ports run the same arithmetic on the X100 VLEN=256 vectors
+// (e32m4 = 32 lanes) so the X100 qkv job can serve the Qwen2 layouts too.
+static inline void bias_rope_row_x(const float * __restrict y, const float * __restrict bias,
+                                   const float * __restrict cosT, const float * __restrict sinT,
+                                   int pos, _Float16 * __restrict out16,
+                                   _Float16 * __restrict out16b) {
+    const int half = D_HD / 2;
+    const float * cs = cosT + (size_t)pos * half;
+    const float * sn = sinT + (size_t)pos * half;
+    int d = 0;
+    while (d < half) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(half - d));
+        vfloat32m4_t ya = __riscv_vle32_v_f32m4(y + d, vl);
+        vfloat32m4_t yb = __riscv_vle32_v_f32m4(y + half + d, vl);
+        vfloat16m2_t ha0 = __riscv_vfncvt_f_f_w_f16m2(ya, vl);
+        vfloat16m2_t hb0 = __riscv_vfncvt_f_f_w_f16m2(yb, vl);
+        vfloat32m4_t a = __riscv_vfadd_vv_f32m4(__riscv_vfwcvt_f_f_v_f32m4(ha0, vl),
+                                                __riscv_vle32_v_f32m4(bias + d, vl), vl);
+        vfloat32m4_t b = __riscv_vfadd_vv_f32m4(__riscv_vfwcvt_f_f_v_f32m4(hb0, vl),
+                                                __riscv_vle32_v_f32m4(bias + half + d, vl), vl);
+        vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs + d, vl);
+        vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn + d, vl);
+        vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(a, cc, vl),
+                                                 __riscv_vfmul_vv_f32m4(b, ss, vl), vl);
+        vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(a, ss, vl),
+                                                 __riscv_vfmul_vv_f32m4(b, cc, vl), vl);
+        vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vl);
+        vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vl);
+        __riscv_vse16_v_f16m2(out16 + d, oa16, vl);
+        __riscv_vse16_v_f16m2(out16 + half + d, ob16, vl);
+        if (out16b) {
+            __riscv_vse16_v_f16m2(out16b + d, oa16, vl);
+            __riscv_vse16_v_f16m2(out16b + half + d, ob16, vl);
+        }
+        d += (int)vl;
+    }
+}
+static inline void bias_row_x(const float * __restrict y, const float * __restrict bias,
+                              _Float16 * __restrict out16, _Float16 * __restrict out16b) {
+    int d = 0;
+    while (d < D_HD) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(D_HD - d));
+        vfloat32m4_t yy = __riscv_vle32_v_f32m4(y + d, vl);
+        vfloat16m2_t h0 = __riscv_vfncvt_f_f_w_f16m2(yy, vl);
+        vfloat32m4_t v = __riscv_vfadd_vv_f32m4(__riscv_vfwcvt_f_f_v_f32m4(h0, vl),
+                                                __riscv_vle32_v_f32m4(bias + d, vl), vl);
+        vfloat16m2_t h = __riscv_vfncvt_f_f_w_f16m2(v, vl);
+        __riscv_vse16_v_f16m2(out16 + d, h, vl);
+        if (out16b) __riscv_vse16_v_f16m2(out16b + d, h, vl);
+        d += (int)vl;
+    }
+}
+
 // ---- job dispatch / team worker -------------------------------------------
 struct Job {
     int kind;             // 0 = FFN sublayer, 1 = qkv + head stage (wave 96)
@@ -976,6 +1034,9 @@ struct Job {
     const float * qn, * kn, * cosT, * sinT;
     _Float16 * pqh, * kc16, * vc16, * pkh, * pvh;
     int i0b, npad, maxT;
+    // wave 111: Qwen2 bias+rope head stage (bias != 0) and per-head biases
+    int bias;
+    const float * bq, * bk, * bv;
 };
 static Job g_job;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1129,37 +1190,77 @@ static void run_qkv(int tid, const Job & J) {
     pthread_barrier_wait(&g_bar);
     QSTAGE(2);
     const int nqt = xb * 16 * D_NH;
-    for (int t = tid; t < nqt; t += NW) {
-        const int h = t % D_NH, rr = t / D_NH, r = rr & 15, b = rr >> 4;
-        const int i0 = 16 * (b0 + b);
-        int m = n - i0;
-        if (m > 16) m = 16;
-        _Float16 * dst = J.pqh + ((size_t)h * J.npad + i0 + r) * D_HD;
-        if (r < m)
-            qk_head_x(g_Y0 + (size_t)b * D_YSTRIDE + (size_t)r * D_QW + h * D_HD,
-                      J.qn, J.cosT, J.sinT, i0 + r, dst);
-        else
-            memset(dst, 0, D_HD * sizeof(_Float16));
-    }
-    const int nkt = xb * 16 * D_NKV;
-    for (int t = tid; t < nkt; t += NW) {
-        const int h = t % D_NKV, rr = t / D_NKV, r = rr & 15, b = rr >> 4;
-        const int i0 = 16 * (b0 + b);
-        int m = n - i0;
-        if (m > 16) m = 16;
-        _Float16 * dk = J.kc16 + (((size_t)l * D_NKV + h) * J.maxT + i0 + r) * D_HD;
-        _Float16 * dv = J.vc16 + (((size_t)l * D_NKV + h) * J.maxT + i0 + r) * D_HD;
-        if (r < m) {
-            qk_head_x(g_Y1 + (size_t)b * D_YSTRIDE + (size_t)r * D_KW + h * D_HD,
-                      J.kn, J.cosT, J.sinT, i0 + r, dk);
-            f32_to_f16_x(dv, g_Y1 + (size_t)b * D_YSTRIDE + D_VOFF + (size_t)r * D_KW + h * D_HD, D_HD);
-            if (J.pkh) memcpy(J.pkh + ((size_t)h * J.npad + i0 + r) * D_HD, dk, D_HD * sizeof(_Float16));
-            if (J.pvh) memcpy(J.pvh + ((size_t)h * J.npad + i0 + r) * D_HD, dv, D_HD * sizeof(_Float16));
-        } else {
-            memset(dk, 0, D_HD * sizeof(_Float16));
-            memset(dv, 0, D_HD * sizeof(_Float16));
-            if (J.pkh) memset(J.pkh + ((size_t)h * J.npad + i0 + r) * D_HD, 0, D_HD * sizeof(_Float16));
-            if (J.pvh) memset(J.pvh + ((size_t)h * J.npad + i0 + r) * D_HD, 0, D_HD * sizeof(_Float16));
+    if (J.bias == 0) {
+        for (int t = tid; t < nqt; t += NW) {
+            const int h = t % D_NH, rr = t / D_NH, r = rr & 15, b = rr >> 4;
+            const int i0 = 16 * (b0 + b);
+            int m = n - i0;
+            if (m > 16) m = 16;
+            _Float16 * dst = J.pqh + ((size_t)h * J.npad + i0 + r) * D_HD;
+            if (r < m)
+                qk_head_x(g_Y0 + (size_t)b * D_YSTRIDE + (size_t)r * D_QW + h * D_HD,
+                          J.qn, J.cosT, J.sinT, i0 + r, dst);
+            else
+                memset(dst, 0, D_HD * sizeof(_Float16));
+        }
+        const int nkt = xb * 16 * D_NKV;
+        for (int t = tid; t < nkt; t += NW) {
+            const int h = t % D_NKV, rr = t / D_NKV, r = rr & 15, b = rr >> 4;
+            const int i0 = 16 * (b0 + b);
+            int m = n - i0;
+            if (m > 16) m = 16;
+            _Float16 * dk = J.kc16 + (((size_t)l * D_NKV + h) * J.maxT + i0 + r) * D_HD;
+            _Float16 * dv = J.vc16 + (((size_t)l * D_NKV + h) * J.maxT + i0 + r) * D_HD;
+            if (r < m) {
+                qk_head_x(g_Y1 + (size_t)b * D_YSTRIDE + (size_t)r * D_KW + h * D_HD,
+                          J.kn, J.cosT, J.sinT, i0 + r, dk);
+                f32_to_f16_x(dv, g_Y1 + (size_t)b * D_YSTRIDE + D_VOFF + (size_t)r * D_KW + h * D_HD, D_HD);
+                if (J.pkh) memcpy(J.pkh + ((size_t)h * J.npad + i0 + r) * D_HD, dk, D_HD * sizeof(_Float16));
+                if (J.pvh) memcpy(J.pvh + ((size_t)h * J.npad + i0 + r) * D_HD, dv, D_HD * sizeof(_Float16));
+            } else {
+                memset(dk, 0, D_HD * sizeof(_Float16));
+                memset(dv, 0, D_HD * sizeof(_Float16));
+                if (J.pkh) memset(J.pkh + ((size_t)h * J.npad + i0 + r) * D_HD, 0, D_HD * sizeof(_Float16));
+                if (J.pvh) memset(J.pvh + ((size_t)h * J.npad + i0 + r) * D_HD, 0, D_HD * sizeof(_Float16));
+            }
+        }
+    } else {
+        // wave 111: Qwen2 bias+rope head stage (same arithmetic as the A100
+        // qf16 bias_rope_head16_blk / bias_head_f16_16_blk paths).
+        for (int t = tid; t < nqt; t += NW) {
+            const int h = t % D_NH, rr = t / D_NH, r = rr & 15, b = rr >> 4;
+            const int i0 = 16 * (b0 + b);
+            int m = n - i0;
+            if (m > 16) m = 16;
+            _Float16 * dst = J.pqh + ((size_t)h * J.npad + i0 + r) * D_HD;
+            if (r < m)
+                bias_rope_row_x(g_Y0 + (size_t)b * D_YSTRIDE + (size_t)r * D_QW + h * D_HD,
+                                J.bq + (size_t)h * D_HD, J.cosT, J.sinT, i0 + r, dst, nullptr);
+            else
+                memset(dst, 0, D_HD * sizeof(_Float16));
+        }
+        const int nkt = xb * 16 * D_NKV;
+        for (int t = tid; t < nkt; t += NW) {
+            const int h = t % D_NKV, rr = t / D_NKV, r = rr & 15, b = rr >> 4;
+            const int i0 = 16 * (b0 + b);
+            int m = n - i0;
+            if (m > 16) m = 16;
+            _Float16 * dk = J.kc16 + (((size_t)l * D_NKV + h) * J.maxT + i0 + r) * D_HD;
+            _Float16 * dv = J.vc16 + (((size_t)l * D_NKV + h) * J.maxT + i0 + r) * D_HD;
+            _Float16 * ko = J.pkh ? J.pkh + ((size_t)h * J.npad + i0 + r) * D_HD : nullptr;
+            _Float16 * vo = J.pvh ? J.pvh + ((size_t)h * J.npad + i0 + r) * D_HD : nullptr;
+            if (r < m) {
+                bias_rope_row_x(g_Y1 + (size_t)b * D_YSTRIDE + (size_t)r * D_KW + h * D_HD,
+                                J.bk + (size_t)h * D_HD, J.cosT, J.sinT, i0 + r,
+                                ko ? ko : dk, dk);
+                bias_row_x(g_Y1 + (size_t)b * D_YSTRIDE + D_VOFF + (size_t)r * D_KW + h * D_HD,
+                           J.bv + (size_t)h * D_HD, vo ? vo : dv, dv);
+            } else {
+                memset(dk, 0, D_HD * sizeof(_Float16));
+                memset(dv, 0, D_HD * sizeof(_Float16));
+                if (ko) memset(ko, 0, D_HD * sizeof(_Float16));
+                if (vo) memset(vo, 0, D_HD * sizeof(_Float16));
+            }
         }
     }
     QSTAGE(3);
@@ -1219,7 +1320,7 @@ static void start(int layer, const float * pa, const float * fn, float * xb,
         if (atoi(e)) b0 = nblk;   // debug: A100 skips the blocks, X100 does nothing
     }
     pthread_mutex_lock(&g_mu);
-    g_job = Job{0, layer, pa, fn, xb, b0, nblk, n, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0};
+    g_job = Job{0, layer, pa, fn, xb, b0, nblk, n, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr};
     g_done = 0;
     g_job_t0 = now_ms();
     g_gen++;
@@ -1230,12 +1331,15 @@ static void start(int layer, const float * pa, const float * fn, float * xb,
 static void start_qkv(int layer, const float * xb, const float * an, int b0, int nblk, int n,
                       const float * qn, const float * kn, const float * cosT, const float * sinT,
                       _Float16 * pqh, _Float16 * kc16, _Float16 * vc16, int i0b, int npad, int maxT,
-                      _Float16 * pkh = nullptr, _Float16 * pvh = nullptr) {
+                      _Float16 * pkh = nullptr, _Float16 * pvh = nullptr,
+                      int bias = 0, const float * bq = nullptr, const float * bk = nullptr,
+                      const float * bv = nullptr) {
     if (!g_ready) return;
     if (nblk - b0 > XMAX) return;
     pthread_mutex_lock(&g_mu);
     g_job = Job{1, layer, xb, an, nullptr, b0, nblk, n,
-                qn, kn, cosT, sinT, pqh, kc16, vc16, pkh, pvh, i0b, npad, maxT};
+                qn, kn, cosT, sinT, pqh, kc16, vc16, pkh, pvh, i0b, npad, maxT,
+                bias, bq, bk, bv};
     g_done = 0;
     g_job_t0 = now_ms();
     g_gen++;
