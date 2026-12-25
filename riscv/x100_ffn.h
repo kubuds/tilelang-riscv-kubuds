@@ -418,6 +418,96 @@ static void build_B8_q4(const void * q4, int N, int K, int8_t * out) {
     }
 }
 
+
+// wave 110: explicit RVV build of the same int8 weight blob as build_B8_q4.
+// GCC 15.2 -O3 already auto-vectorizes the scalar source, but with m2 (16
+// lanes) quantize, a per-element vsuxei64 indexed byte scatter and constant
+// vtype toggling; this version does the decode+interleave with vsext.vf4 +
+// one m4 vrgather, the absmax with m4 vfmax, and the quantize with m4 (32
+// lanes) + the same four 8-byte slot stores as a8_set_row.  Arithmetic is
+// bitwise equal to the scalar source (the probe compares bytes):
+//   d = mx / 127 (--ffast-math contracts to mx * (1/127)), invd = 127/mx,
+//   q = round_even(x * invd) clamped +-127; d < 1e-30 -> d = 1e-30 and
+//   invd = 127/1e-30 = 1.27e32 (the value the compiled scalar branch uses).
+static const uint8_t kB8IxDup[32] __attribute__((aligned(64))) = {
+    0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
+    8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15 };
+static const uint8_t kB8IxSh[32] __attribute__((aligned(64))) = {
+    0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4,
+    0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4, 0, 4 };
+
+static void build_B8_q4_v(const void * q4, int N, int K, int8_t * out) {
+    const int kb32 = K / 32, nb = K / BK;
+    const size_t src_tile = (size_t)kb32 * 576;
+    const size_t vl32 = __riscv_vsetvl_e32m4((size_t)32);
+    const size_t vl16 = __riscv_vsetvl_e8m1((size_t)16);
+    const size_t vl8all = __riscv_vsetvl_e8m1((size_t)32);
+    const vuint8m1_t ixdup = __riscv_vle8_v_u8m1(kB8IxDup, vl8all);
+    const vuint8m1_t ixsh = __riscv_vle8_v_u8m1(kB8IxSh, vl8all);
+    for (int t = 0; t < N / 8; ++t) {
+        for (int blk = 0; blk < nb; ++blk) {
+            uint8_t * base = (uint8_t *)out + ((size_t)t * nb + blk) * BLK_BYTES;
+            float * sc = (float *)(base + (size_t)K16B * 128);
+            for (int j = 0; j < 8; ++j) {
+                const int n = t * 8 + j;
+                const uint8_t * tbase = (const uint8_t *)q4 + (size_t)(n / 32) * src_tile;
+                const int row = n % 32, cg = j / 4, ii = j % 4;
+                float vals[BK] __attribute__((aligned(64)));
+                vfloat32m4_t vmx = __riscv_vfmv_v_f_f32m4(0.0f, vl32);
+                for (int kk = 0; kk < KB32; ++kk) {
+                    const int kb = blk * KB32 + kk;
+                    const uint8_t * bp = tbase + (size_t)kb * 576;
+                    _Float16 dh;
+                    memcpy(&dh, bp + 2 * row, 2);
+                    const float d = (float)dh;
+                    const uint8_t * qs = bp + 64 + 16 * row;
+                    vuint8m1_t b = __riscv_vle8_v_u8m1(qs, vl16);
+                    vuint8m1_t g8 = __riscv_vrgather_vv_u8m1(b, ixdup, vl8all);
+                    vuint8m1_t sh = __riscv_vsrl_vv_u8m1(g8, ixsh, vl8all);
+                    sh = __riscv_vsub_vx_u8m1(__riscv_vand_vx_u8m1(sh, 15, vl8all), 8, vl8all);
+                    vint32m4_t g = __riscv_vsext_vf4_i32m4(__riscv_vreinterpret_v_u8m1_i8m1(sh), vl8all);
+                    vfloat32m4_t v = __riscv_vfmul_vf_f32m4(__riscv_vfcvt_f_x_v_f32m4(g, vl32), d, vl32);
+                    vmx = __riscv_vfmax_vv_f32m4(vmx, __riscv_vfabs_v_f32m4(v, vl32), vl32);
+                    __riscv_vse32_v_f32m4(vals + kk * 32, v, vl32);
+                }
+                const size_t vl1 = __riscv_vsetvl_e32m1((size_t)1);
+                vfloat32m1_t vz = __riscv_vfmv_v_f_f32m1(0.0f, vl1);
+                vfloat32m1_t vred = __riscv_vfredmax_vs_f32m4_f32m1(vmx, vz, vl32);
+                const float mx = __riscv_vfmv_f_s_f32m1_f32(vred);
+                float d = mx / 127.0f;
+                float invd = 127.0f / mx;
+                if (d < 1e-30f) { d = 1e-30f; invd = 127.0f / 1e-30f; }
+                sc[j] = d;
+                const size_t vl8 = __riscv_vsetvl_e8m1((size_t)32);
+                uint8_t * pbase = base + (size_t)cg * 64 + (size_t)ii * 8;
+                for (int k = 0; k < BK; k += 32) {
+                    vfloat32m4_t xv = __riscv_vle32_v_f32m4(vals + k, vl32);
+                    vfloat32m4_t qv = __riscv_vfmul_vf_f32m4(xv, invd, vl32);
+                    vint32m4_t qi = __riscv_vfcvt_x_f_v_i32m4(qv, vl32);
+                    qi = __riscv_vmax_vx_i32m4(qi, -127, vl32);
+                    qi = __riscv_vmin_vx_i32m4(qi, 127, vl32);
+                    vint16m2_t hi16 = __riscv_vncvt_x_x_w_i16m2(qi, vl32);
+                    vint8m1_t bi = __riscv_vncvt_x_x_w_i8m1(hi16, vl32);
+                    uint8_t * pc = pbase + (size_t)(k / 16) * 128;
+                    __riscv_vse8_v_i8m1((int8_t *)pc, bi, 8);
+                    __riscv_vse8_v_i8m1((int8_t *)(pc + 32), __riscv_vslidedown_vx_i8m1(bi, 8, vl8), 8);
+                    __riscv_vse8_v_i8m1((int8_t *)(pc + 128), __riscv_vslidedown_vx_i8m1(bi, 16, vl8), 8);
+                    __riscv_vse8_v_i8m1((int8_t *)(pc + 160), __riscv_vslidedown_vx_i8m1(bi, 24, vl8), 8);
+                }
+            }
+        }
+    }
+}
+
+static int bldv_on() {
+    static int v = -1;
+    if (v < 0) {
+        v = 1;
+        if (const char * e = getenv("TL_PREFILL_X100_BLDV")) v = atoi(e) ? 1 : 0;
+    }
+    return v;
+}
+
 // Quantize one row of a 16-row activation tile into the A8 layout
 // (two 8-row tiles, per BK block: (BK/16)*128 B int8 chunks then 32 B scales).
 // wave 105: vectorized (absmax m4, quantize m4 -> vfcvt RNE -> clamp -> i16m2
@@ -789,7 +879,8 @@ static int build_weights(const void * const * wq, const void * const * wk, const
         int8_t * base = g_wb + (size_t)l * per_layer;
         for (int m = 0; m < 7; ++m) {
             g_W[l][m] = base + moff[m];
-            build_B8_q4(p[m], mn[m], mk[m], base + moff[m]);
+            if (bldv_on()) build_B8_q4_v(p[m], mn[m], mk[m], base + moff[m]);
+            else build_B8_q4(p[m], mn[m], mk[m], base + moff[m]);
         }
     }
     g_A8 = (uint8_t *)aligned_alloc(64, (size_t)XMAX * D_A8STRIDE);

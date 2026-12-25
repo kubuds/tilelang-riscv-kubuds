@@ -4752,3 +4752,65 @@ variant is the only lever left for the near-tie flips.
        (b) qwen8 int8 precision knob; (c) DS-7B FFN helper 6.6 GB int8 blob
        decision; (d) cold-build awareness (ds1b int8 build 2.1 s is not in
        the auto cost; N=512-640 picks pay it on the first call).
+140. wave 110 (2026-12-26): RVV int8 weight build build_B8_q4_v for the X100
+     FFN helper; 2.8x 4-thread / 2.9x single-thread build, blob bitwise equal
+     (riscv/x100_ffn.h).
+     - Background: wave 109 next item (d).  The first x>0 prefill call builds
+       the int8 weights once (4 threads): DS-1.5B 2.08 s / 1.27 GB, dense
+       qwen17 2.25 s / 1.43 GB, qwen4 5.79 s / 3.69 GB, which dominates a
+       single cold request (not in the auto cost model).  GCC 15.2 -O3
+       already auto-vectorizes the scalar build_B8_q4, but emits a 16-lane m2
+       quantize loop, a per-element vsuxei64 indexed byte scatter and
+       constant vtype toggles (single thread 180 MB/s output, probe).
+     - Change: explicit build_B8_q4_v: nibble decode via one e8m1 vrgather
+       that duplicates each byte + vector shift select of the lo/hi nibble
+       (0/4 shift table) + vsext.vf4 to f32 + m4 vfmax; quantize at m4
+       (vfcvt RNE + clamp + two vncvt) with the same four 8-byte slot stores
+       as a8_set_row.  Arithmetic is bitwise equal to the scalar source
+       (compiled scalar contracts x/d to x*(127/mx); the d<1e-30 branch uses
+       invd = 127/1e-30).  Knob TL_PREFILL_X100_BLDV=0 restores the old
+       build (default on).  Tried and dropped: 2-way m4 quantize unroll
+       (neutral), vslideup+gather combine at i32 (2.2x only, the e8m1
+       duplicate-gather is 2.9x).
+     - Probe (bench/w110_build_probe.cpp, old vs new byte compare): 0
+       mismatches on 6 shapes (64x256 .. 12288x4096) x 5 modes (random,
+       extreme scales, all-zero, nibble extremes, zero rows), up to 51.1 MB
+       output per shape, including the zero-scale branch.  Single-thread
+       clean window (12288x4096): old 289.4 ms (176.7 MB/s) -> new 98.5 ms
+       (518.8 MB/s), 2.94x; 18944x3584 390.3 -> 133.4 ms (2.92x); 1024x2048
+       11.6 -> 3.7 ms (3.11x).
+     - 4-thread build emulation (bench/w110_bld4_probe.cpp, same 7 matrices x
+       NL layers as build_weights, synthetic Q4 blobs, clean window): old ->
+       new ms (GB/s output): qwen06 631.8 -> 226.8 (0.71 -> 1.97), ds1b
+       1877.5 -> 671.5, qwen17 2020.8 -> 724.7, qwen25 3979.3 -> 1425.7,
+       llama3b 4045.3 -> 1420.4, qwen4 5217.7 -> 1835.2; ratio 2.79-2.85x,
+       ~2.0 GB/s at 4 threads.
+     - Engine (K3, clean window after FlagGems w278 ALLDONE 05:26:11,
+       independent processes, load 0.03-0.35): in-engine build ms ds1b 2082
+       -> 902 (2.31x), qwen17 2253 -> 975 (2.31x), qwen4 5791 -> 2492
+       (2.32x; includes alloc/first-touch); first-call prefill (fresh
+       process, N=1024, includes pre-XOR build + int8 build + prefill)
+       qwen17 3708.6 -> 2437.1 ms (-34.3 pct), qwen4 9498.8 -> 6283.0 ms
+       (-33.9 pct); qwen06 first x>0 call at N=512 960.3 -> 554.8 ms (qkv
+       phase 768.5 -> 369.4).  Warm prefill unchanged: qwen17 1261.5 vs
+       1270.0 ms, qwen06 N=128/256/1024 64.2/125.8/480.4 vs 64.4/126.4/480.2,
+       qwen4 3212.6 vs 3388.1 (blob bitwise equal; noise band).
+     - Correctness (old pre-w110 vs new, logits npy + greedy 16 ids): ds1b
+       N=128/256/512/1024 bitwise equal (maxdiff 0.0, ids 16/16); qwen06
+       N=128/256/512/1024 bitwise equal to old and to the wave-107 reference
+       npy (n_pair0_n*), ids identical; dense qwen17 N=1024 bitwise equal to
+       old and to wave 108 q17n_en_mixed_n1024, ids 16/16; qwen4 N=1024
+       bitwise equal, ids 16/16.
+     - Regression (TL_PRELOAD=1 via tlrun, 05:30-05:36): cpu 9 files 88
+       passed, llvm 5 files 18 passed.  Post-install smoke: qwen06 N=1024
+       first 311, ds1b N=128 157.8 ms ids 15344 374.
+     - Install: libime2bridge.so <- w110 d4c2691672abe0f097b2929c06110548
+       (backup libime2bridge.pre-w110.so = w109 7dfe4883abd614db633c469bcb04483c);
+       libdense.so <- w110 e1b9cb39ccefe920fe93b97ea7dc73f2 (backup
+       libdense.pre-w110.so = w108 35da1f0285fece78ac56b39d7e013784);
+       libds7b.so unchanged.  Built with the w104c/w108 command lines.
+     - Next: (a) attention 3.14 ms/layer remains the largest non-GEMM bucket;
+       (b) qwen8 int8 precision knob; (c) DS-7B FFN helper 6.6 GB int8 blob
+       decision; (d) dense/ds1b auto cost still omits the first-call build
+       (now ds1b 0.9 s, dense 1.0-2.5 s; a single cold 512-1024 token request
+       pays it).
