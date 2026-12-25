@@ -4631,3 +4631,40 @@ variant is the only lever left for the near-tie flips.
        x=8 and N=1024 x=16 are known wins); (b) PB=266240 default for
        libime2bridge still open; (c) dense auto xrate refit for the faster f16
        jobs; (d) attention again the largest non-GEMM bucket.
+
+137. wave 107 (2026-12-25): qwen06 X100 auto selector re-calibrated (separate
+     FFN/qkv block counts, two-phase overlap model); o_proj panel default.
+     - Change (riscv/qwen_graph.cpp): auto model refit from clean-window K3 data
+       (get_x100 busy + phase splits, N=512/1024 x-sweeps plus a boundary scan
+       N=208..1376) to a two-phase overlap model: A100 wave costs Wf 1.3838 /
+       Wq 0.5454 ms per 8-block wave, tail extras tf 0.665/0.847/1.074 and tq
+       0.306/0.345/0.473, X100 jobs XFf 0.929 + 0.4566*x and XFq 0.335 +
+       0.1888*x ms/layer, mutual slowdown EAF/EXF 0.0/0.104 (FFN) and EAQ/EXQ
+       0.087/0.193 (qkv), launch overhead OVF 0.230, attention owrite extra
+       AXF 0.0273 ms/layer per block.  FFN and qkv block counts are chosen
+       independently (qkvx may differ from xf) because the qkv phase runs its
+       X100 job separately; tying both to one x overran the qkv job at large x
+       (N=1024 x=16 qkv 112.1 vs x=15 109.7 ms).  Threshold 0.15 ms/layer (was
+       0.35 with the old overestimating constants).  New export
+       qwen_prefill_get_x100_pick(xf, xq) reports the selection.
+     - Change (riscv/qwen_graph.cpp): default X100 panel budget 266240 B for this
+       engine (caps the o_proj K=2048 P=32 panel at P=16).  TL_PREFILL_X100_PB=0
+       restores the per-shape auto budget (532480 B), set_x100_pb() overrides.
+       N=1024 x=16: default 470.9 min / 473.1 med vs pb=0 474.4 / 476.5.
+     - Selection vs wave 106: nblk 37 (N=592) stays x=5 (a naive refit picked 9,
+       measured 282.7 vs 279.6 ms), nblk 56 stays x=12 (x=14 419.4 vs 414.4),
+       nblk 32 (N=512) stays x=7, N=1024 stays x=15 (x=15 vs 16 within +-4 ms
+       across three clean runs).  Changed picks: N=416 6/6 -> 6/2, 528 8/8 ->
+       7/7, 928 14/14 -> 14/10, 1056 14 -> 16/16, 1376 20/20 -> 21/20, 208 3 -> 0.
+     - Correctness (old vs new logits npy + greedy 16 ids, 10 lengths): unchanged
+       picks N=128/256/512/592/1024 bitwise equal; changed picks N=416/528/928/
+       1056/1376 maxdiff 0.49-0.95 rel 1.8-3.5e-2 (int8 class), greedy ids
+       identical at all 10 lengths.
+     - Timing (K3 warm, independent processes, load 2.4-4.7): N=528 253.6 ->
+       252.5 med; N=928 439.4 -> 436.4; N=1024 482.3 -> 476.5 med (476.2 in a
+       second run); N=1056 506.5 -> 507.0 and N=1376 821.8 -> 824.2 (ties within
+       noise); unchanged picks within noise.  Regression: cpu 9 files 88 passed,
+       llvm 5 files 18 passed.
+     - Next: (a) dense auto xrate refit for the faster f16 jobs (wave 106 item
+       c); (b) attention 3.14 ms/layer is again the largest non-GEMM bucket;
+       (c) qwen8 int8 precision knob; (d) DS-7B FFN helper int8 blob decision.

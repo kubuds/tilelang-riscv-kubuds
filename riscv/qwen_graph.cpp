@@ -2048,6 +2048,8 @@ static int     g_silu3 = 1;          // wave 78: silu exp2 v78 path (TL_PREFILL_
 static int     g_ffnfuse = 1;       // wave 82: fused gate/up GEMM -> silu -> A16 in TCM (block mode, bitwise)
 static int     g_oa16 = 1;           // wave 53: attention epilogue writes A16 for o_proj (bitwise)
 static int     g_x100 = -1;          // wave 95: X100 host FFN helper blocks per layer (0 off by env, <0 auto)
+static int     g_x100_pick_f = 0;     // wave 107: last selected FFN/qkv block counts
+static int     g_x100_pick_q = 0;
 static int     g_x100_qkv = 1;       // wave 96: X100 qkv GEMM offload for the same last x blocks (0 disables)
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
@@ -2165,6 +2167,15 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     }
     // wave 105: expose the wave-102 X100 GEMM panel budget / row-group-outer
     // knobs to this engine too (dense already had them); default auto.
+    // wave 107: qwen06 default panel budget 266240 B (caps the o_proj P=32 panel
+    // at P=16: K=2048 tile 16640 B, 7 workers x 16 tiles fit the 4 MB L2).
+    // TL_PREFILL_X100_PB=0 restores the per-shape auto budget (532480 B) and
+    // qwen_prefill_set_x100_pb() overrides.
+    static int pb_default_done = 0;
+    if (!pb_default_done) {
+        pb_default_done = 1;
+        if (x100ffn::panel_budget() == 0) x100ffn::set_panel_budget(266240);
+    }
     if (const char * e = getenv("TL_PREFILL_X100_PB")) {
         x100ffn::set_panel_budget((size_t)atoll(e));
     }
@@ -2471,26 +2482,25 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         // full 8-worker waves plus a column-split tail (e.g. nblk 41 x=8 ->
         // 33 = 4 waves + tail1; nblk 64 x=12 -> 52 = 6 waves + tail4).
         int x100x = 0;
+        int qkvx_auto = 0;
         if (st2 && blk && !col2 && g_x100 != 0 && g_cap_layer < 0 && g_nw != 4) {
             if (g_x100 > 0) {
                 x100x = std::min((int)g_x100, (int)nblk - 1);
+                qkvx_auto = x100x;
             } else {
-                // wave 98 re-fit from K3 measurements (warm, x>0 tail runs):
-                const double A = 1.47;               // A100 FFN ms per 8-block wave
-                const double Aq = 0.57;              // A100 qkv ms per 8-block wave
-                // X100 job curves stay linear to x=12 (job busy/block measured
-                // from get_x100: x=4 3.8-4.1, x=6 5.2-5.4, x=8 6.6-6.9, x=10
-                // 7.8-8.1, x=12 9.3-9.6 ms/layer FFN; qkv 0.21/block).
-                // wave 105: refit after the vectorized X100 staging + fused
-                // silu/quant (get_x100 busy curves measured warm on K3).
-                const double XF = 1.05, XP = 0.540;
-                const double XQF = 0.19, XQP = 0.244;
-                // measured tail extras (ms/layer over full waves): the wave-97
-                // estimates 0.60/0.78/1.085 and 0.212/0.308/0.441 understated
-                // the actual tail launches next to an X100 job (x>0 runs showed
-                // 0.9-1.2 FFN and 0.4-0.55 qkv).
-                const double tf[8] = {0, 0.90, 1.10, 0, 1.20, 0, 0, 0};  // tail FFN extra
-                const double tq[8] = {0, 0.42, 0.44, 0, 0.55, 0, 0, 0};  // tail qkv extra
+                // wave 107: auto model re-calibrated on K3 clean-window data after the
+                // wave-106 f16 gate/up staging, fitted to the two-phase overlap model
+                // (A100 and X100 slow each other while both run; separate FFN/qkv
+                // block counts because the phases run their X100 jobs separately).
+                const double Wf = 1.3838, Wq = 0.5454;        // A100 ms per full 8-block wave
+                const double XFf = 0.9290, XPf = 0.4566;      // X100 FFN job ms/layer
+                const double EAF = 0.0000, EXF = 0.1040;      // overlap slowdown (A / X)
+                const double OVF = 0.2300, AXF = 0.0273;      // launch overhead; attn owrite extra per x
+                const double XFq = 0.3350, XPq = 0.1888;      // X100 qkv job ms/layer
+                const double EAQ = 0.0870, EXQ = 0.1930, OVQ = 0.0590;
+                const double tf[8] = {0, 0.665, 0.847, 0, 1.074, 0, 0, 0};  // tail FFN extra
+                const double tq[8] = {0, 0.306, 0.345, 0, 0.473, 0, 0, 0};  // tail qkv extra
+                const double THR = 0.15;                  // min ms/layer gain to enable
                 const bool qkv_ok = direct_kv && g_attn_mode == 1 && g_cap_layer < 0 &&
                                     !need_pq && g_x100_qkv;
                 auto acost = [&](int nb, double wave, const double * t) {
@@ -2500,24 +2510,39 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         return (double)(nb / 8) * wave + t[r];
                     return (double)((nb + 7) / 8) * wave;
                 };
-                const double base_f = acost((int)nblk, A, tf);
-                const double base_q = acost((int)nblk, Aq, tq);
+                auto phase = [](double a, double j, double ea, double ex) {
+                    const double p = (1.0 + ea) / (1.0 + ex);
+                    if (j <= p * a) return a + j * ((1.0 + ex) - 1.0 / p);
+                    return (1.0 + ea) * a + j - p * a;
+                };
+                const double base_f = acost((int)nblk, Wf, tf);
+                const double base_q = acost((int)nblk, Wq, tq);
                 const double base = base_f + (qkv_ok ? base_q : 0.0);
-                double best = 1e30;
-                int bx = 0;
-                for (int x = 1; x < nblk && x <= 24; ++x) {
-                    const int nr = (int)nblk - x;
-                    const double wf = std::max(acost(nr, A, tf), XF + (double)x * XP);
-                    const double wq = qkv_ok
-                        ? std::max(acost(nr, Aq, tq), XQF + (double)x * XQP)
-                        : 0.0;
-                    const double w = wf + wq;
-                    if (w < best - 1e-9) { best = w; bx = x; }
+                double best_q = base_q;
+                int bx_q = 0;
+                if (qkv_ok) {
+                    for (int x = 1; x < nblk && x <= 24; ++x) {
+                        const double j = XFq + (double)x * XPq;
+                        const double w = phase(acost((int)nblk - x, Wq, tq), j, EAQ, EXQ) + OVQ;
+                        if (w < best_q - 1e-9) { best_q = w; bx_q = x; }
+                    }
                 }
-                if (best < base - 0.35) x100x = bx;
+                double best_f = base_f;
+                int bx_f = 0;
+                for (int x = 1; x < nblk && x <= 24; ++x) {
+                    const double j = XFf + (double)x * XPf;
+                    const double w = phase(acost((int)nblk - x, Wf, tf), j, EAF, EXF) + OVF + AXF * x;
+                    if (w < best_f - 1e-9) { best_f = w; bx_f = x; }
+                }
+                if (bx_f > 0 && best_f + best_q < base - THR) {
+                    x100x = bx_f;
+                    qkvx_auto = (qkv_ok && bx_q > 0 && best_q < base_q - 1e-9) ? bx_q : 0;
+                }
             }
             if (x100x < 0) x100x = 0;
             if (x100x > 24) x100x = 24;   // x100ffn::XMAX scratch block slots
+            if (qkvx_auto > 24) qkvx_auto = 24;
+            if (qkvx_auto > (int)nblk - 1) qkvx_auto = (int)nblk - 1;
         }
         // wave 96: build the X100 int8 weights (7 matrices) once; when the
         // default direct-KV attn path is active the same last x100x blocks also
@@ -2529,15 +2554,18 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 x100ffn::build_weights(a.wq, a.wk, a.wv, a.wo, a.wg, a.wu, a.wd, HID, NH, NKV, FF, NL) != 0) {
                 fprintf(stderr, "wave96: x100 weight build failed, A100 only\n");
                 x100x = 0;
+                qkvx_auto = 0;
             } else if (blk && !col2 && direct_kv && g_attn_mode == 1 &&
                        g_cap_layer < 0 && !need_pq && g_x100_qkv) {
-                qkvx = x100x;
+                qkvx = qkvx_auto;
             }
         }
-        const int qlim = qkvx > 0 ? nblk - x100x : 0;
-        if (qkvx > 0) x100ffn::start_qkv(l, xb, a.an[l], nblk - x100x, nblk, n,
+        g_x100_pick_f = x100x;
+        g_x100_pick_q = qkvx;
+        const int qlim = qkvx > 0 ? nblk - qkvx : 0;
+        if (qkvx > 0) x100ffn::start_qkv(l, xb, a.an[l], nblk - qkvx, nblk, n,
                                          a.qn[l], a.kn[l], a.cosT, a.sinT,
-                                         g_qh, a.KC16, a.VC16, 16 * (nblk - x100x), npad, a.maxT);
+                                         g_qh, a.KC16, a.VC16, 16 * (nblk - qkvx), npad, a.maxT);
         // wave 90: blocks left after the full 8-worker waves run with a column
         // split so the idle workers help (rem 1: cw4 one stream, rem 2: cw4 both
         // streams, rem 4: cw2 two blocks per stream).  Full waves stay in block
@@ -2555,7 +2583,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         };
         int tail_mode = 0, tail_b0 = 0;        // qkv
         int tail_mode_f = 0, tail_b0_f = 0;    // ffn
-        tail_of((int)(qkvx > 0 ? nblk - x100x : nblk), &tail_mode, &tail_b0);
+        tail_of((int)(qkvx > 0 ? nblk - qkvx : nblk), &tail_mode, &tail_b0);
         tail_of((int)(x100x > 0 ? nblk - x100x : nblk), &tail_mode_f, &tail_b0_f);
         const int nw = (blk && st2 && g_nw != 4) ? 8 : 4;
         auto fa = st->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_pq, g_qh, g_kh, g_vh,
@@ -3030,6 +3058,11 @@ extern "C" void qwen_prefill_get_times(double * attn_ms, double * total_ms,
 extern "C" void qwen_prefill_set_xor(int mode) { qg::g_xor_want = mode ? 1 : 0; }
 extern "C" int qwen_prefill_get_xor() { return qg::g_xor_on() ? 1 : 0; }
 extern "C" void qwen_prefill_set_x100(int v) { qg::g_x100 = v; }
+// wave 107: last selected X100 block counts (FFN and qkv, auto or forced)
+extern "C" void qwen_prefill_get_x100_pick(int * xf, int * xq) {
+    if (xf) *xf = qg::g_x100_pick_f;
+    if (xq) *xq = qg::g_x100_pick_q;
+}
 extern "C" void qwen_prefill_set_x100_pb(long long v) { x100ffn::set_panel_budget((size_t)v); }
 extern "C" long long qwen_prefill_get_x100_pb() { return (long long)x100ffn::panel_budget(); }
 extern "C" void qwen_prefill_set_x100_rgo(int v) { x100ffn::set_rgo(v); }
