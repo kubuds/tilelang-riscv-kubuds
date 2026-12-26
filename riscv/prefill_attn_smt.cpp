@@ -1096,6 +1096,32 @@ const int nqb = N / BM64E;
                     }
                 }
             } else {
+                // wave 113: per 16-row block, serve only the consumer of this
+                // token block.  X100-offloaded blocks (token block >= owrite_tok0/16)
+                // are read as fp32 O rows by the X100 FFN helper and their A16 group
+                // is never read (the A100 FFN stops at x100_lim); A100 blocks need
+                // the A16 group only.  Same arithmetic as before in both arms, so
+                // A16 bytes and fp32 O values are bitwise unchanged.
+                const bool xonly = (a.owrite_tok0 >= 0) && (q0 + b * 16 >= a.owrite_tok0);
+                if (xonly) {
+                    for (int hh = 0; hh < 2; hh++) {
+                        const int g = b * 2 + hh;
+                        const float *acc = ot + g * 1024;
+                        vfloat32m2_t lvv = rowsum8_t(__riscv_vle32_v_f32m2(lv_all + g * 64, vl), ixbc, vl);
+                        float lt[64];
+                        st32(lt, lvv, vl);
+                        for (int q = 0; q < 8; q++) invl[q] = 1.0f / lt[q * 8];
+                        for (int q = 0; q < 8; q++) {
+                            float *dst = a.O + (size_t)h * a.ohead + (size_t)(q0 + g * 8 + q) * a.orow;
+                            float inv = invl[q];
+                            for (int ds = 0; ds < 16; ds++) {
+                                vfloat32m1_t x = __riscv_vle32_v_f32m1(acc + ds * 64 + q * 8, vl8);
+                                x = __riscv_vfmul_vf_f32m1(x, inv, vl8);
+                                __riscv_vse32_v_f32m1(dst + ds * 8, x, vl8);
+                            }
+                        }
+                    }
+                } else {
                 // wave 63: pack A16 straight from the O accumulators (layout
                 // [ds][row][8]) with 64-lane m2 ops instead of writing f32 rows to
                 // a16row and re-reading them in a16_qpack16_128; per-row scales and
@@ -1206,7 +1232,7 @@ const int nqb = N / BM64E;
                         }
                     }
                 }
-                if (a.owrite_tok0 >= 0 && q0 + BM64E > a.owrite_tok0) {
+                if (a.owrite_tok0 >= 0 && q0 + b * 16 + 16 > a.owrite_tok0) {
                     for (int hh = 0; hh < 2; hh++) {
                         const int g = b * 2 + hh;
                         const float *acc = ot + g * 1024;
@@ -1225,6 +1251,8 @@ const int nqb = N / BM64E;
                         }
                     }
                 }
+                }
+
             }
         }
         }

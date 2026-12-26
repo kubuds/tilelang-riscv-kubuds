@@ -4925,3 +4925,55 @@ variant is the only lever left for the near-tie flips.
        (b) dense tail4 qkv cost ~2x the model; (c) qwen8 int8 precision knob;
        (d) DS-7B host offload is DDR-bound at this layout; (e) cold-build
        awareness in the auto cost.
+
+143. wave 113 (2026-12-26): prefill attention epilogue serves only the consumer
+     of each 16-token block (riscv/prefill_attn_smt.cpp).
+     - Background: since waves 53/95 the attention epilogue writes both the A16
+       group (for the A100 o_proj) and, for X100-offloaded blocks, the fp32 O
+       rows read by the X100 FFN helper.  At qwen06 N=1024 (x=15) the extra
+       owrite pass plus the unused A16 quantize/pack for the 15 offloaded
+       blocks cost ~2.5 ms of the 28-layer attention phase (~0.1 ms/layer).
+     - Change: per 16-row block b, xonly = (owrite_tok0 >= 0 && q0 + 16b >=
+       owrite_tok0) runs the fp32 O write only (same per-row scalar inv and
+       vfmul_vf loop as the old owrite pass); every other block runs the
+       wave-63/69/72 A16 path and only also writes fp32 O when the block
+       straddles owrite_tok0 (never for the 16-aligned tok0 the four engines
+       pass).  An X100 block A16 group is never read by the A100 FFN (it stops
+       at x100_lim).  Arithmetic is unchanged in both arms, so A16 bytes and
+       fp32 O rows are bitwise identical (direct probe
+       bench/w113_attn_owrite_probe.py: A16 blocks before tok0 and O rows >=
+       tok0 bitwise equal to the pre-wave library at N=256/1024, tok0=64/208/
+       784; A16 after tok0 and O before tok0 untouched; no NaN).  Tried and
+       rejected: m2 loads + vslidedown/vget + 8-lane stores in the xonly loop
+       (libime2bridge.w113b.so) - attn 96.5 -> 99.5 ms at N=1024, slower than
+       the per-row loop; reverted.
+     - Correctness (pre-w113 vs w113, logits npy + greedy 16 ids): qwen06
+       N=128/256/512/1024/445/408/130 bitwise identical (maxdiff 0.0), all ids
+       16/16 equal; ds1b N=128/445/1024 bitwise identical (ids 16/16); dense
+       qwen17 N=1024 bitwise identical; attention engine unit test rel
+       1.595e-4 (128) / 1.813e-4 (1024) TCM 393216 unchanged; ds7b N=128 smoke
+       ids 15344 374 21718 13.
+     - Measured (K3, warm, independent-process alternating A/B, load 2.1-3.7):
+       qwen06 attn bucket N=1024 97.7-97.9 -> 95.2-95.8 ms (-2.4 ms, -2.5 pct),
+       total median 474.1 -> 472.3 ms (6 runs/arm); N=512 attn 33.6-33.9 ->
+       32.2-32.5 ms (-1.45 ms, -4.3 pct), total median 239.4 -> 238.5 ms.
+       ds1b N=1024 attn 73.1 -> 70.3-70.9 ms (-2.5 ms, -3.4 pct), N=512 attn
+       25.5-25.9 -> 24.1-24.6 ms (-1.3 ms, -5 pct); total medians 1086.2/1083.0
+       vs 1082.7/1086.8 ms (ffn noise, load 6-7).  dense qwen17 N=1024 attn
+       94.7 -> 93.5 ms (noise-level, x=8 blocks), total 1257.2 -> 1256.1 ms.
+     - Regression (TL_PRELOAD=1 via tlrun): cpu 9 files 88 passed, llvm 5 files
+       18 passed.  Install: libime2bridge.so <- w113
+       e03ff88bc24896080dc63d9e9f84420a (backup .pre-w113.so = w111b
+       29ce583dbcde9ca43788102bda438ad5); libdense.so <- w113
+       7a21606b723e685b3caecf62e85fefac (backup .pre-w113.so = w111c
+       622a8c6266d009266ca6d04d157be578); libds7b.so <- w113
+       8f49a52900af8f0abae92f4d6d9835da (backup .pre-w113.so = w112
+       d6005e3984cb61ae6e414e1af20f545a).  Smoke after install: qwen06 N=1024
+       804.1 ms first 311 (build included), ds1b N=128 158.2 ms, dense qwen17
+       N=445 543.1 ms, ds7b N=128 708.7 ms.
+     - Next: (a) write the X100 o_proj int8 A8 block straight from the attention
+       epilogue for nkvg=2 shapes (qwen06/qwen17): would remove ~0.26 ms/layer
+       owrite and 0.46 ms/layer X100 aquant (~4 pct at qwen06 N=1024); (b) X100
+       8x8 kernel 8x16 tile probe; (c) qwen06 auto x=15 vs 16 still within
+       noise (472 vs 466-479) - needs more reps before touching the w107
+       model; (d) qwen8 int8 precision knob / DS-7B blob decisions unchanged.
