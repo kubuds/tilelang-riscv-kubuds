@@ -2541,6 +2541,42 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     const double w = phase(acost((int)nblk - x, Wf, tf), j, EAF, EXF) + OVF + AXF * x;
                     if (w < best_f - 1e-9) { best_f = w; bx_f = x; }
                 }
+                // wave 115: FFN stage cost model after the wave-113/114 A8 direct
+                // epilogue.  (a) When the X100 job is the bottleneck the measured
+                // ffn phase tracks max(A100, job) + OVF: K3 clean window N=1024
+                // x=16 ffn 9.04 vs job busy 8.71, x=17 9.38 vs 9.19, N=512 x=8
+                // 4.94 vs 4.74-5.02.  The wave-107 phase() term added
+                // a*EXF/(1+EXF) on top of the already measured busy time and
+                // over-charged job-bound x by 0.6-1.1 ms/layer (kept x=15 at
+                // nblk=64 and x=7 at nblk=32 where x=16 / x=8 measure 14 ms /
+                // 8 ms faster).  (b) XPf 0.4566 -> 0.48 and tf1 0.665 -> 0.85:
+                // clean-window busy/layer slope x=8..24 and tail1 points (N=1024
+                // x=15 ffn 9.53 vs 6*Wf 8.303; N=1056 x=16 beats x=17).  Old-model
+                // pick is kept unless the new cost beats it by >= 0.08 ms/layer
+                // (>= 0.25 for x > 16, the extrapolated range: measured N=1088
+                // x=18 and N=1280 x=20 are slower than x=16 by 0.1-0.4 ms/layer).
+                const double tf_n[8] = {0, 0.850, 0.847, 0, 1.074, 0, 0, 0};
+                const double XPf_n = 0.4800;
+                auto ffnew = [&](int x) {
+                    if (x == 0) return acost((int)nblk, Wf, tf_n);
+                    const double a = acost((int)nblk - x, Wf, tf_n);
+                    const double j = XFf + (double)x * XPf_n;
+                    return (j > a ? j : a) + OVF + AXF * x;
+                };
+                {
+                    const double b0 = ffnew(0);
+                    double bn = b0;
+                    int bxn = 0;
+                    for (int x = 1; x < nblk && x <= 24; ++x) {
+                        const double w = ffnew(x);
+                        if (w < bn - 1e-9) { bn = w; bxn = x; }
+                    }
+                    const double margin = (bxn > 16) ? 0.25 : 0.08;
+                    if (bxn > 0 && bn < b0 - THR && ffnew(bx_f) - bn >= margin) {
+                        bx_f = bxn;
+                        best_f = bn;
+                    }
+                }
                 if (bx_f > 0 && best_f + best_q < base - THR) {
                     x100x = bx_f;
                     qkvx_auto = (qkv_ok && bx_q > 0 && best_q < base_q - 1e-9) ? bx_q : 0;

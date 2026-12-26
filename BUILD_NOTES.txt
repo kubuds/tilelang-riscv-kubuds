@@ -5033,3 +5033,54 @@ variant is the only lever left for the near-tie flips.
      - Next: (a) X100 8x16 tile probe; (b) auto cost model refit for the removed
        aquant stage (AXF/OVF terms still fit wave 113); (c) qwen06 x=15 vs 16
        more reps; (d) qwen8 int8 precision knob / DS-7B blob decisions.
+
+145. wave 115 (2026-12-26): qwen06 X100 FFN auto cost model refit after the
+     wave-113/114 A8 direct epilogue (riscv/qwen_graph.cpp).
+     - Background: waves 113/114 removed the X100 FFN stage-A aquant and made
+       the attention X100-block epilogue cheaper, but the wave-107 auto model
+       still charged job-bound x with phase() = a + a*EXF/(1+EXF) on top of the
+       already measured busy time and used tf1=0.665 / XPf=0.4566.  Clean-window
+       sweeps (K3, N=208..1472, forced x=TL_PREFILL_X100) show ffn phase tracks
+       max(A100, X100 job) + OVF (N=1024 x=16 ffn 9.04 vs busy 8.71, x=17 9.38
+       vs 9.19; N=512 x=8 4.94 vs 4.74-5.02) and tail1 costs ~0.85 ms/layer
+       (N=1024 x=15 ffn 9.53 vs 6*Wf 8.303; N=1056 x=16 beats x=17).
+     - Change (riscv/qwen_graph.cpp): add a second FFN cost ffnew(x) =
+       max(acost(nblk-x, Wf, tf_n), XFf + x*XPf_n) + OVF + AXF*x with
+       tf_n = {0, 0.850, 0.847, 0, 1.074} and XPf_n = 0.4800; keep the old-model
+       pick unless the new cost beats it by >= 0.08 ms/layer (>= 0.25 for
+       x > 16, the extrapolated range; measured N=1088 x=18 and N=1280 x=20 are
+       slower than x=16 by 0.1-0.4 ms/layer).  qkv selection, constants and
+       base/THR logic unchanged.  Selection flips vs wave 114 (10 of 113 nblk,
+       8..120): 21 4->5, 32 7->8, 37 5->9, 43 10->11, 48 8->12, 54 13->14,
+       56 12->14, 64 15->16, 75 18->19, 86 21->22; nblk 13/24/26/40/58/66/72/
+       80/92 and all small nblk unchanged.
+     - Correctness (old w114 vs w115, logits npy + greedy 16 ids): unchanged
+       picks bitwise 0.0 (N=128/256/384/445/640/928/1056/1152/1280, zh 445);
+       changed picks int8-class maxdiff 0.50-1.06 rel 1.8e-2..3.7e-2 (N=336/512/
+       592/688/768/864/896/1024/1200/1376), greedy 16 ids 16/16 at every N;
+       zh N=1024 1.58/6.6e-2 ids 16/16.
+     - Measured (K3 warm, independent-process alternating A/B, 3 reps x 2 arms
+       per lib, load 3-10 incl own workers; min of reps, ms): N=336 170.5 ->
+       158.7 (-11.8, -6.9 pct); 512 237.4 -> 229.0 (-8.4, -3.5 pct; median
+       244.1 -> 229.9); 688 313.0 -> 309.3 (-3.7); 864 395.3 -> 391.6 (-3.7);
+       896 409.3 -> 407.5 (-1.8); 1024 468.2 -> 457.1 (-11.1, -2.4 pct; median
+       469.9 -> 458.2); neutral: 592 +0.7 (ffn -1.4), 768 -0.1 (ffn -1.9),
+       1200 +3.3 (ffn -0.1), 1376 +0.6 (ffn -1.1); unchanged picks 128/256/384/
+       445 identical, 640/928/1056/1152/1280 within -1.0..+5.6 ms run noise
+       (ffn -2.0..+1.5).  Note: X100 o_proj stage shows bimodal 0.42 vs 0.9-
+       1.3 ms/layer across runs (X100 core scheduling), so single-rep numbers
+       are unreliable; 3 reps + min/median used.
+     - Regression (TL_PRELOAD=1 via tlrun): cpu 9 files 88 passed, llvm 5 files
+       18 passed.  Install: libime2bridge.so <- w115
+       e519bcfd5964a8573b5bed98d22a8989 (backup libime2bridge.pre-w115.so = w114
+       babc2fae76cc2e527f11ba8b0fe5dc37); libdense.so / libds7b.so unchanged
+       (w114).  Smoke after install: qwen06 N=1024 774.3 ms first 311 (int8
+       build included), ds1b N=128 phases 158.1 ms, dense qwen17 N=445 541.1 ms
+       pick 4/4.
+     - Next: (a) generalize the wave-114 A8 direct epilogue to nkvg>2 even
+       shapes (qwen4/qwen8 nkvg=4 qs=1, qwen25_3b nkvg=8 qs=4 pair-aligned
+       slices; llama nkvg=3 excluded; ds1b nkvg=6 needs qs=3 instead of qs=2/
+       qbs=2); (b) same max-form refit for the qwen06 qkv selector (nblk=32
+       qkvx 7->8 measured qkv 57.0 vs 59.5 ms); (c) X100 8x16 tile probe (kernel
+       already 90 pct of vmadot throughput, ceiling ~10 pct); (d) qwen8 int8
+       precision knob / DS-7B blob decisions.
