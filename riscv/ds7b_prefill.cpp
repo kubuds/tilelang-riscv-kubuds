@@ -26,6 +26,8 @@
 #include <algorithm>
 #include <riscv_vector.h>
 
+#include "x100_ffn.h"
+
 extern "C" void * ds7b_stream();
 extern "C" int ds7b_kv16_prepare(int maxT, void ** k, void ** v);   // fp16 KV mirror shared with the decode graph
 extern "C" int tl_prefill_attn_smt(void * stream, const void * Q, const void * K, const void * V,
@@ -41,6 +43,7 @@ extern "C" int tl_prefill_attn_smt2_qs_bs(void * sA, void * sB, const void * Q, 
                                           int qs, int qbs);
 
 extern "C" void tl_prefill_attn_set_a16(void * a16, int nreal);
+extern "C" void tl_prefill_attn_set_owrite(int tok0);
 
 namespace ds7 {
 enum { NL = 28, HID = 3584, NH = 28, NKV = 4, HD = 128, FF = 18944, VOCAB = 152064 };
@@ -141,6 +144,9 @@ static int g_hfuse = 1;            // wave 51: 1 = single-pass bias+rope+f16 hea
 static int g_qf16 = 1;             // wave 58: 1 = per-head f16 QKV GEMM direct into head-major homes (block mode)
 static int g_of16 = 1;             // wave 60: 1 = f16 o_proj/down staging (block mode, f16 GEMM epilogue + RVV residual add)
 static int g_nq = 1;               // wave 67: fused rmsnorm + A16 pack for prefill norms (bitwise)
+static int g_x100 = 0;             // wave 112: X100 host FFN helper blocks per layer (0 off default, -1 auto, >0 force)
+static int g_x100_capmb = 7000;    // wave 112: int8 weight blob cap in MB (DS-7B blob ~6.6 GB; 0 = unlimited)
+static int g_x100_denied = 0;      // one-shot guard for cap / build refusal
 // q workers per KV head: fill the worker slots. nkvg need not divide qs
 // (wave 24: nkvg=7, qs=2 -> 4+3 q heads per KV head, all 8 slots busy).
 static int pick_attn_qs(int workers, int nkvh, int nkvg) {
@@ -208,6 +214,8 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_TAIL")) g_tail = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_OA16")) g_oa16 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_NQ")) g_nq = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_X100")) g_x100 = atoi(e);
+    if (const char * e = getenv("TL_PREFILL_X100_CAPMB")) g_x100_capmb = atoi(e);
     const int npad = (n + 63) & ~63;
     if (npad > maxT) return -2;
     m16_init_consts();
@@ -496,6 +504,81 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             else if (rem == 2) { tail_mode = 2; tail_b0 = nblk - 2; }
             else if (rem == 4) { tail_mode = 4; tail_b0 = nblk - 4; }
         }
+        // wave 112: X100 host FFN helper (ported from ds1b wave 101/109 and
+        // dense wave 99).  The last x blocks per layer run their whole
+        // o_proj + FFN sublayer on the otherwise idle X100 host cores; the
+        // int8 weights are the engine's repacked Q4_0 blobs requantized once
+        // per model (DS-7B int8_bytes ~ 6.6 GB, so this engine's default cap
+        // is 7000 MB: ~11 GB RSS with the 4.3 GB model; TL_PREFILL_X100=0 or
+        // TL_PREFILL_X100_CAPMB=4600 restores A100-only).  Only full 8-block
+        // waves are touched (nblk % 8 == 0) so the wave-90 tail path and its
+        // bitwise outputs stay untouched, and auto needs >= 0.35 ms/layer gain.
+        int x100x = 0;
+        if (st2 && blk && !col2 && tail_mode == 0 && (nblk % 8) == 0 && g_oa16 &&
+            g_x100 != 0 && !g_x100_denied) {
+            const int align_ok = ((HID % 256) == 0) && ((FF % 256) == 0) &&
+                                 (((NH * HD) % 256) == 0) && (((NKV * HD) % 256) == 0);
+            if (g_x100 > 0) {
+                if (align_ok) x100x = std::min(std::min((int)g_x100, (int)nblk - 1), 24);
+            } else if (align_ok) {
+                // wave 112 measurements (K3, clean window after FlagGems
+                // wave 279 ALLDONE; in-engine A/B).  DECISION: default off.
+                // Measured auto/x=8 vs old (2 independent-process pairs, med
+                // of 3): N=512 equal (x=0), N=768 4234 -> 4136 ms (-2.3 pct),
+                // N=1024 5718 -> 5784 ms (+1.2 pct, worse), N=1152 7333 ->
+                // 7026 ms (noisy, -1 to -4 pct).  At N=1024 the A100 FFN phase
+                // with the job running reads 186.7 ms/layer against 7 waves *
+                // 22.8 = 159.6: the X100 job's 225.7 MB/layer of int8 weight
+                // reads steal DDR from the q4 A100 kernel (~27 ms/layer of
+                // contention, 0.21 * job, not 0.12).  For 6.6 GB RSS + 4.4 s
+                // first-call build the 1-2 pct on two lengths is not worth it,
+                // so TL_PREFILL_X100 defaults to 0; =8 / =-1 remain for A/B.
+                // Model numbers:
+                // - A100 FFN 8-block wave A = 22.8 ms/layer (old lib N=512
+                //   2541 / N=1024 5066 / N=1152 6197 ms of 28-layer FFN /
+                //   waves 4/8/9).
+                // - X100 FFN job in-engine = 21 + 11.9 x ms/layer: forced arms
+                //   x=8 busy 3241 ms/28 layers = 115.8, x=16 5908/28 = 211.0
+                //   (standalone probe bench/w112_ds7b_probe.cpp read 88.6 /
+                //   172.8 - the A100 FFN kernel competes for DDR; the probe
+                //   stage split x8 is o 6.0, gate+up 62.9, silu 1.6, down 18.6).
+                // - While the job runs the A100 waves slow by 0.12 * job and
+                //   the attention owrite adds 0.010 ms/layer per offloaded block.
+                // With these, x=8 is the only profitable arm: nblk 40..80
+                // (N=640/768/896/1024/1152) pick x=8 (-8.9 ms/layer ~ 250 ms);
+                // nblk <= 32 reject x=8 (job 116 > 3-wave A100 68.4, measured
+                // N=512 +335 ms worse); x=16 is never profitable.
+                const double A = 22.8;
+                const double X0 = 21.0, XPB = 11.9, CONT = 0.12, AC = 0.010;
+                const double base = (double)(nblk / 8) * A;
+                double best = 1e30;
+                int bx = 0;
+                for (int x = 1; x < nblk && x <= 8; ++x) {
+                    const int na = (nblk - x + 7) / 8;
+                    const double job = X0 + (double)x * XPB;
+                    const double w = std::max((double)na * A + CONT * job, job) + AC * (double)x;
+                    if (w < best - 1e-9) { best = w; bx = x; }
+                }
+                if (best < base - 0.35) x100x = bx;
+            }
+            if (x100x > 0) {
+                const size_t est = x100ffn::int8_bytes(HID, NH, NKV, FF, NL);
+                const size_t cap = (size_t)g_x100_capmb * 1024 * 1024;
+                if (cap && est > cap) {
+                    if (!g_x100_denied)
+                        fprintf(stderr, "ds7b_prefill: x100 int8 weights %.0f MB over cap %d MB, A100 only\n",
+                                (double)est / 1048576.0, g_x100_capmb);
+                    g_x100_denied = 1;
+                    x100x = 0;
+                } else if (!x100ffn::ready() &&
+                           x100ffn::build_weights(a.wq, a.wk, a.wv, a.wo, a.wg, a.wu, a.wd,
+                                                  HID, NH, NKV, FF, NL) != 0) {
+                    fprintf(stderr, "ds7b_prefill: x100 weight build failed, A100 only\n");
+                    g_x100_denied = 1;
+                    x100x = 0;
+                }
+            }
+        }
         const int nw = (blk && st2) ? 8 : 4;
         auto fa = st->launch(spert::Grid{4u}, qkv_kernel, &a, g_qa, a_row, xb, g_qh, g_kh, g_vh,
                              n, npad, l, 0, nw, blk, 0, col2, tail_mode, tail_b0);
@@ -536,6 +619,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc;
         if (g_oa16) tl_prefill_attn_set_a16(g_oa16_buf, n);
+        if (x100x > 0) tl_prefill_attn_set_owrite(16 * (nblk - x100x));
         if (attn_qbs > 1 && st2)
             arc = tl_prefill_attn_smt2_qs_bs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
                                              (long)NH * HD, (long)HD, attn_qs, attn_qbs);
@@ -549,6 +633,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
                                       (long)NH * HD, (long)HD);
         tl_prefill_attn_set_a16(nullptr, 0);
+        if (x100x > 0) tl_prefill_attn_set_owrite(-1);
         if (arc != 0) {
             fprintf(stderr, "ds7b_prefill: smt attention rc=%d\n", arc);
             return -3;
@@ -562,7 +647,8 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         clock_gettime(CLOCK_MONOTONIC, &tf0);
         auto ffn_kernel = [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row,
                              float * xb, float * pa, int n, int l, int wbase, int nw, int blk,
-                             int sid, int col2, int tail_mode, int tail_b0, uint8_t * oa16) {
+                             int sid, int col2, int tail_mode, int tail_b0, uint8_t * oa16,
+                             int x100_lim) {
             const uint32_t pid = ctx->program_id(0);
             const uint32_t wid = (uint32_t)wbase + pid;
             const bool tail = tail_mode > 0;
@@ -652,7 +738,8 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 ? ((sb82.size - res_tcm_bytes) & ~(size_t)63) : 0;
             const bool o_tcm_res = of16 && sb82.data && res_tcm_off >= ff_out_a16;
             float * tcm_c = o_tcm_res ? (float *)((uint8_t *)sb82.data + res_tcm_off) : nullptr;
-            const int ilim = (blk && tail) ? 16 * tail_b0 : n;
+            const int ilim = (blk && tail) ? 16 * tail_b0
+                             : ((blk && x100_lim > 0) ? 16 * x100_lim : n);
             const int itail = tail ? (tail_mode == 4 ? tail_b0 + (int)sid * 2 + grp
                                                       : tail_b0 + (int)sid) : 0;
             const int istep = blk ? 16 * nw : (tail ? (1 << 20) : (col2 ? 32 : 16));
@@ -868,17 +955,24 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
             }
         };
+        int x100_lim = 0;
+        if (x100x > 0 && x100ffn::ready()) {
+            x100_lim = nblk - x100x;
+            x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n);
+        } else if (x100x > 0) {
+            x100x = 0;
+        }
         auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2,
-                             tail_mode, tail_b0, oa16p);
+                             tail_mode, tail_b0, oa16p, x100_lim);
         if (blk && st2) {
             auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1, 0, 0,
-                                   tail_mode, tail_b0, oa16p);
+                                   tail_mode, tail_b0, oa16p, x100_lim);
             if (!fc2.valid()) fprintf(stderr, "ds7b_prefill: ffn stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();
         } else if (col2) {
             auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 4, 0, 1, 1,
-                                   0, 0, oa16p);
+                                   0, 0, oa16p, x100_lim);
             if (!fc2.valid()) fprintf(stderr, "prefill col2: ffn stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();
@@ -887,11 +981,11 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         }
         if (tail_mode) {
             auto ft0 = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l,
-                                  0, 4, 0, 0, 0, tail_mode, tail_b0, oa16p);
+                                  0, 4, 0, 0, 0, tail_mode, tail_b0, oa16p, x100_lim);
             if (!ft0.valid()) fprintf(stderr, "wave90: ffn tail stream0 launch not admitted\n");
             if (tail_mode == 2 || tail_mode == 4) {
                 auto ft1 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l,
-                                       4, 4, 0, 1, 0, tail_mode, tail_b0, oa16p);
+                                       4, 4, 0, 1, 0, tail_mode, tail_b0, oa16p, x100_lim);
                 if (!ft1.valid()) fprintf(stderr, "wave90: ffn tail stream1 launch not admitted\n");
                 ft0.sync();
                 ft1.sync();
@@ -899,6 +993,7 @@ extern "C" int ds7b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 ft0.sync();
             }
         }
+        if (x100x > 0) x100ffn::wait();
         if ((blk || tail_mode) && l == NL - 1) {
             auto fh = st->launch(
                 spert::Grid{4u},
@@ -977,3 +1072,14 @@ extern "C" void ds7b_prefill_get_qkv_split(double * out) {
 }
 // wave 24: expose the FFN second stream for the q-split attention test harness.
 extern "C" void * ds7b_prefill_stream2() { return (void *)ds7::get_stream2(); }
+// wave 112: X100 FFN helper knobs and stats (same shape as ds1b_prefill).
+extern "C" void ds7b_prefill_set_x100(int v) { ds7::g_x100 = v; ds7::g_x100_denied = 0; }
+extern "C" int ds7b_prefill_get_x100_cfg() { return ds7::g_x100; }
+extern "C" void ds7b_prefill_get_x100(double * out) {
+    if (!out) return;
+    out[0] = x100ffn::busy_ms();
+    out[1] = x100ffn::build_ms();
+    out[2] = (double)x100ffn::blocks();
+}
+extern "C" void ds7b_prefill_get_x100_stages(double * out) { if (out) x100ffn::stage_ms(out); }
+extern "C" void ds7b_prefill_set_x100_capmb(int v) { ds7::g_x100_capmb = v; ds7::g_x100_denied = 0; }

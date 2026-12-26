@@ -4878,3 +4878,50 @@ variant is the only lever left for the near-tie flips.
        xq); (c) qwen8 int8 precision knob; (d) DS-7B FFN helper 6.6 GB blob
        decision; (e) cold-build awareness in the auto cost (ds1b 0.9 s, dense
        1.0-2.5 s).
+
+142. wave 112 (2026-12-26): DS-7B X100 host FFN helper integration and
+     measured decision (riscv/ds7b_prefill.cpp, bench/w112_ds7b_probe.cpp).
+     - Background: item (d) of the wave-111 list.  ds7b_prefill was the last
+       prefill engine without the X100 host int8 FFN helper (waves 95-111);
+       its 6.6 GB int8 blob exceeded the ds1b/dense 4600 MB cap and the
+       helper's DS-7B job cost was unknown.
+     - ds7b_prefill.cpp: the last x blocks of a layer run o_proj + FFN on
+       the X100 host cores via x100ffn (TL_PREFILL_X100: 0 off, >0 forced
+       blocks, -1 auto; TL_PREFILL_X100_CAPMB default 7000 MB for this
+       engine's 6.6 GB blob; ds7b_prefill_set_x100 / get_x100 /
+       get_x100_stages / set_x100_capmb exports).  Only full 8-block waves
+       are taken (nblk % 8 == 0, the wave-90 tail paths stay untouched),
+       attention writes fp32 O rows for the offloaded blocks (set_owrite),
+       the FFN kernel gets x100_lim, and the layer waits for the job before
+       lm_head.  All x=0 paths are bitwise identical to the pre-wave library.
+     - Probe (bench/w112_ds7b_probe.cpp, standalone synthetic int8 layer,
+       7 threads): DS-7B X100 FFN job = 4.5 + 10.6 x ms/layer (47.9 / 88.6 /
+       129.5 / 172.8 / 257.6 at xb 4/8/12/16/24; 578-646 GFLOPS; stage split
+       x=8: o 6.0, gate+up 62.9, silu/qmid 1.6, down 18.6).
+     - In-engine (clean window after FlagGems wave 279 ALLDONE 13:17:53;
+       K3, independent-process pairs, median of 3): the job runs at
+       21 + 11.9 x ms/layer (x=8 busy 124-127, x=16 211) - the A100 q4 FFN
+       kernel competes for DDR.  Old (x=0) FFN = 22.8 ms/layer per 8-block
+       wave (N=512 2541 / N=768 3824 / N=1024 5136 ms of 28 layers).
+       Auto/x=8 vs old total TTFT: N=512 equal (auto picks x=0), N=768
+       4234 -> 4136 ms (-2.3 pct), N=1024 5718 -> 5784 ms (+1.2 pct, worse),
+       N=1152 7333 -> 7026 ms (noisy).  At N=1024 the A100 phase with the
+       job running is 186.7 ms/layer vs 7 waves * 22.8 = 159.6: the
+       225.7 MB/layer of int8 weight reads steal DDR (~0.21 * job, not the
+       0.12 seen on smaller models).
+     - Decision: default off (g_x100 = 0).  6.6 GB RSS + 4.4 s first-call
+       build is not worth -2.3 pct at N=768 / +1.2 pct at N=1024; the knob
+       stays for A/B and for a future X100 job that adds no DDR traffic.
+     - Correctness (old pre-w112 vs new): default/x=0 bitwise identical at
+       N=128/512/1024 and zh 1024 (logits maxdiff 0.0, greedy 16 ids 16/16);
+       forced x=8 logits maxdiff 0.79 rel 3.6e-2 (N=1024) and 0.50/2.5e-2
+       (zh 1024), greedy 16 ids 16/16 identical in both.
+     - Regression (TL_PRELOAD=1 via tlrun): cpu 9 files 88 passed, llvm 5
+       files 18 passed.  Install: libds7b.so <- w112
+       d6005e3984cb61ae6e414e1af20f545a (backup .pre-w112.so = w95
+       023554b71e3173228f532cb9857733a3); libime2bridge.so / libdense.so
+       unchanged.
+     - Next: (a) attention 3.14 ms/layer remains the largest non-GEMM bucket;
+       (b) dense tail4 qkv cost ~2x the model; (c) qwen8 int8 precision knob;
+       (d) DS-7B host offload is DDR-bound at this layout; (e) cold-build
+       awareness in the auto cost.
