@@ -5084,3 +5084,59 @@ variant is the only lever left for the near-tie flips.
        qkvx 7->8 measured qkv 57.0 vs 59.5 ms); (c) X100 8x16 tile probe (kernel
        already 90 pct of vmadot throughput, ceiling ~10 pct); (d) qwen8 int8
        precision knob / DS-7B blob decisions.
+
+146. wave 116 (2026-12-27): dense prefill A8 direct epilogue generalized to
+     nkvg>2 even shapes (riscv/dense_prefill.cpp; probe bench/w116_a8_probe.py).
+     - Background: wave 114 wrote the X100 o_proj int8 A8 blocks straight from
+       the prefill attention epilogue only for nkvg = nh/nkv = 2 (qwen17); the
+       dense engine gate required attn_qs <= 1 && nh == 2*nkv even though
+       attn_pair_e already self-checks that a q-head pair (2*HD = 256 = BK)
+       fills exactly one o_proj K block.  qwen4/qwen8 (nkvg=4, qs=1) and
+       qwen25_3b (nkvg=8, qs=4 -> 2 heads per slice = one pair) therefore kept
+       fp32 O + X100 stage-A aquant.
+     - Change (riscv/dense_prefill.cpp): a8_ok = g_x100_a8 && x100x > 0 &&
+       ready() && hd == 128 && BK == 2*hd && nkvg % 2 == 0 && attn_qs >= 1 &&
+       nkvg % attn_qs == 0 && (nkvg/attn_qs) % 2 == 0.  Odd nkvg (llama 3) and
+       odd slices (ds1b qs=2 -> 3 heads) stay old; qwen8 keeps x=0 via the
+       4600 MB int8 cap and is untouched; N > 1024 TCM non-pair layout writes
+       nothing so pre_a8 stays 0 (stage A still runs).
+     - Probe (bench/w116_a8_probe.py, 6/6 PASS on installed libime2bridge.so
+       with the wave-114 ref_a8): nkvg=4 (NH32/NKV8/FF9728) and nkvg=8 qs=4
+       (NH16/NKV2/FF11008) at N=256 tok0=64, N=1024 tok0=784 and partial tail
+       N=256 tok0=128 nreal=250: A8 bytes bitwise equal to the X100 helper
+       a8_set_row on the old fp32 O rows, gap/tail sentinels untouched, A16
+       equal, O rows < tok0 equal, x100 O rows unwritten, written=1.
+     - Correctness (old libdense.so w114 vs w116, logits npy + greedy 16 ids):
+       all bitwise maxdiff 0.0, ids 16/16: qwen4 N=1024, qwen25 N=1024/944 and
+       zh_mix 1024, qwen8 N=1024 (x=0 control), qwen17 N=1024, llama N=1024;
+       qwen25 N=1216 (npad>1024 fallback) bitwise 0.0 ids 16/16 with stage 0
+       still 0.35 ms/layer.
+     - Measured (K3 warm, independent-process alternating A/B [o1 n1 n2 o2],
+       3 reps each, load 6.5-7.7 from the eval process itself, ms med):
+       stage0 aquant 0.47 (qwen4 N=1024) / 0.32 (qwen25 N=944) / 0.24 (qwen25
+       N=1024) -> 0.00 ms/layer and xbusy/layer 43.9 -> 43.1-43.4 (qwen4),
+       46.8 -> 45.7-47.8 (qwen25).  End-to-end: qwen25 N=944 old 2131.7/2131.1
+       med (2114.4/2124.6 min) vs new 2178.0/2118.5 med (2165.5/2114.9 min);
+       qwen4 N=1024 old 3200.8/3159.2 med (3165.4/3142.8 min) vs new
+       3208.6/3197.6 med (3171.6/3191.9 min); qwen17 N=1024 control old
+       1284.0/1246.1 med vs new 1252.7/1256.6 -> all neutral (+-1 pct).
+       Reason: the X100 FFN job is hidden under the A100 FFN (xbusy 43-47 vs
+       ffn 52-68 ms/layer), so removing stage A does not shorten the layer; the
+       attention epilogue saving is only ~1.5 ms total (attn bucket qwen4
+       224.4/223.8 -> 222.5/222.6, qwen25 103.2 -> 102.0-102.3).  The change
+       keeps all even-nkvg dense models on one path and lowers queued X100
+       work; it is bitwise and end-to-end neutral, not a speed lever alone.
+     - Regression (TL_PRELOAD=1 on the tlrun env): cpu 9 files 88 passed, llvm
+       5 files 18 passed.  Install: libdense.so <- w116
+       4e3557ec515a528c3b5bfe101953530e (backup libdense.pre-w116.so = w114
+       03558e88fdf837db3a2854a4f58c763a); libime2bridge.so (w115) / libds7b.so
+       (w114) unchanged.  Smoke: qwen17 N=445 542.7 ms pick 4/4, qwen06 N=1024
+       779.3 ms first 311, ds1b N=128 361.5 ms cold.
+     - Next: (a) qwen06 qkv selector max-form refit (w111: nblk=32 qkvx 7->8
+       measured qkv 57.0 vs 59.5 ms, must keep nblk=58 xq=10 anchors);
+       (b) attention 3.14 ms/layer remains the largest non-GEMM bucket on both
+       qwen06 and dense; (c) X100 8x16 tile probe (8x8 kernel already ~90 pct
+       of vmadot throughput, ceiling ~10 pct); (d) qwen8 int8 precision knob /
+       DS-7B blob decision unchanged.  Note: this shift waited out FlagGems
+       w281 (02:27-06:55), which ran a duplicate suite concurrently 04:33-06:36
+       and stretched its copy family to ~2 h.

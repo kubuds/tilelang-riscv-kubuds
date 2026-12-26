@@ -896,8 +896,20 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc;
         int pre_a8 = 0;   // wave 114: attention wrote the X100 A8 blocks itself
-        const int a8_ok = (g_x100_a8 && x100x > 0 && x100ffn::ready() && attn_qs <= 1 &&
-                           nh == 2 * nkv && hd == 128 && x100ffn::BK == 2 * hd) ? 1 : 0;
+        // wave 116: the direct A8 epilogue only needs every q-head pair (2*HD =
+        // 256 = BK) to fill exactly one o_proj K block, which holds whenever a
+        // KV head has an even number of q heads paired from an even index:
+        // nkvg = nh/nkv = 2 (qwen17), 4 (qwen4/qwen8), and qs slices of a whole
+        // even head count (qwen25_3b nkvg=8, qs=4 -> 2 heads = one pair).  Odd
+        // nkvg (llama 3) and odd slices (ds1b qs=2 -> 3 heads) stay fp32 O +
+        // stage A.  attn_pair_e re-checks the per-pair alignment itself, so a
+        // layout that cannot pair (N > 1024 TCM fallback) writes nothing and
+        // pre_a8 stays 0.
+        const int nkvg = nh / nkv;
+        const int a8_ok = (g_x100_a8 && x100x > 0 && x100ffn::ready() && hd == 128 &&
+                           x100ffn::BK == 2 * hd && (nkvg % 2) == 0 &&
+                           attn_qs >= 1 && (nkvg % attn_qs) == 0 &&
+                           ((nkvg / attn_qs) % 2) == 0) ? 1 : 0;
         if (g_oa16) tl_prefill_attn_set_a16(g_oa16_buf, n);
         if (x100x > 0) tl_prefill_attn_set_owrite(16 * (nblk - x100x));
         if (a8_ok)
