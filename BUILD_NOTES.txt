@@ -4977,3 +4977,59 @@ variant is the only lever left for the near-tie flips.
        8x8 kernel 8x16 tile probe; (c) qwen06 auto x=15 vs 16 still within
        noise (472 vs 466-479) - needs more reps before touching the w107
        model; (d) qwen8 int8 precision knob / DS-7B blob decisions unchanged.
+
+144. wave 114 (2026-12-26): X100 o_proj A8 blocks written straight from the
+     prefill attention epilogue for nkvg=2 shapes (riscv/prefill_attn_smt.cpp,
+     riscv/x100_ffn.h, riscv/qwen_graph.cpp, riscv/dense_prefill.cpp).
+     - Background: wave 113 left the attention epilogue writing fp32 O rows for
+       the X100 token blocks and the X100 FFN job quantizing them (a8_set_row)
+       in stage A.  For nkvg=2 shapes (qwen06/qwen17: NH=16, NKV=8, HD=128) a
+       KV head's q-head pair (2*128 = 256 dims) is exactly one BK=256 block of
+       the o_proj input K dimension (NH*HD = 2048).
+     - Change: tl_prefill_attn_set_a8(a8, stride, nb, bk, blkbytes, tok0, nreal)
+       registers the X100 g_A8 buffer (x100ffn::a8_base()/a8_stride()).  The
+       pair epilogue (a8_pair_block) then quantizes both heads' fp32 O rows per
+       16-row block into the helper's A8 layout (per-(row, BK) absmax d and
+       127/mx, RNE clamp +-127, same formulas as a8_set_row) instead of writing
+       fp32 O, and skips the A16 pack for those blocks; a16/owrite semantics for
+       A100 blocks are unchanged.  x100ffn::Job.pre_a8 makes run_team skip stage
+       A; the engine sets it only when the attention call returned 0 and
+       tl_prefill_attn_a8_written() > 0 (fallback / non-pair TCM layouts keep
+       the old stage).  Knob TL_PREFILL_X100_A8=0 disables.  qwen_prefill_x100_a8
+       / qwen_prefill_x100_a8_cfg and dense_prefill_x100_a8(_cfg) exported for
+       probes.  Note: dense attention symbols interpose to the RTLD_GLOBAL
+       libime2bridge loaded first, so dense evals must pass the matching
+       libime2bridge as the bridge.
+     - Probe (bench/w114_a8_probe.py + w114_ref_a8.cpp wrapper calling the
+       helper's own a8_set_row on the old fp32 O rows): N=256 tok0=64, N=1024
+       tok0=784, N=256 tok0=128 nreal=250 (partial), a16 on and off: A8 bytes
+       bitwise equal, stride-gap and tail untouched (sentinel), A16 bytes equal,
+       O rows < tok0 equal, O rows >= tok0 untouched; no NaN.
+     - Correctness (pre-w114 vs w114, logits npy + greedy 16 ids): qwen06
+       N=128/130/256/445/512/1024 all bitwise (maxdiff 0.0), ids 16/16; dense
+       qwen17 N=1024 and N=445 bitwise (maxdiff 0.0), ids 16/16; attn engine
+       unit test rel 1.595e-4 (128) / 1.813e-4 (1024), TCM 393216 unchanged.
+     - Measured (K3 warm, independent-process alternating A/B, load 2-6):
+       qwen06 N=1024 attn bucket 95.0-95.2 -> 93.4-93.8 ms (-1.5 ms), X100
+       stage 0 (aquant) 0.40-0.44 -> 0.00 ms/layer, x100 busy/layer 8.7-9.4 ->
+       8.3-8.4, total median 472.7 -> 469.0 ms (-3.7 ms, -0.8 pct); N=512 attn
+       32.4-32.5 -> 31.6-31.8 (-2.3 pct), stage 0 0.21 -> 0.00, busy 4.5-4.6 ->
+       4.3-4.4, total median 239.5 -> 236.4 ms (-3.2 ms, -1.3 pct); pick stays
+       x=15 (N=1024) / x=7 (N=512).  qwen17 N=1024 (x=8) attn 92.8-93.3 ->
+       91.9-92.3, stage 0 0.24-0.25 -> 0.00, total median 1261.4 -> 1256.4 ms
+       (-5.0 ms, -0.4 pct).  Most of the X100 job saving hides under the A100
+       FFN phase (busy 8.3 < ffn 9.5 ms/layer at N=1024); the attention
+       epilogue itself got cheaper than the wave-113 scalar fp32 O write.
+     - Regression (TL_PRELOAD=1 via tlrun): cpu 9 files 88 passed, llvm 5 files
+       18 passed.  Install: libime2bridge.so <- w114
+       babc2fae76cc2e527f11ba8b0fe5dc37 (backup .pre-w114.so = w113
+       e03ff88bc24896080dc63d9e9f84420a); libdense.so <- w114
+       03558e88fdf837db3a2854a4f58c763a (backup = w113 7a21606b723e685b3caecf62e85fefac);
+       libds7b.so <- w114 1ee2f3f88069020e8281285d01574993 (backup = w113
+       8f49a52900af8f0abae92f4d6d9835da).  Smoke after install: qwen06 N=1024
+       795.1 ms first 311 (build included), ds1b N=128 158.0 ms ids 15344 374
+       21718 13, dense qwen17 N=445 541.3 ms ids unchanged, ds7b N=128 711.9 ms
+       ids match.
+     - Next: (a) X100 8x16 tile probe; (b) auto cost model refit for the removed
+       aquant stage (AXF/OVF terms still fit wave 113); (c) qwen06 x=15 vs 16
+       more reps; (d) qwen8 int8 precision knob / DS-7B blob decisions.

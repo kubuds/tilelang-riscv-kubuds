@@ -902,6 +902,9 @@ static inline int ready() { return g_ready; }
 static inline double build_ms() { return g_build_ms; }
 static inline double busy_ms() { return g_busy_ms; }
 static inline long blocks() { return g_blocks; }
+// wave 114: the attention epilogue writes X100 o_proj A8 blocks straight into g_A8.
+static inline uint8_t * a8_base() { return g_A8; }
+static inline size_t a8_stride() { return D_A8STRIDE; }
 
 // wave 96: qkv offload helper -- rmsnorm one row (attn_norm) before a8 quant.
 static void rmsnorm_row_x(const float * __restrict x, const float * __restrict w,
@@ -1037,6 +1040,7 @@ struct Job {
     // wave 111: Qwen2 bias+rope head stage (bias != 0) and per-head biases
     int bias;
     const float * bq, * bk, * bv;
+    int pre_a8;           // wave 114: attention already wrote g_A8 for these blocks
 };
 static Job g_job;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -1056,17 +1060,20 @@ static void run_team(int tid, const Job & J) {
     const int xb = J.nblk - J.b0;
     double st_t = now_ms();
 #define XSTAGE(k) do { if (tid == 0) { const double tn = now_ms(); g_stage_ms[k] += tn - st_t; st_t = tn; } } while (0)
-    // A. quantize pa rows (zero-pad partial block)
-    for (int rbi = tid; rbi < xb * 16; rbi += NW) {
-        const int b = rbi >> 4, r = rbi & 15;
-        const int i0 = 16 * (b0 + b);
-        int m = J.n - i0;
-        if (m > 16) m = 16;
-        a8_set_row(g_A8 + (size_t)b * D_A8STRIDE, OK, r,
-                   J.pa + (size_t)(i0 + r) * OK, r < m);
+    // A. quantize pa rows (zero-pad partial block).  wave 114: skipped when
+    // the attention epilogue already wrote the X100 A8 blocks (J.pre_a8).
+    if (!J.pre_a8) {
+        for (int rbi = tid; rbi < xb * 16; rbi += NW) {
+            const int b = rbi >> 4, r = rbi & 15;
+            const int i0 = 16 * (b0 + b);
+            int m = J.n - i0;
+            if (m > 16) m = 16;
+            a8_set_row(g_A8 + (size_t)b * D_A8STRIDE, OK, r,
+                       J.pa + (size_t)(i0 + r) * OK, r < m);
+        }
+        pthread_barrier_wait(&g_bar);
+        XSTAGE(0);
     }
-    pthread_barrier_wait(&g_bar);
-    XSTAGE(0);
     // B. o_proj GEMM (N=HID, K=NH*HD); wave 96 matrix indices 3..6
     team_gemm_multi(g_A8, (const uint8_t *)g_W[l][3], D_HID, OK, g_Y0, tid, xb);
     pthread_barrier_wait(&g_bar);
@@ -1313,14 +1320,14 @@ static void ensure_pool() {
 }
 
 static void start(int layer, const float * pa, const float * fn, float * xb,
-           int b0, int nblk, int n) {
+           int b0, int nblk, int n, int pre_a8 = 0) {
     if (!g_ready) return;
     if (nblk - b0 > XMAX) return;
     if (const char * e = getenv("TL_PREFILL_X100_DRY")) {
         if (atoi(e)) b0 = nblk;   // debug: A100 skips the blocks, X100 does nothing
     }
     pthread_mutex_lock(&g_mu);
-    g_job = Job{0, layer, pa, fn, xb, b0, nblk, n, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr};
+    g_job = Job{0, layer, pa, fn, xb, b0, nblk, n, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, 0, 0, nullptr, nullptr, nullptr, pre_a8};
     g_done = 0;
     g_job_t0 = now_ms();
     g_gen++;
@@ -1339,7 +1346,7 @@ static void start_qkv(int layer, const float * xb, const float * an, int b0, int
     pthread_mutex_lock(&g_mu);
     g_job = Job{1, layer, xb, an, nullptr, b0, nblk, n,
                 qn, kn, cosT, sinT, pqh, kc16, vc16, pkh, pvh, i0b, npad, maxT,
-                bias, bq, bk, bv};
+                bias, bq, bk, bv, 0};
     g_done = 0;
     g_job_t0 = now_ms();
     g_gen++;

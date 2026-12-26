@@ -48,6 +48,9 @@ extern "C" int tl_prefill_attn_smt2_qs(void * sA, void * sB, const void * Q, con
 
 extern "C" void tl_prefill_attn_set_a16(void * a16, int nreal);
 extern "C" void tl_prefill_attn_set_owrite(int tok0);
+extern "C" void tl_prefill_attn_set_a8(void * a8, long stride, int nb, int bk, int blkb,
+                                        int tok0, int nreal);
+extern "C" int tl_prefill_attn_a8_written();
 
 namespace dpf {
 
@@ -167,6 +170,7 @@ static int g_silu80 = 1;            // wave 80: fused row-major silu+quant+vpack
 static int g_ffnfuse = 1;            // wave 82: fused gate+up GEMM -> silu -> A16 pack in TCM (block mode, bitwise)
 static int g_x100 = -1;              // wave 99: X100 host helper blocks per layer (-1 auto, 0 off, >0 force)
 static int g_x100_qkv = 1;           // wave 99: X100 qkv GEMM offload for the same blocks (qk-norm models)
+static int g_x100_a8 = 1;            // wave 114: attention epilogue writes the X100 o_proj A8 blocks (0 disables)
 static int g_x100_capmb = 4600;      // wave 99: int8 weight blob cap in MB (0 = unlimited)
 static int g_x100_denied = 0;        // one-shot stderr guard for cap / build refusal
 static double g_attn_ms = 0.0, g_total_ms = 0.0, g_qkv_ms = 0.0, g_ffn_ms = 0.0;
@@ -306,6 +310,13 @@ extern "C" void dense_prefill_get_x100(double * out) {
 }
 extern "C" void dense_prefill_get_x100_stages(double * out) { x100ffn::stage_ms(out); }
 extern "C" void dense_prefill_set_x100_qkv(int v) { dpf::g_x100_qkv = v ? 1 : 0; }
+extern "C" void * dense_prefill_x100_a8() { return x100ffn::a8_base(); }
+extern "C" long dense_prefill_x100_a8_cfg(int * nb_a8, int * blkbytes, int * bk) {
+    if (nb_a8) *nb_a8 = (dpf::g_nh * 128) / x100ffn::BK;
+    if (blkbytes) *blkbytes = x100ffn::BLK_BYTES;
+    if (bk) *bk = x100ffn::BK;
+    return (long)x100ffn::a8_stride();
+}
 extern "C" int dense_prefill_get_x100_qkv_cfg() { return dpf::g_x100_qkv; }
 extern "C" void dense_prefill_get_x100_qkv(double * out) { if (out) x100ffn::qkv_stats(out); }
 extern "C" void dense_prefill_set_x100_capmb(int v) { dpf::g_x100_capmb = v; dpf::g_x100_denied = 0; }
@@ -383,6 +394,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     if (const char * e = getenv("TL_PREFILL_FFNFUSE")) g_ffnfuse = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_X100")) g_x100 = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_QKV")) g_x100_qkv = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_X100_A8")) g_x100_a8 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_X100_CAPMB")) g_x100_capmb = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_PB")) x100ffn::set_panel_budget((size_t)atoll(e));
     if (const char * e = getenv("TL_PREFILL_X100_RGO")) x100ffn::set_rgo(atoi(e));
@@ -883,8 +895,15 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         struct timespec ta0, ta1;
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc;
+        int pre_a8 = 0;   // wave 114: attention wrote the X100 A8 blocks itself
+        const int a8_ok = (g_x100_a8 && x100x > 0 && x100ffn::ready() && attn_qs <= 1 &&
+                           nh == 2 * nkv && hd == 128 && x100ffn::BK == 2 * hd) ? 1 : 0;
         if (g_oa16) tl_prefill_attn_set_a16(g_oa16_buf, n);
         if (x100x > 0) tl_prefill_attn_set_owrite(16 * (nblk - x100x));
+        if (a8_ok)
+            tl_prefill_attn_set_a8(x100ffn::a8_base(), (long)x100ffn::a8_stride(),
+                                   (nh * hd) / x100ffn::BK, x100ffn::BK, x100ffn::BLK_BYTES,
+                                   16 * (nblk - x100x), n);
         // wave 38: with one task per KV head (qs == 1) the two 4-core streams still
         // apply - one KV head per worker, the same split tl_prefill_attn_smt2 uses
         // in the 0.6B engine (wave 18). The single-stream call here halved the
@@ -901,6 +920,10 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         else
             arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, nh, nh / nkv,
                                       (long)nh * hd, (long)hd);
+        if (a8_ok) {
+            pre_a8 = (arc == 0 && tl_prefill_attn_a8_written() > 0) ? 1 : 0;
+            tl_prefill_attn_set_a8(nullptr, 0, 0, 0, 0, -1, 0);
+        }
         tl_prefill_attn_set_a16(nullptr, 0);
         if (x100x > 0) tl_prefill_attn_set_owrite(-1);
         if (arc != 0) {
@@ -1133,7 +1156,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         int x100_lim = 0;
         if (x100x > 0 && x100ffn::ready()) {
             x100_lim = nblk - x100x;
-            x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n);
+            x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n, pre_a8);
         } else if (x100x > 0) {
             x100x = 0; tail_mode_f = 0; tail_b0_f = 0;
         }

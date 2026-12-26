@@ -699,7 +699,10 @@ static void pack_v_e(const f16 *V, int N, long hs, int kh, f16 *vt) {
 }
 
 struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead; int qs; long khs, vhs; int qbs;
-               uint8_t *a16 = nullptr; int nreal = 0; int owrite_tok0 = -1; };
+               uint8_t *a16 = nullptr; int nreal = 0; int owrite_tok0 = -1;
+               // wave 114: X100 o_proj A8 direct epilogue (tl_prefill_attn_set_a8)
+               uint8_t *a8 = nullptr; long a8stride = 0; int a8nb = 0, a8bk = 0, a8blkb = 0;
+               int a8tok0 = -1, a8nreal = 0; };
 
 struct WkE {
     f16 *kp; f16 *vt; f16 *qp; float *s; f16 *pt; f16 *vtcm;
@@ -736,6 +739,25 @@ extern "C" void tl_prefill_attn_set_a16(void * a16, int nreal) {
 // tokens >= owrite_tok0 (-1 = off, bitwise-identical default path).
 static int g_owrite_tok0 = -1;
 extern "C" void tl_prefill_attn_set_owrite(int tok0) { g_owrite_tok0 = tok0; }
+// wave 114: X100 o_proj A8 direct epilogue.  When the X100 FFN helper takes
+// the last token blocks and a KV head's q-head pair fills exactly one BK
+// block of the o_proj input (nkvg=2 shapes, BK == 2*HD), the attention pair
+// epilogue quantizes its fp32 O rows straight into the helper's g_A8 buffer
+// instead of writing fp32 O (and the helper skips its aquant stage).  a8 =
+// nullptr switches the path off (bitwise-identical default).
+static uint8_t * g_a8_out = nullptr;
+static long g_a8_stride = 0;
+static int g_a8_nb = 0, g_a8_bk = 0, g_a8_blkb = 0, g_a8_tok0 = -1, g_a8_nreal = 0;
+static int g_a8_written = 0;
+extern "C" void tl_prefill_attn_set_a8(void * a8, long stride, int nb, int bk, int blkb,
+                                        int tok0, int nreal) {
+    g_a8_out = (uint8_t *)a8;
+    g_a8_stride = stride; g_a8_nb = nb; g_a8_bk = bk; g_a8_blkb = blkb;
+    g_a8_tok0 = a8 ? tok0 : -1;
+    g_a8_nreal = nreal;
+    g_a8_written = 0;
+}
+extern "C" int tl_prefill_attn_a8_written() { return g_a8_written; }
 // wave 72: per-kb u32 gather index for the A16 pack.  After nibble splitting a
 // contiguous kb slice of a16q ([ds 4][row 8][8 dims] -> 128 bytes) the u32
 // lanes are [ds][row]; the output layout wants [row][ds] (row*4 + ds).
@@ -816,6 +838,97 @@ static inline void copy_v16k(const uint8_t *cs, uint8_t *cd) {
           "v24","v25","v26","v27","v28","v29","v30","v31");
 }
 
+
+// wave 114: quantize the fp32 O rows of a head pair (one KV head's nkvg=2 q
+// heads = exactly one BK block of the o_proj input) straight into the X100 A8
+// layout (x100_ffn.h: two 8-row tiles per 16-row block, each (BK/16)*128 B
+// chunks + 32 f32 scales).  Same per-(row, BK block) absmax scale rules and
+// element rounding as the helper's a8_set_row on the fp32 O rows, so the
+// bytes are bitwise equal to the old fp32 O write + aquant stage.
+static void a8_pair_block(WkE &w, const WArgs &a, const float *ot0, const float *ot1,
+                          const float *lv0, const float *lv1, int q0, int b, int blk) {
+    (void)w;
+    const size_t vl = 64;
+    const vuint32m2_t ixbc = __riscv_vle32_v_u32m2(g_ixbc, vl);
+    const int bl_local = (q0 + b * 16 - a.a8tok0) / 16;
+    uint8_t *blkbase = a.a8 + (size_t)bl_local * (size_t)a.a8stride;
+    g_a8_written = 1;
+    for (int hh = 0; hh < 2; hh++) {
+        const int g = b * 2 + hh;
+        const float *acc0 = ot0 + g * 1024;
+        const float *acc1 = ot1 + g * 1024;
+        const int rbase = q0 + g * 8;
+        const int nval = a.a8nreal - rbase;
+        const int partial = nval < 8;
+        vbool16_t rmask;
+        if (partial)
+            rmask = __riscv_vmslt_vx_i32m2_b16(__riscv_vle32_v_i32m2(g_rowIx, vl), nval, vl);
+        vfloat32m2_t invv0 = __riscv_vfrdiv_vf_f32m2(
+            rowsum8_t(__riscv_vle32_v_f32m2(lv0 + g * 64, vl), ixbc, vl), 1.0f, vl);
+        vfloat32m2_t invv1 = __riscv_vfrdiv_vf_f32m2(
+            rowsum8_t(__riscv_vle32_v_f32m2(lv1 + g * 64, vl), ixbc, vl), 1.0f, vl);
+        vfloat32m2_t amax = __riscv_vfmv_v_f_f32m2(0.0f, vl);
+        for (int ds = 0; ds < 16; ds++) {
+            vfloat32m2_t x0 = __riscv_vfmul_vv_f32m2(
+                __riscv_vle32_v_f32m2(acc0 + ds * 64, vl), invv0, vl);
+            if (partial)
+                x0 = __riscv_vmerge_vvm_f32m2(__riscv_vfmv_v_f_f32m2(0.0f, vl), x0, rmask, vl);
+            amax = __riscv_vfmax_vv_f32m2(amax, __riscv_vfabs_v_f32m2(x0, vl), vl);
+            vfloat32m2_t x1 = __riscv_vfmul_vv_f32m2(
+                __riscv_vle32_v_f32m2(acc1 + ds * 64, vl), invv1, vl);
+            if (partial)
+                x1 = __riscv_vmerge_vvm_f32m2(__riscv_vfmv_v_f_f32m2(0.0f, vl), x1, rmask, vl);
+            amax = __riscv_vfmax_vv_f32m2(amax, __riscv_vfabs_v_f32m2(x1, vl), vl);
+        }
+        vfloat32m2_t rmax = rowmax8_s(amax, ixbc, vl);
+        float mxs[64] __attribute__((aligned(64)));
+        st32(mxs, rmax, vl);
+        uint8_t *bd = blkbase + (size_t)(hh * a.a8nb + blk) * (size_t)a.a8blkb;
+        float *sc = (float *)(bd + a.a8blkb - 32);
+        float invcs[64] __attribute__((aligned(64)));
+        for (int q = 0; q < 8; q++) {
+            const float mx = mxs[q * 8];
+            float d = mx * (1.0f / 127.0f);
+            const float invd = (d < 1e-30f) ? 1e30f : (127.0f / mx);
+            if (d < 1e-30f) d = 1e-30f;
+            sc[q] = d;
+            for (int j = 0; j < 8; j++) invcs[q * 8 + j] = invd;
+        }
+        vfloat32m2_t invdv = __riscv_vle32_v_f32m2(invcs, vl);
+        for (int ds = 0; ds < 16; ds++) {
+            const int kh = ds & 1;
+            vfloat32m2_t y0 = __riscv_vfmul_vv_f32m2(
+                __riscv_vle32_v_f32m2(acc0 + ds * 64, vl), invv0, vl);
+            if (partial)
+                y0 = __riscv_vmerge_vvm_f32m2(__riscv_vfmv_v_f_f32m2(0.0f, vl), y0, rmask, vl);
+            vfloat32m2_t x0 = __riscv_vfmul_vv_f32m2(y0, invdv, vl);
+            vint32m2_t q0i = __riscv_vfcvt_x_f_v_i32m2(x0, vl);
+            q0i = __riscv_vmax_vx_i32m2(q0i, -127, vl);
+            q0i = __riscv_vmin_vx_i32m2(q0i, 127, vl);
+            vint16m1_t q016 = __riscv_vncvt_x_x_w_i16m1(q0i, vl);
+            vint8mf2_t q08 = __riscv_vncvt_x_x_w_i8mf2(q016, vl);
+            uint8_t *dst0 = bd + (size_t)(ds >> 1) * 128 + (size_t)kh * 32;
+            __riscv_vse8_v_i8mf2((int8_t *)dst0, q08, 32);
+            vint8mf2_t q08b = __riscv_vslidedown_vx_i8mf2(q08, 32, vl);
+            __riscv_vse8_v_i8mf2((int8_t *)(dst0 + 64), q08b, 32);
+            vfloat32m2_t y1 = __riscv_vfmul_vv_f32m2(
+                __riscv_vle32_v_f32m2(acc1 + ds * 64, vl), invv1, vl);
+            if (partial)
+                y1 = __riscv_vmerge_vvm_f32m2(__riscv_vfmv_v_f_f32m2(0.0f, vl), y1, rmask, vl);
+            vfloat32m2_t x1 = __riscv_vfmul_vv_f32m2(y1, invdv, vl);
+            vint32m2_t q1i = __riscv_vfcvt_x_f_v_i32m2(x1, vl);
+            q1i = __riscv_vmax_vx_i32m2(q1i, -127, vl);
+            q1i = __riscv_vmin_vx_i32m2(q1i, 127, vl);
+            vint16m1_t q116 = __riscv_vncvt_x_x_w_i16m1(q1i, vl);
+            vint8mf2_t q18 = __riscv_vncvt_x_x_w_i8mf2(q116, vl);
+            uint8_t *dst1 = bd + (size_t)(HD / 16 + (ds >> 1)) * 128 + (size_t)kh * 32;
+            __riscv_vse8_v_i8mf2((int8_t *)dst1, q18, 32);
+            vint8mf2_t q18b = __riscv_vslidedown_vx_i8mf2(q18, 32, vl);
+            __riscv_vse8_v_i8mf2((int8_t *)(dst1 + 64), q18b, 32);
+        }
+    }
+}
+
 // One or two query heads of a KV head over all key blocks (wave 65: h1 >= 0
 // runs a pair that shares each V block copy); the 64-row Q pack and the 8x8
 // subgroup accumulators follow wave 4 exactly. Output is token-major fp32.
@@ -830,6 +943,14 @@ const int nqb = N / BM64E;
     float *const mss[2] = { w.ms, w.ms2 };
     float *const lvs[2] = { &w.lv[0][0], &w.lv2[0][0] };
     const int hs[2] = { h0, h1 };
+    // wave 114: when the X100 helper takes the last token blocks and this
+    // pair (h0, h0+1) exactly fills one A8 K block (nkvg=2 shapes, BK == 2*HD),
+    // the pair epilogue writes the int8 A8 block for those token blocks.
+    const bool a8_pair = a.a8 && a.a8tok0 >= 0 && a.a8tok0 == a.owrite_tok0 &&
+        nh == 2 && h1 == h0 + 1 && a.a8stride > 0 && a.a8nb > 0 && a.a8bk > 0 && a.a8blkb > 0 &&
+        ((h0 * HD) % a.a8bk) == 0 && ((h0 + 2) * HD) == (((h0 * HD) / a.a8bk) + 1) * a.a8bk;
+    const int a8_blk = a8_pair ? (h0 * HD) / a.a8bk : 0;
+    const bool a8_pair_ok = a8_pair && a8_blk < a.a8nb;
     for (int i = 0; i < nqb; i++) {
         // wave 50: q-block pair split.  The front/back order pairs i=2k with
         // i=2k+1, i.e. qblocks {k, nqb-1-k}, whose causal work (k+1)+(nqb-k)
@@ -1077,6 +1198,12 @@ const int nqb = N / BM64E;
         size_t vl8 = __riscv_vsetvl_e32m1(8);
         float invl[8];
         for (int b = 0; b < BM64E / 16; b++) {
+            // wave 114: qualifying X100 blocks are written as A8 by
+            // a8_pair_block below (both heads at once); skip the per-head
+            // fp32 O / A16 work for them.
+            const bool a8here = a8_pair_ok && (q0 + b * 16 >= a.a8tok0) &&
+                                (q0 + b * 16 < a.a8nreal);
+            if (a8here) continue;
             if (!a.a16) {
                 for (int hh = 0; hh < 2; hh++) {
                     const int g = b * 2 + hh;
@@ -1256,6 +1383,13 @@ const int nqb = N / BM64E;
             }
         }
         }
+        if (a8_pair_ok) {
+            for (int b = 0; b < BM64E / 16; b++) {
+                const int s = q0 + b * 16;
+                if (s >= a.a8tok0 && s < a.a8nreal)
+                    a8_pair_block(w, a, ots[0], ots[1], lvs[0], lvs[1], q0, b, a8_blk);
+            }
+        }
     }
 }
 
@@ -1280,6 +1414,8 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
     a2.a16 = g_a16_out;
     a2.nreal = g_a16_out ? g_a16_nreal : a.N;
     a2.owrite_tok0 = g_owrite_tok0;
+    a2.a8 = g_a8_out; a2.a8stride = g_a8_stride; a2.a8nb = g_a8_nb;
+    a2.a8bk = g_a8_bk; a2.a8blkb = g_a8_blkb; a2.a8tok0 = g_a8_tok0; a2.a8nreal = g_a8_nreal;
     return st->launch(spert::Grid{4u},
         [](spert::Context * ctx, WArgs a, int wbase, int tbase, int tstep) {
             const uint32_t pid = ctx->program_id(0);

@@ -2018,6 +2018,9 @@ extern "C" int tl_prefill_attn_smt2_hs(void * sA, void * sB, const void * Q, con
 extern "C" unsigned long long tl_prefill_attn_tcm();
 extern "C" void tl_prefill_attn_set_a16(void * a16, int nreal);
 extern "C" void tl_prefill_attn_set_owrite(int tok0);
+extern "C" void tl_prefill_attn_set_a8(void * a8, long stride, int nb, int bk, int blkb,
+                                        int tok0, int nreal);
+extern "C" int tl_prefill_attn_a8_written();
 
 namespace qg {
 
@@ -2051,6 +2054,7 @@ static int     g_x100 = -1;          // wave 95: X100 host FFN helper blocks per
 static int     g_x100_pick_f = 0;     // wave 107: last selected FFN/qkv block counts
 static int     g_x100_pick_q = 0;
 static int     g_x100_qkv = 1;       // wave 96: X100 qkv GEMM offload for the same last x blocks (0 disables)
+static int     g_x100_a8 = 1;        // wave 114: attention epilogue writes the X100 o_proj A8 blocks (0 disables)
 static double  g_attn_ms = 0.0;
 static double  g_total_ms = 0.0;
 static double  g_qkv_ms = 0.0;
@@ -2164,6 +2168,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     }
     if (const char * e = getenv("TL_PREFILL_X100_QKV")) {
         g_x100_qkv = atoi(e) ? 1 : 0;
+    }
+    if (const char * e = getenv("TL_PREFILL_X100_A8")) {
+        g_x100_a8 = atoi(e) ? 1 : 0;
     }
     // wave 105: expose the wave-102 X100 GEMM panel budget / row-group-outer
     // knobs to this engine too (dense already had them); default auto.
@@ -2632,10 +2639,17 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         struct timespec ta0, ta1;
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc = -1;
+        int pre_a8 = 0;   // wave 114: attention wrote the X100 A8 blocks itself
         const int use_oa16 = (g_oa16 && g_attn_mode == 1 && g_cap_layer < 0) ? 1 : 0;
         if (g_attn_mode == 1) {
+            const int a8_ok = (g_x100_a8 && x100x > 0 && x100ffn::ready() &&
+                               NH == 2 * NKV && HD == 128 && x100ffn::BK == 2 * HD) ? 1 : 0;
             if (use_oa16) tl_prefill_attn_set_a16(g_oa16_buf, n);
             if (x100x > 0) tl_prefill_attn_set_owrite(16 * (nblk - x100x));
+            if (a8_ok)
+                tl_prefill_attn_set_a8(x100ffn::a8_base(), (long)x100ffn::a8_stride(),
+                                       (NH * HD) / x100ffn::BK, x100ffn::BK, x100ffn::BLK_BYTES,
+                                       16 * (nblk - x100x), n);
             spert::Stream * st2 = qg::get_stream2();
             const void * ak = g_kh;
             const void * av = g_vh;
@@ -2653,6 +2667,10 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             if (arc != 0)
                 arc = tl_prefill_attn_smt_hs(st, g_qh, ak, av, g_pa, npad, NH, NH / NKV,
                                              (long)NH * HD, (long)HD, khs, vhs);
+            if (a8_ok) {
+                pre_a8 = (arc == 0 && tl_prefill_attn_a8_written() > 0) ? 1 : 0;
+                tl_prefill_attn_set_a8(nullptr, 0, 0, 0, 0, -1, 0);
+            }
             tl_prefill_attn_set_a16(nullptr, 0);
             if (x100x > 0) tl_prefill_attn_set_owrite(-1);
         }
@@ -2917,7 +2935,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         int x100_lim = 0;
         if (x100x > 0 && x100ffn::ready()) {
             x100_lim = nblk - x100x;
-            x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n);
+            x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n, pre_a8);
         } else if (x100x > 0) {
             x100x = 0;
             tail_mode_f = 0; tail_b0_f = 0;
@@ -3067,6 +3085,13 @@ extern "C" void qwen_prefill_set_x100_pb(long long v) { x100ffn::set_panel_budge
 extern "C" long long qwen_prefill_get_x100_pb() { return (long long)x100ffn::panel_budget(); }
 extern "C" void qwen_prefill_set_x100_rgo(int v) { x100ffn::set_rgo(v); }
 extern "C" int qwen_prefill_get_x100_cfg() { return qg::g_x100; }
+extern "C" void * qwen_prefill_x100_a8() { return x100ffn::a8_base(); }
+extern "C" long qwen_prefill_x100_a8_cfg(int * nb_a8, int * blkbytes, int * bk) {
+    if (nb_a8) *nb_a8 = (qg::NH * qg::HD) / x100ffn::BK;
+    if (blkbytes) *blkbytes = x100ffn::BLK_BYTES;
+    if (bk) *bk = x100ffn::BK;
+    return (long)x100ffn::a8_stride();
+}
 // wave 95: X100 FFN helper stats: out[0]=busy ms summed over layers (start->all
 // workers done), out[1]=int8 weight build ms (first use), out[2]=blocks done.
 extern "C" void qwen_prefill_get_x100(double * out) {
