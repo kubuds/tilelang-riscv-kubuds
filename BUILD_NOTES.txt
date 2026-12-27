@@ -5140,3 +5140,61 @@ variant is the only lever left for the near-tie flips.
        DS-7B blob decision unchanged.  Note: this shift waited out FlagGems
        w281 (02:27-06:55), which ran a duplicate suite concurrently 04:33-06:36
        and stretched its copy family to ~2 h.
+
+147. wave 117 (2026-12-27): qwen06 prefill X100 qkv selector refit to a max-form
+     cost model and TL_PREFILL_X100_QKVX override (riscv/qwen_graph.cpp).
+     - Background: the wave-107 qkv selector still used the two-phase overlap
+       cost phase(a, j, EAQ=0.087, EXQ=0.193) + OVQ with wave-107 constants
+       (Wq 0.5454, tails 0.306/0.345/0.473, job 0.335 + 0.1888x).  A clean-
+       window rescan after waves 113/114 showed the A100 qkv tails are
+       cheaper and the X100 qkv job steeper; at nblk=32 the old model kept
+       xq=7 where xq=8 measures 0.06-0.09 ms/layer faster.
+     - Change: max-form cost qkvnew(x) = max(A100(nblk-x) + QCq*min(A, j), j)
+       + OVQ_n with A100 Wq_n=0.543, tails tq_n = {0.240, 0.310, 0.400},
+       j = XFq_n + XPq_n*x = 0.106 + 0.230*x, QCq=0.13, OVQ_n=0.06.  The old-
+       model pick is kept unless qkvnew beats it by >= 0.12 ms/layer (above
+       the 0.05-0.1 scan noise).  Picks change only at nblk 32 (7->8), 64
+       (15->16), 85 (20->21), 96 (23->24), all qkvx = xf; measured anchors
+       are kept (nblk 58 xq=10, 37 xq=5, 48 xq=8, 56 xq=12, 69 xq=13, 80
+       xq=16, 88 xq=20, 90 xq=18, 91 xq=19).  New knob TL_PREFILL_X100_QKVX
+       forces the qkv block count independently of the FFN x (dense/ds1b
+       parity), used for the scan and the fixed-xf A/B.
+     - Scan data (K3 clean window 10:44-10:59, load 2.2-4.9, same process per
+       N; FlagGems w282 started 11:00): 24 xq=0 points N=144..1344 fit
+       Wq=0.543 and tails 0.240/0.310/0.400 with MAE 0.023 ms/layer (old
+       0.5454 / 0.306/0.345/0.473); 85 xq>=1 points (nblk=32 xq=4 outlier
+       excluded) fit qb = 0.341 + 0.226x ms/layer on get_x100_qkv busy (old
+       slope 0.1888); qkvnew MAE 0.073 ms/layer on the 109 scan points.
+       Pair ABBA (18 N x 2 xq, 6 samples/arm, fixed xf) qkv mean ms/layer:
+       nblk 32 x7 2.203 vs x8 2.114; nblk 64 x15 3.948 vs x16 3.873; nblk 85
+       x20 5.207 vs x21 5.041; nblk 96 x23 5.836 vs x24 5.707; anchors x10
+       3.566 vs x12 3.575 (n58), x5 2.414 vs x9 2.457 (n37), x8 3.052 vs
+       x12 3.212 (n48), x12 3.489 vs x14 3.609 (n56), x13 med 4.172 vs x17
+       4.294 (n69), x16 4.967 vs x20 5.119 (n80), x20 5.253 vs x22 5.449
+       (n88), x18 5.338 vs x22 5.453 (n90), x19 5.409 vs x23 5.737 (n91).
+     - Correctness (old installed w115 vs w117b, logits npy + greedy 16 ids):
+       unchanged picks bitwise maxdiff 0.0 (EN N=128/445/928/1104/1376/1440,
+       ZH 445); changed picks int8-class maxdiff 0.487/0.584/0.640/0.564 at
+       EN 512/1024/1360/1536 (rel 1.80-2.33e-2) and ZH 512/1024/1360
+       0.622/1.994/1.178 (rel 3.10-8.24e-2), greedy 16 ids 16/16 everywhere.
+     - Measured (K3 warm, independent-process alternating A/B [o1 n1 o2 n2],
+       4 reps each, 12:26-12:27, load 3.9; med ms): N=512 229.7 -> 228.4
+       (qkv 60.2 -> 57.6), N=928 428.3 -> 427.7 (anchor, qkv 100.3 -> 100.0),
+       N=1024 456.4 -> 455.9 (qkv 109.7 -> 108.3); at N=1360 and 1536 the
+       total medians (792.0 -> 797.3, 909.2 -> 926.6) are dominated by
+       same-config attention/ffn drift between processes (N=1360 attn 304.1
+       vs 309.4, ffn 343.6 vs 346.1 with the FFN pick unchanged) while the
+       qkv bucket moves -3.3 ms (1360) and +2.2 ms (1536 arm outlier 171.3
+       vs 159.2).  Same-process pair ABBA is the controlled measure: qkv
+       -0.09/-0.08/-0.17/-0.13 ms/layer -> about -2.5/-2.1/-4.6/-3.6 ms
+       total (0.4-1.1 pct); pair total med -0.8/+0.1/-2.5/-3.8 ms at
+       512/1024/1360/1536.
+     - Regression (TL_PRELOAD=1 via tlrun, 12:00-12:05): cpu 9 files 88
+       passed, llvm 5 files 18 passed.  Install: libime2bridge.so <- w117b
+       c0b2e9afcbc3713626866a3042cd0284 (backup libime2bridge.pre-w117.so =
+       w115 e519bcfd5964a8573b5bed98d22a8989); libdense.so / libds7b.so
+       unchanged (w116 / w114).  Smoke: qwen06 N=512 237.1 ms pick 8/8, N=1024 454.6 ms pick 16/16 (installed lib).
+     - Next: (a) attention 3.14 ms/layer (qwen06 93.5 ms, DS-7B 160 ms) is
+       still the largest non-GEMM bucket; (b) X100 8x16 tile probe; (c) qwen8
+       int8 precision knob / DS-7B blob decision; (d) re-measure the nblk 32
+       / 64 qkv picks and the npad>1024 attention fallback variance.

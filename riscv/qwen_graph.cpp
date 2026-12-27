@@ -2577,6 +2577,36 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                         best_f = bn;
                     }
                 }
+                // wave 117: qkv selector max-form refit (K3 clean window after
+                // wave 113/114; 24 xq=0 points N=144..1344 and 84 qkv scan
+                // points): A100 wave Wq 0.5454 -> 0.543, tails 0.306/0.345/0.473
+                // -> 0.24/0.31/0.40 (xq=0 fit MAE 0.023 ms/l); X100 qkv job
+                // slope 0.1888 -> 0.230 ms/l/block; A100 slows by QCq while the
+                // job runs (min(A,j)); OVQ 0.06.  Old-model pick is kept unless
+                // the new cost beats it by 0.12 ms/l (above the 0.05-0.1 scan
+                // noise): changes only nblk 32, 64, 85, 96 (qkvx = xf) and keeps
+                // the measured anchors (nblk 58 xq=10, 37 xq=5, 48 xq=8,
+                // 56 xq=12, 69 xq=13, 80 xq=16, 88 xq=20, 90 xq=18, 91 xq=19).
+                const double Wq_n = 0.543;
+                const double tq_n[8] = {0, 0.240, 0.310, 0, 0.400, 0, 0, 0};
+                const double XFq_n = 0.106, XPq_n = 0.230;
+                const double QCq = 0.13, OVQ_n = 0.06;
+                auto qkvnew = [&](int x) {
+                    const double a = acost((int)nblk - x, Wq_n, tq_n);
+                    const double j = XFq_n + (double)x * XPq_n;
+                    const double m = a + QCq * (a < j ? a : j);
+                    return (m > j ? m : j) + OVQ_n;
+                };
+                {
+                    const double bo = (bx_q > 0) ? qkvnew(bx_q) : 1e30;
+                    double bn = bo;
+                    int bxn = bx_q;
+                    for (int x = 1; x < nblk && x <= 24; ++x) {
+                        const double w = qkvnew(x);
+                        if (w < bn - 1e-9) { bn = w; bxn = x; }
+                    }
+                    if (bxn > 0 && bo - bn >= 0.12) bx_q = bxn;
+                }
                 if (bx_f > 0 && best_f + best_q < base - THR) {
                     x100x = bx_f;
                     qkvx_auto = (qkv_ok && bx_q > 0 && best_q < base_q - 1e-9) ? bx_q : 0;
@@ -2600,7 +2630,12 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 qkvx_auto = 0;
             } else if (blk && !col2 && direct_kv && g_attn_mode == 1 &&
                        g_cap_layer < 0 && !need_pq && g_x100_qkv) {
-                qkvx = qkvx_auto;
+                // wave 117: TL_PREFILL_X100_QKVX forces the X100 qkv block
+                // count independently of the FFN x (same knob as dense/ds1b);
+                // used for the selector scan and A/B with a fixed FFN pick.
+                const char * qkx = getenv("TL_PREFILL_X100_QKVX");
+                const int qkforce = (qkx && atoi(qkx) > 0) ? atoi(qkx) : 0;
+                qkvx = qkforce > 0 ? std::min(qkforce, (int)nblk - 1) : qkvx_auto;
             }
         }
         g_x100_pick_f = x100x;
