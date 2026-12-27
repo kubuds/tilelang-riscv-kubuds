@@ -5258,3 +5258,48 @@ variant is the only lever left for the near-tie flips.
        design (needs >32 vector regs); ceiling ~8 pct; (c) qwen8 int8 precision
        knob / DS-7B blob decision unchanged; (d) N=1088..1216 fallback still
        single-head (pair layout fits only N<=1040) at ~+2 pct vs scaling.
+
+149. wave 119 (2026-12-27): X100 qkv job uses the f16 staging pair (g_YH0/g_YH1)
+     for the Q/K/V GEMM outputs and widens in the head pass (riscv/x100_ffn.h).
+     - Background: wave 118 suggestion (a).  At N=1024 the qwen06 qkv phase
+       was X100-bound (x100 qkv job 3.79-3.95 ms/layer vs A100 6 waves 3.26
+       ms/layer, pick 16/16).  The job wrote fp32 staging (Q 2 MB + K/V 1 MB
+       each per layer), read it back in the head pass (0.64 ms/layer) and
+       converted V to f16 separately.
+     - Change: run_qkv calls team_gemm_multi_f16 for Q (g_YH0), K and V
+       (g_YH1, V at +D_VOFF halves) when D_YSTRIDE covers 16*QW and 32*KW (all
+       seven models; fp32 path kept as fallback).  New helpers qk_head_x16 /
+       bias_rope_row_x16 / bias_row_x16 read the f16 staging and widen before
+       the same arithmetic: the qk-norm path now rounds Q/K to f16 before
+       norm/rope exactly like the A100 qf16 path; the Qwen2 bias path is
+       bitwise equal to the old fp32 staging (bias_rope_row_x rounded with
+       vfncvt first); V is copied straight from the f16 staging.
+     - Measured (K3 warm, independent processes, load 3.7-4.0; 6 old / 4 new
+       runs at N=1024): qwen06 N=1024 TTFT mean 455.5 -> 446.8 ms (-8.7 ms,
+       -1.9 pct), qkv phase 107.8 -> 101.4 ms (-6.0 pct), X100 qkv job qk_busy
+       3.79 -> 3.50 ms/layer (head stage 0.64 -> 0.41); N=512 230.7 -> 225.7 ms
+       (-5.0 ms, -2.2 pct), qkv 58.2 -> 54.3 ms.  ds1b N=1024 qkv 88.8 -> 85.3
+       ms, total 1076 -> 1069 ms.  Dense qkv job also drops (qwen4 qbusy 12.74
+       -> 11.64 ms/layer, qkv phase 474.9 -> 455.8 ms; qwen17 209.6 -> 202.5 ms;
+       llama 372.8 -> 368.3 ms) and stays A100-bound end-to-end.
+     - Correctness (old w118 vs new logits npy + greedy 16 ids): qwen06 N=128/256
+       bitwise (x=0), N=445/512/1024 and ZH 445/1024 maxdiff 0.49-0.80 rel
+       1.8-3.3e-2, ids 16/16; dense qwen17 1024 0.756/2.4e-2 ids 16/16, qwen4
+       1024 0.622/1.8e-2 ids 16/16; bitwise maxdiff 0.0 ids 16/16 for ds1b
+       128/512/1024, qwen25 1024, llama 1024, qwen8 445, ds7b 128.
+     - Regression (TL_PRELOAD=1 via tlrun, 19:24:10-19:30:10): cpu 9 files 88
+       passed, llvm 5 files 18 passed.  Install: libime2bridge.so <- w119a
+       3983665dee2e88482122e94b15ba1ce0 (backup .pre-w119.so = w118
+       0b37cf915c2b29ccc395bc1f0385ed50); libdense.so <- w119a
+       c4769db236e849897944efbdc727e8d2 (backup = w118 ffa0a7a7b099b329ea8cb427768d4b33);
+       libds7b.so <- w119a 766737f1e3f9bd1aaab73c5a5ab69aff (backup = w118
+       27b0cd306b4214a0f44569bcbbe0d7d4).  Smoke (installed libs, already running
+       FlagGems w283 started 19:33:45 polluted the post-install ds7b run):
+       qwen06 N=1024 447.5 ms first 311 pick 16/16, ds1b N=128 158.0 ms ids
+       same, dense qwen17 N=445 539.9 ms pick 4/4; clean-old-vs-new ds7b N=128
+       was bitwise 0.0 at 19:16-17 before install.
+     - Next: (a) attention 3.14 ms/layer at N<=1024 remains the largest
+       non-GEMM bucket; (b) dense qkv selector xq constants (w111) were fit
+       before this job became ~7-9 pct faster; (c) X100 qkv rmsnorm_row_x is
+       still scalar C (~0.24 ms/layer); (d) qwen8 int8 knob / DS-7B blob and
+       N=1088..1216 single-head fallback unchanged.

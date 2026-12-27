@@ -968,6 +968,101 @@ static inline void f32_to_f16_x(_Float16 * __restrict d, const float * __restric
 }
 
 
+
+// wave 119: f16-staging head stage.  The qkv GEMMs write f16 into the
+// g_YH0/g_YH1 staging pair (same buffers as the FFN gate/up staging), so the
+// head pass widens the rounded values before the same rmsnorm/rope arithmetic.
+// For the qk-norm path this matches the A100 qf16 path (Q/K rounded to f16
+// before qk-norm/rope); for the Qwen2 bias path it is bitwise equal to the
+// old fp32 staging (bias_rope_row_x rounded to f16 with vfncvt first).
+static inline void qk_head_x16(const _Float16 * __restrict x16, const float * __restrict w,
+                               const float * __restrict cosT, const float * __restrict sinT,
+                               int pos, _Float16 * __restrict out16) {
+    const int half = D_HD / 2;
+    vfloat32m1_t red = __riscv_vfmv_v_f_f32m1(0.0f, __riscv_vsetvl_e32m1((size_t)D_HD));
+    int i = 0;
+    while (i < D_HD) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(D_HD - i));
+        vfloat16m2_t h = __riscv_vle16_v_f16m2(x16 + i, vl);
+        vfloat32m4_t v = __riscv_vfwcvt_f_f_v_f32m4(h, vl);
+        red = __riscv_vfredusum_vs_f32m4_f32m1(__riscv_vfmul_vv_f32m4(v, v, vl), red, vl);
+        i += (int)vl;
+    }
+    const float r = 1.0f / sqrtf(__riscv_vfmv_f_s_f32m1_f32(red) / (float)D_HD + 1e-6f);
+    const float * cs = cosT + (size_t)pos * half;
+    const float * sn = sinT + (size_t)pos * half;
+    int d = 0;
+    while (d < half) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(half - d));
+        vfloat32m4_t a = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x16 + d, vl), vl);
+        vfloat32m4_t b = __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x16 + half + d, vl), vl);
+        vfloat32m4_t ya = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(a, r, vl),
+                                                 __riscv_vle32_v_f32m4(w + d, vl), vl);
+        vfloat32m4_t yb = __riscv_vfmul_vv_f32m4(__riscv_vfmul_vf_f32m4(b, r, vl),
+                                                 __riscv_vle32_v_f32m4(w + half + d, vl), vl);
+        vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs + d, vl);
+        vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn + d, vl);
+        vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(ya, cc, vl),
+                                                 __riscv_vfmul_vv_f32m4(yb, ss, vl), vl);
+        vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(ya, ss, vl),
+                                                 __riscv_vfmul_vv_f32m4(yb, cc, vl), vl);
+        vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vl);
+        vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vl);
+        __riscv_vse16_v_f16m2(out16 + d, oa16, vl);
+        __riscv_vse16_v_f16m2(out16 + half + d, ob16, vl);
+        d += (int)vl;
+    }
+}
+
+static inline void bias_rope_row_x16(const _Float16 * __restrict x16, const float * __restrict bias,
+                                     const float * __restrict cosT, const float * __restrict sinT,
+                                     int pos, _Float16 * __restrict out16,
+                                     _Float16 * __restrict out16b) {
+    const int half = D_HD / 2;
+    const float * cs = cosT + (size_t)pos * half;
+    const float * sn = sinT + (size_t)pos * half;
+    int d = 0;
+    while (d < half) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(half - d));
+        vfloat32m4_t a = __riscv_vfadd_vv_f32m4(
+            __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x16 + d, vl), vl),
+            __riscv_vle32_v_f32m4(bias + d, vl), vl);
+        vfloat32m4_t b = __riscv_vfadd_vv_f32m4(
+            __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x16 + half + d, vl), vl),
+            __riscv_vle32_v_f32m4(bias + half + d, vl), vl);
+        vfloat32m4_t cc = __riscv_vle32_v_f32m4(cs + d, vl);
+        vfloat32m4_t ss = __riscv_vle32_v_f32m4(sn + d, vl);
+        vfloat32m4_t oa = __riscv_vfsub_vv_f32m4(__riscv_vfmul_vv_f32m4(a, cc, vl),
+                                                 __riscv_vfmul_vv_f32m4(b, ss, vl), vl);
+        vfloat32m4_t ob = __riscv_vfadd_vv_f32m4(__riscv_vfmul_vv_f32m4(a, ss, vl),
+                                                 __riscv_vfmul_vv_f32m4(b, cc, vl), vl);
+        vfloat16m2_t oa16 = __riscv_vfncvt_f_f_w_f16m2(oa, vl);
+        vfloat16m2_t ob16 = __riscv_vfncvt_f_f_w_f16m2(ob, vl);
+        __riscv_vse16_v_f16m2(out16 + d, oa16, vl);
+        __riscv_vse16_v_f16m2(out16 + half + d, ob16, vl);
+        if (out16b) {
+            __riscv_vse16_v_f16m2(out16b + d, oa16, vl);
+            __riscv_vse16_v_f16m2(out16b + half + d, ob16, vl);
+        }
+        d += (int)vl;
+    }
+}
+
+static inline void bias_row_x16(const _Float16 * __restrict x16, const float * __restrict bias,
+                              _Float16 * __restrict out16, _Float16 * __restrict out16b) {
+    int d = 0;
+    while (d < D_HD) {
+        size_t vl = __riscv_vsetvl_e32m4((size_t)(D_HD - d));
+        vfloat32m4_t v = __riscv_vfadd_vv_f32m4(
+            __riscv_vfwcvt_f_f_v_f32m4(__riscv_vle16_v_f16m2(x16 + d, vl), vl),
+            __riscv_vle32_v_f32m4(bias + d, vl), vl);
+        vfloat16m2_t h = __riscv_vfncvt_f_f_w_f16m2(v, vl);
+        __riscv_vse16_v_f16m2(out16 + d, h, vl);
+        if (out16b) __riscv_vse16_v_f16m2(out16b + d, h, vl);
+        d += (int)vl;
+    }
+}
+
 // wave 111: Qwen2 bias+rope head stage for the X100 qkv job.  The A100 qf16
 // path rounds the per-head GEMM output to fp16, then widens it back to f32,
 // adds the per-head bias, applies rope (half-split cos/sin) and rounds to
@@ -1190,10 +1285,21 @@ static void run_qkv(int tid, const Job & J) {
     }
     pthread_barrier_wait(&g_bar);
     QSTAGE(0);
-    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][0], D_QW, D_HID, g_Y0, tid, xb);
-    QSTAGE(1);
-    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][1], D_KW, D_HID, g_Y1, tid, xb);
-    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][2], D_KW, D_HID, g_Y1 + D_VOFF, tid, xb);
+    // wave 119: f16 staging (g_YH0/g_YH1) for the Q/K/V GEMM outputs; the head
+    // stage widens the rounded values before the same arithmetic.
+    const int use16 = ((size_t)D_YSTRIDE >= (size_t)16 * (size_t)D_QW) &&
+                      ((size_t)D_YSTRIDE >= (size_t)16 * (size_t)(2 * D_KW));
+    if (use16) {
+        team_gemm_multi_f16(g_A8, (const uint8_t *)g_W[l][0], D_QW, D_HID, g_YH0, tid, xb);
+        QSTAGE(1);
+        team_gemm_multi_f16(g_A8, (const uint8_t *)g_W[l][1], D_KW, D_HID, g_YH1, tid, xb);
+        team_gemm_multi_f16(g_A8, (const uint8_t *)g_W[l][2], D_KW, D_HID, g_YH1 + D_VOFF, tid, xb);
+    } else {
+        team_gemm_multi(g_A8, (const uint8_t *)g_W[l][0], D_QW, D_HID, g_Y0, tid, xb);
+        QSTAGE(1);
+        team_gemm_multi(g_A8, (const uint8_t *)g_W[l][1], D_KW, D_HID, g_Y1, tid, xb);
+        team_gemm_multi(g_A8, (const uint8_t *)g_W[l][2], D_KW, D_HID, g_Y1 + D_VOFF, tid, xb);
+    }
     pthread_barrier_wait(&g_bar);
     QSTAGE(2);
     const int nqt = xb * 16 * D_NH;
@@ -1204,9 +1310,14 @@ static void run_qkv(int tid, const Job & J) {
             int m = n - i0;
             if (m > 16) m = 16;
             _Float16 * dst = J.pqh + ((size_t)h * J.npad + i0 + r) * D_HD;
-            if (r < m)
-                qk_head_x(g_Y0 + (size_t)b * D_YSTRIDE + (size_t)r * D_QW + h * D_HD,
-                          J.qn, J.cosT, J.sinT, i0 + r, dst);
+            if (r < m) {
+                if (use16)
+                    qk_head_x16(g_YH0 + (size_t)b * D_YSTRIDE + (size_t)r * D_QW + h * D_HD,
+                                J.qn, J.cosT, J.sinT, i0 + r, dst);
+                else
+                    qk_head_x(g_Y0 + (size_t)b * D_YSTRIDE + (size_t)r * D_QW + h * D_HD,
+                              J.qn, J.cosT, J.sinT, i0 + r, dst);
+            }
             else
                 memset(dst, 0, D_HD * sizeof(_Float16));
         }
@@ -1219,9 +1330,16 @@ static void run_qkv(int tid, const Job & J) {
             _Float16 * dk = J.kc16 + (((size_t)l * D_NKV + h) * J.maxT + i0 + r) * D_HD;
             _Float16 * dv = J.vc16 + (((size_t)l * D_NKV + h) * J.maxT + i0 + r) * D_HD;
             if (r < m) {
-                qk_head_x(g_Y1 + (size_t)b * D_YSTRIDE + (size_t)r * D_KW + h * D_HD,
-                          J.kn, J.cosT, J.sinT, i0 + r, dk);
-                f32_to_f16_x(dv, g_Y1 + (size_t)b * D_YSTRIDE + D_VOFF + (size_t)r * D_KW + h * D_HD, D_HD);
+                if (use16) {
+                    qk_head_x16(g_YH1 + (size_t)b * D_YSTRIDE + (size_t)r * D_KW + h * D_HD,
+                                J.kn, J.cosT, J.sinT, i0 + r, dk);
+                    memcpy(dv, g_YH1 + (size_t)b * D_YSTRIDE + D_VOFF + (size_t)r * D_KW + h * D_HD,
+                           D_HD * sizeof(_Float16));
+                } else {
+                    qk_head_x(g_Y1 + (size_t)b * D_YSTRIDE + (size_t)r * D_KW + h * D_HD,
+                              J.kn, J.cosT, J.sinT, i0 + r, dk);
+                    f32_to_f16_x(dv, g_Y1 + (size_t)b * D_YSTRIDE + D_VOFF + (size_t)r * D_KW + h * D_HD, D_HD);
+                }
                 if (J.pkh) memcpy(J.pkh + ((size_t)h * J.npad + i0 + r) * D_HD, dk, D_HD * sizeof(_Float16));
                 if (J.pvh) memcpy(J.pvh + ((size_t)h * J.npad + i0 + r) * D_HD, dv, D_HD * sizeof(_Float16));
             } else {
@@ -1240,9 +1358,14 @@ static void run_qkv(int tid, const Job & J) {
             int m = n - i0;
             if (m > 16) m = 16;
             _Float16 * dst = J.pqh + ((size_t)h * J.npad + i0 + r) * D_HD;
-            if (r < m)
-                bias_rope_row_x(g_Y0 + (size_t)b * D_YSTRIDE + (size_t)r * D_QW + h * D_HD,
-                                J.bq + (size_t)h * D_HD, J.cosT, J.sinT, i0 + r, dst, nullptr);
+            if (r < m) {
+                if (use16)
+                    bias_rope_row_x16(g_YH0 + (size_t)b * D_YSTRIDE + (size_t)r * D_QW + h * D_HD,
+                                      J.bq + (size_t)h * D_HD, J.cosT, J.sinT, i0 + r, dst, nullptr);
+                else
+                    bias_rope_row_x(g_Y0 + (size_t)b * D_YSTRIDE + (size_t)r * D_QW + h * D_HD,
+                                    J.bq + (size_t)h * D_HD, J.cosT, J.sinT, i0 + r, dst, nullptr);
+            }
             else
                 memset(dst, 0, D_HD * sizeof(_Float16));
         }
@@ -1257,11 +1380,19 @@ static void run_qkv(int tid, const Job & J) {
             _Float16 * ko = J.pkh ? J.pkh + ((size_t)h * J.npad + i0 + r) * D_HD : nullptr;
             _Float16 * vo = J.pvh ? J.pvh + ((size_t)h * J.npad + i0 + r) * D_HD : nullptr;
             if (r < m) {
-                bias_rope_row_x(g_Y1 + (size_t)b * D_YSTRIDE + (size_t)r * D_KW + h * D_HD,
-                                J.bk + (size_t)h * D_HD, J.cosT, J.sinT, i0 + r,
-                                ko ? ko : dk, dk);
-                bias_row_x(g_Y1 + (size_t)b * D_YSTRIDE + D_VOFF + (size_t)r * D_KW + h * D_HD,
-                           J.bv + (size_t)h * D_HD, vo ? vo : dv, dv);
+                if (use16) {
+                    bias_rope_row_x16(g_YH1 + (size_t)b * D_YSTRIDE + (size_t)r * D_KW + h * D_HD,
+                                      J.bk + (size_t)h * D_HD, J.cosT, J.sinT, i0 + r,
+                                      ko ? ko : dk, dk);
+                    bias_row_x16(g_YH1 + (size_t)b * D_YSTRIDE + D_VOFF + (size_t)r * D_KW + h * D_HD,
+                                 J.bv + (size_t)h * D_HD, vo ? vo : dv, dv);
+                } else {
+                    bias_rope_row_x(g_Y1 + (size_t)b * D_YSTRIDE + (size_t)r * D_KW + h * D_HD,
+                                    J.bk + (size_t)h * D_HD, J.cosT, J.sinT, i0 + r,
+                                    ko ? ko : dk, dk);
+                    bias_row_x(g_Y1 + (size_t)b * D_YSTRIDE + D_VOFF + (size_t)r * D_KW + h * D_HD,
+                               J.bv + (size_t)h * D_HD, vo ? vo : dv, dv);
+                }
             } else {
                 memset(dk, 0, D_HD * sizeof(_Float16));
                 memset(dv, 0, D_HD * sizeof(_Float16));
