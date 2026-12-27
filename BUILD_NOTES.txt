@@ -5198,3 +5198,63 @@ variant is the only lever left for the near-tie flips.
        still the largest non-GEMM bucket; (b) X100 8x16 tile probe; (c) qwen8
        int8 precision knob / DS-7B blob decision; (d) re-measure the nblk 32
        / 64 qkv picks and the npad>1024 attention fallback variance.
+
+148. wave 118 (2026-12-27): prefill attention long-context TCM cliff fixed with
+     kb-major K pack and a 16 KB K staging buffer (riscv/prefill_attn_smt.cpp).
+     - Background: wave 117 suggestion (a)/(d).  The fallback attention layout
+       (N > 1040, single-head) keeps the packed K (N*256 B) in TCM at offset
+       77824 only while 77824 + kvbytes <= 393216, i.e. N <= 1216.  At N >= 1280
+       pack_k fell to the heap in the old plane-major layout ([kk][kt][64]):
+       qk_block_m32 walks 16 kk planes per kb at stride nkt*128 B, so the
+       16 KB a key block reads became 16 scattered 1 KB chunks.  Attention
+       jumped off the N^2 scaling to 8.47 ms/layer at N=1280 (4.91 expected),
+       10.22 at 1408 and 13.07 at 1536.
+     - Change: for ok && sb.size < kneed (K pack does not fit TCM) pack_k_e
+       now writes a kb-major layout (each 64-key kb = 16 KB contiguous:
+       [kb][kk][8 kt][64 halves], 1024 B per kk chunk inside the block) into
+       g_kbuf, and launch_attn reserves a 16 KB TCM buffer w.kblk at base+77824
+       (the old kp start; ot/qp/s/pt/vtcm layout unchanged).  attn_pair_e copies
+       the 16 KB kb block into w.kblk once per kb with copy_v16k and calls
+       qk_block_m32 with kstride=1024 instead of nkt*128; the inner loop is
+       untouched.  N <= 1216 and the pair layout (N <= 1024) keep the old
+       in-TCM plane-major path (kbmaj=0), bitwise and timing unchanged.
+       Same bytes and arithmetic; only the K storage layout/address changes.
+     - Probe (tm, a16=1, 3 reps; O/A16 dumps cmp equal at every N): ms/layer
+       base -> w118: 128 0.132 -> 0.129, 1024 3.197 -> 3.222 (min noise),
+       1088 3.615 -> 3.642, 1216 4.425 -> 4.511; 1280 8.471 -> 5.713 (-32.6
+       pct), 1408 10.216 -> 6.739 (-34.0), 1536 13.070 -> 7.881 (-39.7).
+     - Engine qwen06 (w115_ph, 4 arms o1 n1 n2 o2, reps 2, load 2.3-7.7):
+       N=128/512/1024/1216 unchanged (attn 94.2-95.0 vs 94.3-94.7 at 1024;
+       TTFT 458.6/452.5 vs 455.1/454.1); N=1280 TTFT 722.9/719.0 -> 644.0/643.5
+       (-11.0 pct, attn 251.5/253.4 -> 175.4/174.8); N=1360 (npad 1408)
+       793.1/792.9 -> 693.0/692.9 (-12.6 pct; second pair 840.6/794.0 ->
+       693.0/682.7, attn 319.2/307.9 -> 202.1/201.3); N=1408 819.9/817.7 ->
+       722.4/720.6 (-11.9, attn 304.0/305.7 -> 206.5); N=1536 914.3/920.0 ->
+       789.5/785.2 (-13.9..-14.6, attn 362.8/365.7 -> 239.8/238.3).  Other
+       models: ds1b N=1360 attn 226.7 -> 155.2 (-31.5), N=1536 269.9 -> 178.0
+       (-34.0); ds7b N=1408 532.9 -> 361.3 (-32.2), N=1536 623.0 -> 402.2
+       (-35.4); dense qwen17 N=1408 304.1 -> 203.2 (-33.2).
+     - Correctness (old pre-w118 vs w118, logits npy + greedy 16 ids):
+       bitwise maxdiff 0.0 and ids identical everywhere: qwen06 EN
+       128/445/512/1024/1216/1360/1408/1440/1536 + ZH 445/1024/1360/1536;
+       ds1b 128/1024/1360/1536; ds7b 128/1024/1408/1536; dense qwen17
+       1024/1408; attn engine rel 1.595e-4(128)/1.813e-4(1024)/1.807e-4(1408)
+       TCM 393216.
+     - Regression (TL_PRELOAD=1 via tlrun, 15:38:47-15:44:40 load 6.5): cpu 9
+       files 88 passed, llvm 5 files 18 passed.  Install: libime2bridge.so <-
+       w118 0b37cf915c2b29ccc395bc1f0385ed50 (backup .pre-w118.so = w117
+       c0b2e9afcbc3713626866a3042cd0284); libdense.so <- w118
+       ffa0a7a7b099b329ea8cb427768d4b33 (backup = w116
+       4e3557ec515a528c3b5bfe101953530e); libds7b.so <- w118
+       27b0cd306b4214a0f44569bcbbe0d7d4 (backup = w114
+       1ee2f3f88069020e8281285d01574993).  Smoke: qwen06 N=1024 660.3 ms cold
+       first 311 attn 95.4, ds1b N=128 311.6 ms (load 4.5), ds7b N=128
+       1320.9 ms, dense qwen17 N=445 ok.
+     - Next: (a) attention 3.14 ms/layer at N<=1024 remains the largest non-GEMM
+       bucket; wave-118 probes ruled out V-direct-from-heap (+0.23 ms/layer),
+       K/V TCM swap (2.5x slower), 4-way exp ILP (tie, register bound), epilogue
+       unroll (+0.15 ms/layer slower); packkv 0.37 ms/layer is DDR-bound;
+       (b) X100 8x16 tile is register-infeasible with the f32 scale-accumulate
+       design (needs >32 vector regs); ceiling ~8 pct; (c) qwen8 int8 precision
+       knob / DS-7B blob decision unchanged; (d) N=1088..1216 fallback still
+       single-head (pair layout fits only N<=1040) at ~+2 pct vs scaling.

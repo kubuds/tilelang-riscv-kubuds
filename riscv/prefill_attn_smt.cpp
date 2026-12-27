@@ -568,7 +568,7 @@ static void pack_q64_e(const f16 *Q, int N, int h, int q0, f16 *qp) {
 
 // wave 43: hs is the element stride between KV heads (N*HD for the dense
 // prefill buffers, maxT*HD when reading the decode fp16 mirror in place).
-static void pack_k_e(const f16 *K, int N, long hs, int kh, f16 *kp) {
+static void pack_k_e(const f16 *K, int N, long hs, int kh, f16 *kp, int kbmaj) {
     // wave 75: the same three-stage smt.vpack.vv 8x8 128-bit block network as
     // pack_q64_e mode 2.  One (kt, 64-dim half) block loads eight key rows as
     // eight m1 registers and produces eight 64-half registers [row 0..7][dim
@@ -578,6 +578,56 @@ static void pack_k_e(const f16 *K, int N, long hs, int kh, f16 *kp) {
     // N=1024 with the pointer-walk tmax/exp-loop changes below.
     const int nkt = N / 8;
     if (g_packmode == 2) {
+        if (kbmaj) {
+            // wave 118: kb-major K layout for long N (K pack in heap, one 16 KB
+            // block per 64-key kb): plane kk chunk = 512 f16, kb block = 8192 f16.
+            const long kst = 1024;   // bytes between kk chunks inside one kb block
+            for (int kt = 0; kt < nkt; kt++) {
+                const f16 *row = K + (size_t)kh * (size_t)hs
+                    + (size_t)(kt * 8) * HD;
+                const size_t kbase = (size_t)(kt >> 3) * 8192;
+                const size_t joff = (size_t)(kt & 7) * 64;
+                for (int dh = 0; dh < 2; dh++) {
+                    const f16 *p = row + dh * 64;
+                    f16 *d = kp + kbase + (size_t)dh * 4096 + joff;
+                    __asm__ volatile(
+                        "vsetvli t0, zero, e16, m1\n\t"
+                        "vle16.v v8, (%[p])\n\t"
+                        "addi t1, %[p], 256\n\t vle16.v v9, (t1)\n\t"
+                        "addi t1, %[p], 512\n\t vle16.v v10, (t1)\n\t"
+                        "addi t1, %[p], 768\n\t vle16.v v11, (t1)\n\t"
+                        "addi t1, %[p], 1024\n\t vle16.v v12, (t1)\n\t"
+                        "addi t1, %[p], 1280\n\t vle16.v v13, (t1)\n\t"
+                        "addi t1, %[p], 1536\n\t vle16.v v14, (t1)\n\t"
+                        "addi t1, %[p], 1792\n\t vle16.v v15, (t1)\n\t"
+                        "smt.vpack.vv v16, v8, v12, 1\n\t"
+                        "smt.vpack.vv v18, v9, v13, 1\n\t"
+                        "smt.vpack.vv v20, v10, v14, 1\n\t"
+                        "smt.vpack.vv v22, v11, v15, 1\n\t"
+                        "smt.vpack.vv v24, v16, v20, 1\n\t"
+                        "smt.vpack.vv v26, v17, v21, 1\n\t"
+                        "smt.vpack.vv v28, v18, v22, 1\n\t"
+                        "smt.vpack.vv v30, v19, v23, 1\n\t"
+                        "smt.vpack.vv v8, v24, v28, 1\n\t"
+                        "smt.vpack.vv v10, v25, v29, 1\n\t"
+                        "smt.vpack.vv v12, v26, v30, 1\n\t"
+                        "smt.vpack.vv v14, v27, v31, 1\n\t"
+                        "mv t1, %[d]\n\t vse16.v v8, (t1)\n\t"
+                        "add t1, t1, %[st]\n\t vse16.v v9, (t1)\n\t"
+                        "add t1, t1, %[st]\n\t vse16.v v10, (t1)\n\t"
+                        "add t1, t1, %[st]\n\t vse16.v v11, (t1)\n\t"
+                        "add t1, t1, %[st]\n\t vse16.v v12, (t1)\n\t"
+                        "add t1, t1, %[st]\n\t vse16.v v13, (t1)\n\t"
+                        "add t1, t1, %[st]\n\t vse16.v v14, (t1)\n\t"
+                        "add t1, t1, %[st]\n\t vse16.v v15, (t1)\n\t"
+                        : : [p]"r"(p), [d]"r"(d), [st]"r"(kst)
+                        : "memory", "t0", "t1", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
+                          "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+                          "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+                }
+            }
+            return;
+        }
         const long kst = (long)nkt * 128;   // bytes between kk blocks
         for (int kt = 0; kt < nkt; kt++) {
             const f16 *row = K + (size_t)kh * (size_t)hs
@@ -709,6 +759,7 @@ struct WkE {
     f16 fq[16 * 512]; float fs[32 * 64]; f16 fpt[32 * 64];
     f16 fv[8192];
     int pid; float *ot; float ms[8 * 64]; float lv[8][64];
+    int kbmaj; f16 *kblk;
     f16 *qp2; float *ot2; float ms2[8 * 64]; float lv2[8][64];  // wave 65 pair head
     float fb[BM64E * HD] __attribute__((aligned(64)));
     // wave 63: direct A16 epilogue scratch (8 rows x 128 dims); wave 72
@@ -976,7 +1027,16 @@ const int nqb = N / BM64E;
             pack_q64_e(a.Q, N, hs[hi], q0, qps[hi]);
         }
         for (int kb = 0; kb < nkb; kb++) {
-            const f16 *kbase = w.kp + (size_t)kb * 8 * 64;
+            const f16 *kbase;
+            long kstride = (long)nkt * 128;
+            if (w.kbmaj) {
+                copy_v16k((const uint8_t *)(w.kp + (size_t)kb * 8192),
+                          (uint8_t *)w.kblk);
+                kbase = w.kblk;
+                kstride = 1024;
+            } else {
+                kbase = w.kp + (size_t)kb * 8 * 64;
+            }
             {   // wave 76: 16 KB V-block copy as a 4-group m8 loop (4 KB per
                 // iteration, groups v0/v8/v16/v24).  GCC unrolled the wave-38
                 // intrinsic loop into 16 serial vle8->vse8 pairs on one group
@@ -997,7 +1057,7 @@ const int nqb = N / BM64E;
                 float *ms_all = mss[hi];
                 float *lv_all = lvs[hi];
                 f16 *qp = qps[hi];
-                qk_block_m32(qp + g * 256, kbase, (long)nkt * 128, w.s, (diag && g == 0) ? 2 : 4);
+                qk_block_m32(qp + g * 256, kbase, kstride, w.s, (diag && g == 0) ? 2 : 4);
                 for (int sub = 0; sub < 2; sub++) {
                     const int rh0 = r0 + sub * 16;
                     if (kb * BN > rh0 + 15) {
@@ -1444,6 +1504,8 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                 w.pt = (f16 *)(base + 106496);
                 w.vtcm = (f16 *)(base + 110592);
                 w.kp = (f16 *)(base + 126976);
+                w.kbmaj = 0;
+                w.kblk = nullptr;
             } else {
                 w.ot2 = nullptr;
                 w.qp2 = nullptr;
@@ -1453,6 +1515,8 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                 w.pt = ok ? (f16 *)(base + 57344) : w.fpt;
                 w.vtcm = ok ? (f16 *)(base + 61440) : w.fv;
                 w.kp = (sb.size >= kneed) ? (f16 *)(base + 77824) : g_kbuf[slot];
+                w.kbmaj = (ok && !(sb.size >= kneed)) ? 1 : 0;
+                w.kblk = (w.kbmaj) ? (f16 *)(base + 77824) : nullptr;
             }
             const int nkvh = a.NH / a.nkvg;
             const int qs = a.qs > 0 ? a.qs : 1;
@@ -1484,7 +1548,7 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                 const int qb = sub * qc0 + (sub < qrem ? sub : qrem);
                 const int qc = qc0 + (sub < qrem ? 1 : 0);
                 if (kh != last_kh) {
-                    pack_k_e(a.K, a.N, a.khs, kh, w.kp);
+                    pack_k_e(a.K, a.N, a.khs, kh, w.kp, w.kbmaj);
                     pack_v_e(a.V, a.N, a.vhs, kh, w.vt);
                     last_kh = kh;
                 }
