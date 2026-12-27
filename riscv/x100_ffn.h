@@ -594,6 +594,9 @@ static size_t panel_budget() { return g_pbudget; }
 // (24.4*K) exceeding L1 and re-reading A per tile (llama K=3072, qwen4
 // K=2560).  -1 auto (3*tile_bytes > 57344), 0 off, 1 on.
 static int g_rgo = -1;
+// wave 120: K < 2048 team GEMMs use P=32 tiles (single panel for small N;
+// TL_PREFILL_X100_P16=1 restores the old P=16 for A/B).
+static int g_pq16 = 0;
 static void set_rgo(int v) { g_rgo = v; }
 
 // wave 103: K-chunked accumulation for the down GEMM (K == D_FF).  The wave-102
@@ -671,7 +674,7 @@ static void team_gemm_multi(const uint8_t * A8, const uint8_t * B8, int N, int K
     // Panel over P output tiles with b inside so the A tiles stay in L1 while
     // the B tile is reused across blocks (probe: gate 3072x1024 xb=8 441 -> 865
     // GFLOPS at P=16; down K=3072 prefers P=1, 469 GFLOPS).
-    int P = (K >= D_FF) ? 1 : ((K >= 2048) ? 32 : 16);
+    int P = (K >= D_FF) ? 1 : ((K >= 2048) ? 32 : ((!g_pq16 && (size_t)(K / BK) * BLK_BYTES <= 16640) ? 32 : 16));
     const int nt0 = (ntl * tid) / NW, nt1 = (ntl * (tid + 1)) / NW;
     const bool rgo_auto = (3 * tile_bytes > 57344);
     const bool rgo = (g_rgo >= 0) ? (g_rgo != 0) : rgo_auto;
@@ -714,7 +717,7 @@ static void team_gemm_multi_f16(const uint8_t * A8, const uint8_t * B8, int N, i
     const int nb = K / BK;
     const int ntl = N / 8;
     const size_t tile_bytes = (size_t)nb * BLK_BYTES;
-    int P = (K >= D_FF) ? 1 : ((K >= 2048) ? 32 : 16);
+    int P = (K >= D_FF) ? 1 : ((K >= 2048) ? 32 : ((!g_pq16 && (size_t)(K / BK) * BLK_BYTES <= 16640) ? 32 : 16));
     const int nt0 = (ntl * tid) / NW, nt1 = (ntl * (tid + 1)) / NW;
     const bool rgo_auto = (3 * tile_bytes > 57344);
     const bool rgo = (g_rgo >= 0) ? (g_rgo != 0) : rgo_auto;
@@ -1439,6 +1442,7 @@ static void ensure_pool() {
     if (const char * e = getenv("TL_PREFILL_X100_DKC")) g_dkc = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_DP")) g_dpanel = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_YF16")) g_yf16 = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_X100_P16")) g_pq16 = atoi(e) ? 1 : 0;
     static bool started = false;
     if (started) return;
     pthread_barrier_init(&g_bar, nullptr, NW);
