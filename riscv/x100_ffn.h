@@ -206,6 +206,52 @@ static __attribute__((noinline)) void x100_gemm_m8n8_i8_blk(const int8_t* a, con
     m8n8_scatter(tmp, C, ldc);
 }
 
+// wave 121: residual-adding tile store.  Same internal-layout mapping as
+// m8n8_scatter, but each element does C += tmp instead of C = tmp so the o_proj
+// and down outputs land straight in the residual stream.  Per element this is
+// the same single f32 add the separate residual pass performed, on the same
+// value in the same order -> bitwise equal.  rows < 8 for a partial last token
+// block (rows >= m skipped, xb rows untouched, as before).
+// Full 8-row tiles (the normal case) use 8-lane RVV per row (VLEN=256 e32m1 =
+// 8 lanes): the internal-layout row is two 4-float chunks 16 floats apart, two
+// vl4 loads + vslideup rebuild it, then one load/add/store per C row.  The
+// scalar version was +0.20 ms/layer on o_proj (64 dependent loads per tile).
+static inline void m8n8_scatter_add(const float* __restrict tmp, float* __restrict C,
+                                    int ldc, int rows) {
+    if (rows >= 8) {
+        const size_t vl8 = __riscv_vsetvl_e32m1(8);
+        const size_t vl4 = __riscv_vsetvl_e32m1(4);
+        for (int r = 0; r < 8; r++) {
+            const int rg = r >> 2, rr = r & 3;
+            const int ro = (rr >> 1) * 8 + (rr & 1) * 4;
+            const float *t0 = tmp + (rg * 2) * 16 + ro;
+            float *cr = C + r * ldc;
+            vfloat32m1_t c = __riscv_vle32_v_f32m1(cr, vl8);
+            vfloat32m1_t a = __riscv_vle32_v_f32m1(t0, vl4);
+            vfloat32m1_t b = __riscv_vle32_v_f32m1(t0 + 16, vl4);
+            vfloat32m1_t t = __riscv_vslideup_vx_f32m1(a, b, 4, vl8);
+            c = __riscv_vfadd_vv_f32m1(c, t, vl8);
+            __riscv_vse32_v_f32m1(cr, c, vl8);
+        }
+        return;
+    }
+    for (int r = 0; r < rows; r++) {
+        int rg = r >> 2, rr = r & 3;
+        int ro = (rr >> 1) * 8 + (rr & 1) * 4;
+        for (int c = 0; c < 8; c++) {
+            int cg = c >> 2, cc = c & 3;
+            C[r * ldc + c] += tmp[(rg * 2 + cg) * 16 + ro + cc];
+        }
+    }
+}
+
+static __attribute__((noinline)) void x100_gemm_m8n8_i8_blk_add(const int8_t* a, const int8_t* b,
+        float* C, int ldc, int rows, int k16b, int nb) {
+    float tmp[64] __attribute__((aligned(64)));
+    x100_gemm_m8n8_i8_tmp(a, b, tmp, k16b, nb);
+    m8n8_scatter_add(tmp, C, ldc, rows);
+}
+
 // wave 106: fp16 scatter for the gate/up staging path.  One m4 gather per
 // 4-row group rebuilds the 4x8 row-major tile from the internal layout, then
 // vfncvt f32->f16 and four 8-half row stores.  Same tile mapping as
@@ -654,6 +700,107 @@ static void team_gemm_down_chunked(const uint8_t * A8, const uint8_t * B8, int N
                 for (int rg = 0; rg < 2; ++rg)
                     m8n8_scatter(ct + (((size_t)b * 2 + rg) * np + (nt - p)) * 64,
                                  yb + (size_t)(rg * 8) * N + nt * 8, N);
+        }
+    }
+}
+
+// wave 121: residual-adding down GEMM (chunked path, K == D_FF).  Same loop
+// and accumulator order as team_gemm_down_chunked; only the store adds into
+// the residual rows R (block stride rblk = 16*N) instead of g_Y1.
+static void team_gemm_down_chunked_res(const uint8_t * A8, const uint8_t * B8, int N, int K,
+                                       float * R, size_t rblk, int nvalid, int tid, int xb) {
+    const int nb = K / BK;
+    const int ntl = N / 8;
+    const size_t tile_bytes = (size_t)nb * BLK_BYTES;
+    const int nt0 = (ntl * tid) / NW, nt1 = (ntl * (tid + 1)) / NW;
+    int P = g_dpanel;
+    if (P <= 0) P = 16;
+    if (P > 16) P = 16;
+    int KC = g_dkc;
+    if (KC <= 0 || KC > nb) KC = nb;
+    static __thread float ct[XMAX * 2 * 16 * 64];
+    for (int p = nt0; p < nt1; p += P) {
+        const int pe = (p + P < nt1) ? p + P : nt1;
+        const int np = pe - p;
+        memset(ct, 0, (size_t)xb * 2 * np * 64 * sizeof(float));
+        for (int c0 = 0; c0 < nb; c0 += KC) {
+            const int nbc = (c0 + KC < nb) ? KC : nb - c0;
+            for (int b = 0; b < xb; ++b) {
+                const uint8_t * ab = A8 + (size_t)b * D_A8STRIDE + (size_t)c0 * BLK_BYTES;
+                for (int nt = p; nt < pe; ++nt) {
+                    const uint8_t * bn = B8 + (size_t)nt * tile_bytes + (size_t)c0 * BLK_BYTES;
+                    for (int rg = 0; rg < 2; ++rg)
+                        x100_gemm_m8n8_i8_blk_acc((const int8_t *)(ab + (size_t)rg * tile_bytes),
+                                                  (const int8_t *)bn,
+                                                  ct + (((size_t)b * 2 + rg) * np + (nt - p)) * 64,
+                                                  K16B, nbc);
+                }
+            }
+        }
+        for (int b = 0; b < xb; ++b) {
+            const int m = nvalid - b * 16;
+            float * rb = R + (size_t)b * rblk;
+            for (int nt = p; nt < pe; ++nt)
+                for (int rg = 0; rg < 2; ++rg) {
+                    int rows = m - rg * 8;
+                    if (rows > 8) rows = 8;
+                    if (rows <= 0) continue;
+                    m8n8_scatter_add(ct + (((size_t)b * 2 + rg) * np + (nt - p)) * 64,
+                                     rb + (size_t)(rg * 8) * N + nt * 8, N, rows);
+                }
+        }
+    }
+}
+
+// wave 121: residual-adding team GEMM (same panel / rgo policy as
+// team_gemm_multi; K == D_FF dispatches to the chunked residual path).
+static void team_gemm_multi_res(const uint8_t * A8, const uint8_t * B8, int N, int K,
+                                float * R, size_t rblk, int nvalid, int tid, int xb) {
+    if (K == D_FF && g_dchunk) {
+        team_gemm_down_chunked_res(A8, B8, N, K, R, rblk, nvalid, tid, xb);
+        return;
+    }
+    const int nb = K / BK;
+    const int ntl = N / 8;
+    const size_t tile_bytes = (size_t)nb * BLK_BYTES;
+    int P = (K >= D_FF) ? 1 : ((K >= 2048) ? 32 : ((!g_pq16 && (size_t)(K / BK) * BLK_BYTES <= 16640) ? 32 : 16));
+    const int nt0 = (ntl * tid) / NW, nt1 = (ntl * (tid + 1)) / NW;
+    const bool rgo_auto = (3 * tile_bytes > 57344);
+    const bool rgo = (g_rgo >= 0) ? (g_rgo != 0) : rgo_auto;
+    if (K < D_FF) {
+        const size_t budget = g_pbudget ? g_pbudget : (rgo_auto ? 166400 : 532480);
+        const int pmax = (int)(budget / tile_bytes);
+        if (pmax >= 1 && P > pmax) P = pmax;
+    }
+    for (int p = nt0; p < nt1; p += P) {
+        const int pe = (p + P < nt1) ? p + P : nt1;
+        for (int b = 0; b < xb; ++b) {
+            const uint8_t * ab = A8 + (size_t)b * D_A8STRIDE;
+            const int m = nvalid - b * 16;
+            float * rb = R + (size_t)b * rblk;
+            if (rgo) {
+                for (int rg = 0; rg < 2; ++rg) {
+                    int rows = m - rg * 8;
+                    if (rows > 8) rows = 8;
+                    if (rows <= 0) continue;
+                    const int8_t * ar = (const int8_t *)(ab + (size_t)rg * tile_bytes);
+                    for (int nt = p; nt < pe; ++nt)
+                        x100_gemm_m8n8_i8_blk_add(ar, (const int8_t *)(B8 + (size_t)nt * tile_bytes),
+                                                  rb + (size_t)(rg * 8) * N + nt * 8, N, rows, K16B, nb);
+                }
+            } else {
+                for (int nt = p; nt < pe; ++nt) {
+                    const uint8_t * bn = B8 + (size_t)nt * tile_bytes;
+                    for (int rg = 0; rg < 2; ++rg) {
+                        int rows = m - rg * 8;
+                        if (rows > 8) rows = 8;
+                        if (rows <= 0) continue;
+                        x100_gemm_m8n8_i8_blk_add((const int8_t *)(ab + (size_t)rg * tile_bytes),
+                                                  (const int8_t *)bn,
+                                                  rb + (size_t)(rg * 8) * N + nt * 8, N, rows, K16B, nb);
+                    }
+                }
+            }
         }
     }
 }
@@ -1156,6 +1303,7 @@ static void run_team(int tid, const Job & J) {
     const int OK = D_QW;
     const int b0 = J.b0;
     const int xb = J.nblk - J.b0;
+    const int nvalid = J.n - 16 * b0;
     double st_t = now_ms();
 #define XSTAGE(k) do { if (tid == 0) { const double tn = now_ms(); g_stage_ms[k] += tn - st_t; st_t = tn; } } while (0)
     // A. quantize pa rows (zero-pad partial block).  wave 114: skipped when
@@ -1173,7 +1321,8 @@ static void run_team(int tid, const Job & J) {
         XSTAGE(0);
     }
     // B. o_proj GEMM (N=HID, K=NH*HD); wave 96 matrix indices 3..6
-    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][3], D_HID, OK, g_Y0, tid, xb);
+    team_gemm_multi_res(g_A8, (const uint8_t *)g_W[l][3], D_HID, OK,
+                        J.xb + (size_t)(16 * b0) * D_HID, (size_t)16 * D_HID, nvalid, tid, xb);
     pthread_barrier_wait(&g_bar);
     XSTAGE(1);
     // C. residual add into xb + ffn rmsnorm + quantize (K=HID)
@@ -1185,11 +1334,9 @@ static void run_team(int tid, const Job & J) {
         uint8_t * a8b = g_A8 + (size_t)b * D_A8STRIDE;
         if (r < m) {
             float * xr = J.xb + (size_t)(i0 + r) * D_HID;
-            const float * yo = g_Y0 + (size_t)b * D_YSTRIDE + (size_t)r * D_HID;
             float ss = 0.0f;
             for (int j = 0; j < D_HID; ++j) {
-                const float v = xr[j] + yo[j];
-                xr[j] = v;
+                const float v = xr[j];
                 ss += v * v;
             }
             const float rstd = 1.0f / sqrtf(ss / (float)D_HID + 1e-6f);
@@ -1238,23 +1385,12 @@ static void run_team(int tid, const Job & J) {
     XSTAGE(4);
     XSTAGE(5);   // stage 5 retired into 4
     // G. down GEMM (N=HID, K=FF)
-    team_gemm_multi(g_A8, (const uint8_t *)g_W[l][6], D_HID, D_FF, g_Y1, tid, xb);
+    team_gemm_multi_res(g_A8, (const uint8_t *)g_W[l][6], D_HID, D_FF,
+                        J.xb + (size_t)(16 * b0) * D_HID, (size_t)16 * D_HID, nvalid, tid, xb);
     pthread_barrier_wait(&g_bar);
     XSTAGE(6);
-    // H. residual add into xb
-    for (int rbi = tid; rbi < xb * 16; rbi += NW) {
-        const int b = rbi >> 4, r = rbi & 15;
-        const int i0 = 16 * (b0 + b);
-        int m = J.n - i0;
-        if (m > 16) m = 16;
-        if (r < m) {
-            float * xr = J.xb + (size_t)(i0 + r) * D_HID;
-            const float * yd = g_Y1 + (size_t)b * D_YSTRIDE + (size_t)r * D_HID;
-            for (int j = 0; j < D_HID; ++j) xr[j] += yd[j];
-        }
-    }
-    pthread_barrier_wait(&g_bar);
-    XSTAGE(7);
+    // wave 121: stage H (residual add) retired into the down GEMM store
+    // (m8n8_scatter_add), like the o_proj store above.
 #undef XSTAGE
 }
 
