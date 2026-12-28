@@ -752,7 +752,9 @@ struct WArgs { const f16 *Q, *K, *V; float *O; int N, NH, nkvg; long orow, ohead
                uint8_t *a16 = nullptr; int nreal = 0; int owrite_tok0 = -1;
                // wave 114: X100 o_proj A8 direct epilogue (tl_prefill_attn_set_a8)
                uint8_t *a8 = nullptr; long a8stride = 0; int a8nb = 0, a8bk = 0, a8blkb = 0;
-               int a8tok0 = -1, a8nreal = 0; };
+               int a8tok0 = -1, a8nreal = 0;
+               // wave 127: qblock completion flags (overlap path)
+               int prog = 0; };
 
 struct WkE {
     f16 *kp; f16 *vt; f16 *qp; float *s; f16 *pt; f16 *vtcm;
@@ -813,6 +815,27 @@ extern "C" void tl_prefill_attn_set_a8(void * a8, long stride, int nb, int bk, i
     g_a8_written = 0;
 }
 extern "C" int tl_prefill_attn_a8_written() { return g_a8_written; }
+// wave 127: qblock completion flags for overlapping the X100 FFN job with
+// the tail of the attention launch.  Every task sets bit qb on its slot
+// after its last head slice finished qblock qb (epilogue and A8 writes
+// included).  Gated by WArgs::prog (0 = default path, no writes).
+static uint64_t g_qprog[8];
+static int g_prog_on = 0;
+static spert::Future g_afutA, g_afutB;
+static int g_async_live = 0;
+extern "C" void tl_prefill_attn_prog_reset() {
+    for (int i = 0; i < 8; i++) __atomic_store_n(&g_qprog[i], 0ULL, __ATOMIC_RELAXED);
+    g_prog_on = 1;
+}
+extern "C" void tl_prefill_attn_prog_off() { g_prog_on = 0; }
+extern "C" int tl_prefill_attn_prog_count(int qb) {
+    int c = 0;
+    for (int i = 0; i < 8; i++) {
+        const uint64_t v = __atomic_load_n(&g_qprog[i], __ATOMIC_ACQUIRE);
+        if ((v >> qb) & 1ULL) c++;
+    }
+    return c;
+}
 // wave 72: per-kb u32 gather index for the A16 pack.  After nibble splitting a
 // contiguous kb slice of a16q ([ds 4][row 8][8 dims] -> 128 bytes) the u32
 // lanes are [ds][row]; the output layout wants [row][ds] (row*4 + ds).
@@ -987,7 +1010,7 @@ static void a8_pair_block(WkE &w, const WArgs &a, const float *ot0, const float 
 // One or two query heads of a KV head over all key blocks (wave 65: h1 >= 0
 // runs a pair that shares each V block copy); the 64-row Q pack and the 8x8
 // subgroup accumulators follow wave 4 exactly. Output is token-major fp32.
-static void attn_pair_e(WkE &w, const WArgs &a, int h0, int h1, int bs, int qbs) {
+static void attn_pair_e(WkE &w, const WArgs &a, int h0, int h1, int bs, int qbs, int mark_last) {
     const size_t vl = 64;
     const vuint32m2_t ixbc = __riscv_vle32_v_u32m2(g_ixbc, vl);
     const int N = a.N, nkt = N / 8;
@@ -1467,6 +1490,10 @@ const int nqb = N / BM64E;
                     a8_pair_block(w, a, ots[0], ots[1], lvs[0], lvs[1], q0, b, a8_blk);
             }
         }
+        if (mark_last && a.prog) {
+            // wave 127: qblock qb is complete for every head of this task
+            __atomic_fetch_or(&g_qprog[w.pid], 1ULL << qb, __ATOMIC_RELEASE);
+        }
     }
 }
 
@@ -1493,6 +1520,7 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
     a2.owrite_tok0 = g_owrite_tok0;
     a2.a8 = g_a8_out; a2.a8stride = g_a8_stride; a2.a8nb = g_a8_nb;
     a2.a8bk = g_a8_bk; a2.a8blkb = g_a8_blkb; a2.a8tok0 = g_a8_tok0; a2.a8nreal = g_a8_nreal;
+    a2.prog = g_prog_on;
     return st->launch(spert::Grid{4u},
         [](spert::Context * ctx, WArgs a, int wbase, int tbase, int tstep) {
             const uint32_t pid = ctx->program_id(0);
@@ -1626,11 +1654,13 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                 if (w.ot2) {
                     for (int hh = qb; hh < qb + qc; hh += 2) {
                         const int h1 = (hh + 1 < qb + qc) ? hbase + hh + 1 : -1;
-                        attn_pair_e(w, a, hbase + hh, h1, bs, qbs);
+                        attn_pair_e(w, a, hbase + hh, h1, bs, qbs,
+                                    (hh + 2 >= qb + qc) ? 1 : 0);
                     }
                 } else {
                     for (int hh = qb; hh < qb + qc; hh++)
-                        attn_pair_e(w, a, hbase + hh, -1, bs, qbs);
+                        attn_pair_e(w, a, hbase + hh, -1, bs, qbs,
+                                    (hh + 1 >= qb + qc) ? 1 : 0);
                 }
             }
         }, a2, wbase, tbase, tstep);
@@ -1790,3 +1820,69 @@ extern "C" int tl_prefill_attn_smt2(void * sA, void * sB, const void * Q, const 
 }
 
 extern "C" unsigned long long tl_prefill_attn_tcm() { return (unsigned long long)g_tcm_seen[0]; }
+
+// wave 127: non-blocking two-stream launch for the overlap path.
+extern "C" int tl_prefill_attn_smt2_hs_async(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                             float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                             long khs, long vhs) {
+    if (!sA || !sB) return -1;
+    if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
+    static bool inited = false;
+    if (!inited) { init_idx(); init_idxE(); init_rm_masks();
+                   for (int i = 0; i < 64; i++) g_ixbc[i] = (uint32_t)((i / 8) * 8);
+                   inited = true; }
+    const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
+    ensure_kbufs(0, need);
+    ensure_kbufs(4, need);
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, 1, khs, vhs, 1};
+    g_afutA = launch_attn((spert::Stream *)sA, a, 0, 0, 8);
+    g_afutB = launch_attn((spert::Stream *)sB, a, 4, 4, 8);
+    g_async_live = 1;
+    if (!g_afutA.valid() || !g_afutB.valid()) {
+        g_afutA.sync(); g_afutB.sync();
+        g_afutA = spert::Future(); g_afutB = spert::Future();
+        g_async_live = 0;
+        return -1;
+    }
+    return 0;
+}
+extern "C" int tl_prefill_attn_smt2_hs_join() {
+    if (!g_async_live) return 0;
+    g_afutA.sync(); g_afutB.sync();
+    g_afutA = spert::Future(); g_afutB = spert::Future();
+    g_async_live = 0;
+    return 0;
+}
+
+// wave 127: qs/qbs variant of the non-blocking launch (ds1b path).
+extern "C" int tl_prefill_attn_smt2_qs_bs_async(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                                float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                                int qs, int qbs) {
+    if (!sA || !sB) return -1;
+    if (!attn_args_ok(Q, K, V, O, N, NH, nkvg)) return -1;
+    if (qs < 1) qs = 1;
+    if (qbs < 1) qbs = 1;
+    if (qs > nkvg) qs = nkvg;
+    while (qs > 1 && (NH / nkvg) * qs > 8) qs--;
+    while (qbs > 1 && (NH / nkvg) * qs * qbs > 16) qbs--;
+    if ((N / BM64E) < 2 * qbs) qbs = 1;
+    static bool inited = false;
+    if (!inited) { init_idx(); init_idxE(); init_rm_masks();
+                   for (int i = 0; i < 64; i++) g_ixbc[i] = (uint32_t)((i / 8) * 8);
+                   inited = true; }
+    const size_t need = (size_t)(N / 8) * 16 * 64 * 2;
+    ensure_kbufs(0, need);
+    ensure_kbufs(4, need);
+    WArgs a{(const f16 *)Q, (const f16 *)K, (const f16 *)V, O, N, NH, nkvg, orow, ohead, qs,
+            (long)N * HD, (long)N * HD, qbs};
+    g_afutA = launch_attn((spert::Stream *)sA, a, 0, 0, 8);
+    g_afutB = launch_attn((spert::Stream *)sB, a, 4, 4, 8);
+    g_async_live = 1;
+    if (!g_afutA.valid() || !g_afutB.valid()) {
+        g_afutA.sync(); g_afutB.sync();
+        g_afutA = spert::Future(); g_afutB = spert::Future();
+        g_async_live = 0;
+        return -1;
+    }
+    return 0;
+}

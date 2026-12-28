@@ -5764,3 +5764,64 @@ variant is the only lever left for the near-tie flips.
        spare); (b) N=1088..1216 fallback still single-head and only m=1..2;
        (c) dense qkv tail1/tail4 cost constants ~0.25-0.35 ms/layer optimistic
        in the qkv-only regime; (d) qwen8 int8 knob / DS-7B blob unchanged.
+
+157. wave 127 (2026-12-29): prefill attention signals per-qblock completion so
+     the X100 host FFN job starts while the attention launch is still running
+     (qwen06 N=512 -4.0 pct, N=768/896/1024 -0.9..-1.6 pct; DS-1.5B -1.5..-2
+     pct; bitwise identical).
+     - Background: the layer's X100 FFN job covers the last x100x token
+       blocks (qblocks qb_first..nqb-1).  The attention launch's front/back
+       qblock order (i even -> i/2, i odd -> nqb-1-i/2) finishes those qblocks
+       about halfway through the attention phase, but the engine waited for
+       the whole launch before x100ffn::start(l, ...).
+     - Change (riscv/prefill_attn_smt.cpp): WArgs gains prog (0 default);
+       each task sets bit qb of g_qprog[slot] with an atomic release after
+       its last head slice's qblock epilogue (A8 write included), via a new
+       mark_last argument of attn_pair_e.  tl_prefill_attn_prog_reset/off and
+       tl_prefill_attn_prog_count(qb) expose the bits; tl_prefill_attn_smt2_hs_async
+       and tl_prefill_attn_smt2_qs_bs_async issue the two 4-worker stream
+       launches into static spert::Future handles, tl_prefill_attn_smt2_hs_join
+       waits them (the blocking entries are untouched).
+       qwen_graph.cpp / ds1b_prefill.cpp: launch attention async, poll
+       tl_prefill_attn_prog_count(qb) >= ntask (nkvh*qs) for qb_first..nqb-1
+       with a 50 us nanosleep loop, start the X100 FFN job (pre_a8 from
+       a8_written for the nkvg=2 A8 path, 0 for ds1b), join attention, skip
+       the FFN-phase start; TL_PREFILL_OVERLAP=0 disables.  Arithmetic and
+       bytes unchanged; the gain is bounded by min(attn - t_ov, X100job -
+       A100ffn) per layer.
+     - qwen06 A/B (K3 warm, independent processes, 4 arms o1 n1 n2 o2 via
+       tlrun, load 2.1-2.6, 02:49-02:51): TTFT ms N=512 217.5 -> 208.9
+       (-8.6 ms, -4.0 pct; ffn 135.6 -> 126.2, attn 29.1 -> 29.5, ovwait
+       0.62 ms/layer), N=768 338.9 -> 334.7 (-1.2 pct; ffn -4 ms, ovwait
+       1.21), N=896 397.9 -> 394.5 (-0.9 pct; ovwait 1.70), N=1024 444.9 ->
+       437.3 (-1.7 pct; ffn 246.4 -> 242.4, attn 94.9 -> 94.6, ovwait 1.91).
+       At N=1024 x=16 the X100 job is 8.4 ms/layer and the A100 6 waves are
+       8.3+0.2, so only ~0.2-0.3 ms/layer is left to hide; at N=512 x=8 the
+       X100 job is the binder and ~0.3-0.5 ms/layer is hidden.
+     - DS-1.5B (qs=2/qbs=2, 4 marks per qblock): bitwise equal to w126
+       (N=512/1024, maxdiff 0.0, ids 16/16); in-process A/B N=512 off
+       600.5/595.8 -> on 598.7/577.1 ms, N=1024 off 1133.5/1124.7 -> on
+       1124.2/1097.4 ms (-9..-27 ms, ~-1.5..-2 pct).
+     - Correctness (old installed vs w127, logits npy + greedy 16 id): ALL
+       bitwise maxdiff 0.0, ids 16/16: qwen06 EN 128/256/512/1024/576/768/
+       1280/1536 and ZH 512/1024; ds1b 512/1024.  Attention engine unit rel
+       1.772e-4 (512) / 1.813e-4 (1024), TCM 393216.
+     - Regression (TL_PRELOAD=1 via tlrun, 04:08:48-04:11:51): cpu 9 files 88
+       passed, llvm 5 files 18 passed.
+     - Install: libime2bridge.so <- w127 776be1fb1332000910dd27cbdce46d2e
+       (backup .pre-w127.so = w126 c0e4dc62cb629dc2752aee3fbc6c7921);
+       libdense.so <- w127 2684ae0347d5f56422e8ef8eca5ee1b4 (backup = w126
+       fb1c15f463f38ac88caebfa0e3cef0a4); libds7b.so <- w127
+       4aa526f5a575b128a5e251d3c6e70643 (backup = w126
+       f0afe6a14e34a46a93129ec215c01468).  libdense_prefill/ds7b sources are
+       unchanged; their rebuilt kernel copies carry the prog-gated mark only.
+     - Note for future waves: the FlagGems w288 operator ran near-continuous
+       triton jobs 03:00-04:45 on 12-29; tlrun's quiet watch matches the
+       lingering `bash -c ... flagos/w288 ... &` shells forever, so a manual
+       guard (pgrep only triton313/bin/python|flag_gems, 6 s quiet + 10 s
+       settle, dirty-run retry) was used for clean windows.
+     - Next: (a) qwen06 ffn is now A100-bound at N<=1024 (X100 job 8.4
+       ms/layer vs A100 6 waves 8.3+0.2) and attention N=1024 3.14 ms/layer
+       stays the wall; (b) N=1088..1216 single-head fallback m=1..2;
+       (c) dense qkv tail1/tail4 constants ~0.25-0.35 ms/layer optimistic in
+       the qkv-only regime; (d) qwen8 int8 knob / DS-7B blob unchanged.

@@ -42,6 +42,13 @@ extern "C" int tl_prefill_attn_smt2_qs(void * sA, void * sB, const void * Q, con
 extern "C" int tl_prefill_attn_smt2_qs_bs(void * sA, void * sB, const void * Q, const void * K, const void * V,
                                           float * O, int N, int NH, int nkvg, long orow, long ohead,
                                           int qs, int qbs);
+extern "C" int tl_prefill_attn_smt2_qs_bs_async(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                                float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                                int qs, int qbs);
+extern "C" int tl_prefill_attn_smt2_hs_join();
+extern "C" void tl_prefill_attn_prog_reset();
+extern "C" void tl_prefill_attn_prog_off();
+extern "C" int tl_prefill_attn_prog_count(int qb);
 
 extern "C" void tl_prefill_attn_set_a16(void * a16, int nreal);
 extern "C" void tl_prefill_attn_set_owrite(int tok0);
@@ -146,6 +153,7 @@ static int g_x100 = -1;            // wave 101: X100 host FFN helper blocks per 
 static int g_x100_capmb = 4600;    // wave 101: int8 weight blob cap in MB (0 = unlimited)
 static int g_x100_qkv = 1;         // wave 111: X100 qkv GEMM+head offload for the same x blocks
 static int g_x100_denied = 0;      // one-shot guard for cap / build refusal
+static int g_overlap = 1;          // wave 127: start the X100 FFN job while attention still runs
 // q workers per KV head: fill the slots, then reduce until nkvg divides.
 static int pick_attn_qs(int workers, int nkvh, int nkvg) {
     int qs = nkvh > 0 ? workers / nkvh : 1;
@@ -155,6 +163,7 @@ static int pick_attn_qs(int workers, int nkvh, int nkvg) {
     return qs;
 }
 static double g_attn_ms = 0.0, g_total_ms = 0.0, g_qkv_ms = 0.0, g_ffn_ms = 0.0;
+static double g_ovwait_ms = 0.0;
 static double g_fb[8] = {0};       // FFN block phase split, worker 0
 static double g_qb[8] = {0};       // qkv block phase split, worker 0
 
@@ -215,6 +224,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_X100")) g_x100 = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_CAPMB")) g_x100_capmb = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_QKV")) g_x100_qkv = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_OVERLAP")) g_overlap = atoi(e) ? 1 : 0;
     const int npad = (n + 63) & ~63;
     if (npad > maxT) return -2;
     m16_init_consts();
@@ -622,20 +632,61 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         struct timespec ta0, ta1;
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc;
+        int x100_prestarted = 0;   // wave 127: X100 FFN job started during attention
         if (g_oa16) tl_prefill_attn_set_a16(g_oa16_buf, n);
         if (x100x > 0) tl_prefill_attn_set_owrite(16 * (nblk - x100x));
-        if (attn_qbs > 1 && st2)
-            arc = tl_prefill_attn_smt2_qs_bs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
-                                             (long)NH * HD, (long)HD, attn_qs, attn_qbs);
-        else if (attn_qs > 1 && st2)
-            arc = tl_prefill_attn_smt2_qs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
-                                          (long)NH * HD, (long)HD, attn_qs);
-        else if (attn_qs > 1)
-            arc = tl_prefill_attn_smt_qs(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
-                                         (long)NH * HD, (long)HD, attn_qs);
-        else
-            arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
-                                      (long)NH * HD, (long)HD);
+        int handled = 0;
+        if (g_overlap && x100x > 0 && x100ffn::ready() && blk && !col2 && tail_mode == 0 && st2 &&
+            (attn_qbs > 1 || attn_qs > 1)) {
+            const int qb_first = (16 * (nblk - x100x)) / 64;
+            const int nqb_att = npad / 64;
+            const int want = (NH / (NH / NKV)) * attn_qs;
+            if (qb_first < nqb_att) {
+                tl_prefill_attn_prog_reset();
+                const int lrc = tl_prefill_attn_smt2_qs_bs_async(st, st2, g_qh, g_kh, g_vh, g_pa, npad,
+                                                                 NH, NH / NKV, (long)NH * HD, (long)HD,
+                                                                 attn_qs, attn_qbs);
+                if (lrc == 0) {
+                    const double t_ov0 = now_ms();
+                    int all_done = 0;
+                    for (;;) {
+                        all_done = 1;
+                        for (int qb = qb_first; qb < nqb_att; qb++) {
+                            if (tl_prefill_attn_prog_count(qb) < want) { all_done = 0; break; }
+                        }
+                        if (all_done || now_ms() - t_ov0 > 20000.0) break;
+                        struct timespec ts_ov;
+                        ts_ov.tv_sec = 0; ts_ov.tv_nsec = 50000;
+                        nanosleep(&ts_ov, nullptr);
+                    }
+                    g_ovwait_ms += now_ms() - t_ov0;
+                    if (all_done) {
+                        x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n);
+                        x100_prestarted = 1;
+                    }
+                    tl_prefill_attn_smt2_hs_join();
+                    tl_prefill_attn_prog_off();
+                    arc = 0;
+                    handled = 1;
+                } else {
+                    tl_prefill_attn_prog_off();
+                }
+            }
+        }
+        if (!handled) {
+            if (attn_qbs > 1 && st2)
+                arc = tl_prefill_attn_smt2_qs_bs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+                                                 (long)NH * HD, (long)HD, attn_qs, attn_qbs);
+            else if (attn_qs > 1 && st2)
+                arc = tl_prefill_attn_smt2_qs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+                                              (long)NH * HD, (long)HD, attn_qs);
+            else if (attn_qs > 1)
+                arc = tl_prefill_attn_smt_qs(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+                                             (long)NH * HD, (long)HD, attn_qs);
+            else
+                arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, NH, NH / NKV,
+                                          (long)NH * HD, (long)HD);
+        }
         tl_prefill_attn_set_a16(nullptr, 0);
         if (x100x > 0) tl_prefill_attn_set_owrite(-1);
         if (arc != 0) {
@@ -862,7 +913,8 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         int x100_lim = 0;
         if (x100x > 0 && x100ffn::ready()) {
             x100_lim = nblk - x100x;
-            x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n);
+            if (!x100_prestarted)
+                x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n);
         } else if (x100x > 0) {
             x100x = 0;
         }
@@ -975,6 +1027,7 @@ extern "C" void ds1b_prefill_get_qkv_split(double * out) {
     for (int i = 0; i < 8; ++i) out[i] = dsp::g_qb[i];
 }
 
+extern "C" double ds1b_prefill_get_ovwait() { return dsp::g_ovwait_ms; }
 extern "C" void ds1b_prefill_set_x100(int v) { dsp::g_x100 = v; dsp::g_x100_denied = 0; }
 extern "C" int ds1b_prefill_get_x100_cfg() { return dsp::g_x100; }
 extern "C" void ds1b_prefill_get_x100(double * out) {
