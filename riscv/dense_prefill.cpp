@@ -170,6 +170,7 @@ static int g_silu80 = 1;            // wave 80: fused row-major silu+quant+vpack
 static int g_ffnfuse = 1;            // wave 82: fused gate+up GEMM -> silu -> A16 pack in TCM (block mode, bitwise)
 static int g_x100 = -1;              // wave 99: X100 host helper blocks per layer (-1 auto, 0 off, >0 force)
 static int g_x100_qkv = 1;           // wave 99: X100 qkv GEMM offload for the same blocks (qk-norm models)
+static int g_x100_qkvo = 1;          // wave 123: q/k/v-only offload when the FFN stays on the A100
 static int g_x100_a8 = 1;            // wave 114: attention epilogue writes the X100 o_proj A8 blocks (0 disables)
 static int g_x100_capmb = 4600;      // wave 99: int8 weight blob cap in MB (0 = unlimited)
 static int g_x100_denied = 0;        // one-shot stderr guard for cap / build refusal
@@ -394,6 +395,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     if (const char * e = getenv("TL_PREFILL_FFNFUSE")) g_ffnfuse = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_X100")) g_x100 = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_QKV")) g_x100_qkv = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_X100_QKVO")) g_x100_qkvo = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_X100_A8")) g_x100_a8 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_X100_CAPMB")) g_x100_capmb = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_PB")) x100ffn::set_panel_budget((size_t)atoll(e));
@@ -749,13 +751,13 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
             if (x100x > 24) x100x = 24;
         }
         int qkvx = 0;
+        const size_t est_full = x100ffn::int8_bytes(hid, nh, nkv, ff, nl);
+        const size_t cap = (size_t)g_x100_capmb * 1024 * 1024;
         if (x100x > 0) {
-            const size_t est = x100ffn::int8_bytes(hid, nh, nkv, ff, nl);
-            const size_t cap = (size_t)g_x100_capmb * 1024 * 1024;
-            if (cap && est > cap) {
+            if (cap && est_full > cap) {
                 if (!g_x100_denied)
                     fprintf(stderr, "dense_prefill: x100 int8 weights %.0f MB over cap %d MB, A100 only\n",
-                            (double)est / 1048576.0, g_x100_capmb);
+                            (double)est_full / 1048576.0, g_x100_capmb);
                 g_x100_denied = 1;
                 x100x = 0;
             } else if (!x100ffn::ready() &&
@@ -773,8 +775,14 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         // the A100 qkv kernel and the attention launch waits for it, so its
         // wall cost is max(A100 qkv(nblk - xq), X100 qkv job(xq)).  Forced
         // block counts (g_x100 > 0) keep qkv at the same x.
-        if (x100x > 0 && blk && !col2 && (qknorm || bias) && g_qf16 && g_hfuse &&
-            a.KC16 && a.VC16 && g_x100_qkv) {
+        // wave 123: qkv offload no longer requires FFN x100x > 0.  With the
+        // FFN on the A100 it builds only the q/k/v int8 blob, gated by the
+        // same full-blob cap so cap-denied models (qwen8, 7.06 GB) stay
+        // A100-only until the int8 precision decision.
+        if (blk && !col2 && (qknorm || bias) && g_qf16 && g_hfuse &&
+            a.KC16 && a.VC16 && g_x100_qkv && st2 && g_x100 != 0 &&
+            x100_align_ok && !g_x100_denied &&
+            (x100x > 0 || (g_x100_qkvo && !(cap && est_full > cap)))) {
             const char * qkx = getenv("TL_PREFILL_X100_QKVX");
             const int qkforce = (qkx && atoi(qkx) > 0) ? atoi(qkx) : 0;
             if (qkforce > 0) {
@@ -855,6 +863,22 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 if (new_qkvx == old_qkvx) qkvx = new_qkvx;
                 else if (qd >= (new_qkvx > old_qkvx ? 0.25 : 0.08)) qkvx = new_qkvx;
                 else qkvx = old_qkvx;
+            }
+        }
+        if (x100x == 0 && qkvx > 0) {
+            const size_t estq = x100ffn::int8_bytes_qkv(hid, nh, nkv, nl);
+            if (cap && estq > cap) {
+                if (!g_x100_denied)
+                    fprintf(stderr, "dense_prefill: x100 qkv int8 weights %.0f MB over cap %d MB, A100 only\n",
+                            (double)estq / 1048576.0, g_x100_capmb);
+                g_x100_denied = 1;
+                qkvx = 0;
+            } else if (!x100ffn::qkv_ready() &&
+                       x100ffn::build_weights_qkv(a.wq, a.wk, a.wv, hid, nh, nkv, ff, nl) != 0) {
+                if (!g_x100_denied)
+                    fprintf(stderr, "dense_prefill: x100 qkv weight build failed, A100 only\n");
+                g_x100_denied = 1;
+                qkvx = 0;
             }
         }
         const int qlim = qkvx > 0 ? nblk - qkvx : 0;

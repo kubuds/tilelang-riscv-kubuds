@@ -981,6 +981,7 @@ static float * g_S = nullptr;   // wave 105: per-thread row scratch for the fuse
 static double g_build_ms = 0.0, g_busy_ms = 0.0;
 static long g_blocks = 0;
 static int g_ready = 0;
+static int g_qready = 0;   // wave 123: q/k/v-only blob (ready() still means all 7)
 static int g_sig[5] = {0};
 static const void * g_wq0 = nullptr;
 
@@ -995,19 +996,27 @@ static size_t int8_bytes(int hid, int nh, int nkv, int ff, int nl) {
     return ((per * (size_t)nl) / 2048) * 2080 + 4096;   // BK=256 tile: 2080 B per 2048 weights
 }
 
+// wave 123: q/k/v-only blob size (bytes) for the FFN-off qkv-only path.
+static size_t int8_bytes_qkv(int hid, int nh, int nkv, int nl) {
+    const size_t qw = (size_t)nh * D_HD, kw = (size_t)nkv * D_HD;
+    const size_t per = qw * hid + 2 * kw * hid;
+    return ((per * (size_t)nl) / 2048) * 2080 + 4096;
+}
+
 static int build_weights(const void * const * wq, const void * const * wk, const void * const * wv,
                          const void * const * wo, const void * const * wg,
                          const void * const * wu, const void * const * wd,
-                         int hid, int nh, int nkv, int ff, int nl) {
+                         int hid, int nh, int nkv, int ff, int nl, int qkv_only = 0) {
     const int sig[5] = {hid, nh, nkv, ff, nl};
-    if (g_ready) {
+    if (g_ready || g_qready) {
         bool same = (wq[0] == g_wq0);
         for (int i = 0; i < 5; ++i) if (sig[i] != g_sig[i]) same = false;
-        if (same) return 0;
+        if (same && (g_ready || (qkv_only && g_qready))) return 0;
         free(g_wb); free(g_A8); free(g_Y0); free(g_Y1); free(g_S); free(g_YH0); free(g_YH1);
         g_wb = nullptr; g_A8 = nullptr; g_Y0 = nullptr; g_Y1 = nullptr; g_S = nullptr;
         g_YH0 = nullptr; g_YH1 = nullptr;
         g_ready = 0;
+        g_qready = 0;
     }
     if (hid <= 0 || nl <= 0 || nl > XNLMAX || hid > XHIDMAX) return -1;
     x100_set_dims(hid, nh, nkv, ff, nl);
@@ -1016,18 +1025,21 @@ static int build_weights(const void * const * wq, const void * const * wk, const
     for (int m = 0; m < 7; ++m)
         if ((mn[m] & 7) || (mk[m] % BK) || (mn[m] % 32) || (mk[m] % 32)) return -1;
     const double t0 = now_ms();
+    const int nm = qkv_only ? 3 : 7;
     size_t moff[7], per_layer = 0;
     for (int m = 0; m < 7; ++m) {
         moff[m] = per_layer;
-        per_layer += (size_t)(mn[m] / 8) * (mk[m] / BK) * BLK_BYTES;
+        if (m < nm) per_layer += (size_t)(mn[m] / 8) * (mk[m] / BK) * BLK_BYTES;
     }
     g_wb = (int8_t *)aligned_alloc(64, per_layer * nl);
     if (!g_wb) return -1;
 #pragma omp parallel for schedule(static)
     for (int l = 0; l < nl; ++l) {
-        const void * p[7] = {wq[l], wk[l], wv[l], wo[l], wg[l], wu[l], wd[l]};
+        const void * p[7] = {wq[l], wk[l], wv[l], nullptr, nullptr, nullptr, nullptr};
+        if (!qkv_only) { p[3] = wo[l]; p[4] = wg[l]; p[5] = wu[l]; p[6] = wd[l]; }
         int8_t * base = g_wb + (size_t)l * per_layer;
         for (int m = 0; m < 7; ++m) {
+            if (m >= nm) { g_W[l][m] = nullptr; continue; }
             g_W[l][m] = base + moff[m];
             if (bldv_on()) build_B8_q4_v(p[m], mn[m], mk[m], base + moff[m]);
             else build_B8_q4(p[m], mn[m], mk[m], base + moff[m]);
@@ -1044,11 +1056,20 @@ static int build_weights(const void * const * wq, const void * const * wk, const
     for (int i = 0; i < 5; ++i) g_sig[i] = sig[i];
     g_wq0 = wq[0];
     g_build_ms = now_ms() - t0;
-    g_ready = 1;
+    g_qready = 1;
+    if (!qkv_only) g_ready = 1;
     return 0;
 }
 
+// wave 123: q/k/v-only blob for the small-N qkv offload when the FFN stays on
+// the A100 (o_proj + gate/up/down are not built).
+static int build_weights_qkv(const void * const * wq, const void * const * wk, const void * const * wv,
+                             int hid, int nh, int nkv, int ff, int nl) {
+    return build_weights(wq, wk, wv, nullptr, nullptr, nullptr, nullptr, hid, nh, nkv, ff, nl, 1);
+}
+
 static inline int ready() { return g_ready; }
+static inline int qkv_ready() { return g_qready; }
 static inline double build_ms() { return g_build_ms; }
 static inline double busy_ms() { return g_busy_ms; }
 static inline long blocks() { return g_blocks; }
@@ -1612,7 +1633,7 @@ static void start_qkv(int layer, const float * xb, const float * an, int b0, int
                       _Float16 * pkh = nullptr, _Float16 * pvh = nullptr,
                       int bias = 0, const float * bq = nullptr, const float * bk = nullptr,
                       const float * bv = nullptr) {
-    if (!g_ready) return;
+    if (!g_qready) return;
     if (nblk - b0 > XMAX) return;
     pthread_mutex_lock(&g_mu);
     g_job = Job{1, layer, xb, an, nullptr, b0, nblk, n,
@@ -1626,7 +1647,7 @@ static void start_qkv(int layer, const float * xb, const float * an, int b0, int
 }
 
 static void wait() {
-    if (!g_ready) return;
+    if (!g_qready) return;
     pthread_mutex_lock(&g_mu);
     while (g_done < NW) pthread_cond_wait(&g_done_cv, &g_mu);
     const int done_blocks = g_job.nblk - g_job.b0;
