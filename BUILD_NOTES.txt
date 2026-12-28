@@ -5563,3 +5563,61 @@ variant is the only lever left for the near-tie flips.
        optimistic in the qkv-only regime (3 changed bins ended neutral); a
        tail-cost refit needs to preserve the w122 x100x>0 anchors; (d) qwen8
        int8 knob / DS-7B blob / N=1088..1216 single-head fallback unchanged.
+
+154. wave 124 (2026-12-28): dense X100 FFN selector refit after wave 116/121
+     job changes (riscv/dense_prefill.cpp); 6 nblk bins change picks.
+     - Background: the dense auto selector still used the wave-108 X100 FFN
+       job cost (XF = Mff*1.016/14.8 - 0.80, class rates 0.05252/0.05668/
+       0.06284 ms/M).  Since then wave 116 wrote the X100 A8 blocks straight
+       from the attention epilogue (stage A aquant skipped) and wave 121
+       fused the residual adds into the o_proj/down GEMM stores (stage H
+       retired).
+     - Data (K3 clean window, warm get_x100 busy/layer N=1024 x=1..8 linear
+       fits, independent processes): Qwen3-1.7B 2.00+2.197x, Qwen2.5-3B
+       3.00+3.600x, Qwen3-4B 5.02+4.662x, Llama-3.2-3B 4.61+5.335x ms; per-
+       block rates 0.05237/0.05011/0.05472/0.06282 ms/M.  The old formula
+       overcharged Qwen2.5-3B by 2.5 ms/layer at x=8 and Qwen3-4B by 1.4;
+       Qwen3-1.7B and Llama matched their old constants.
+     - Change: dense_prefill computes the refitted FFN model beside the old
+       one and re-picks only when the new model's predicted gain over the
+       wave-108 pick is >= 0.25 ms/layer when raising x (>= 0.08 otherwise),
+       so old selections stay anchors.  Realized picks: qwen25 n11 (xf 0->3),
+       n21 (0->5), n31 (0->7), n42 (2->10), n52 (4->12); qwen4 n51 (3->11);
+       qwen17 and llama unchanged.
+     - Measured (K3 warm, independent processes, 4 arms interleaved o1 n1 n2
+       o2 via w124_safe.sh, reps 3, load 3.8-8.5; min of arm mins):
+       qwen25 N=176 608.1 -> 486.1 ms (-20.1 pct; pair range -18.4..-21.5),
+       N=336 932.2 -> 814.9 (-12.6 pct; -10.7..-13.1), N=496 1241.6 -> 1143.5
+       (-7.9 pct; -4.4..-7.9), N=672 1595.9 -> 1559.0 (-2.3 pct; reps 5
+       recheck 1601.1 -> 1563.5, -2.3), N=832 1948.5 -> 1908.1 (-2.1 pct;
+       reps 5 recheck 1947.1 -> 1874.3, -3.7); qwen4 N=816 2619.1 -> 2498.8
+       (-4.6 pct; -3.4..-4.7).  ffn phase: qwen25 N=176 15.4 -> 12.8, N=336
+       23.1 -> 21.0, N=496 30.8 -> 29.2 ms/layer; qwen4 N=816 58.9 -> 55.4.
+     - Correctness (installed w123 lib vs w124, logits npy + greedy 16 ids):
+       changed picks int8-class, ids 16/16 everywhere: qwen25 en_mixed
+       N=176/336/496/672/832 maxdiff 0.58/0.45/0.45/0.37/0.43 (rel 1.3-2.1e-2),
+       zh_mix N=176/336/832 0.46/0.55/0.44; qwen4 N=816 en 0.46 rel 1.5e-2,
+       zh 0.54 rel 1.4e-2; unchanged picks qwen17 N=1024 and llama N=1024
+       bitwise 0.0 (maxdiff 0.0, ids same).
+     - Regression (TL_PRELOAD=1 via tlrun, 16:59:19-17:05:13): cpu 9 files 88
+       passed, llvm 5 files 18 passed.
+     - Install: libdense.so <- w124 cce7a28bb9bffe47e47bcf8c2ea25307 (backup
+       .pre-w124.so = w123 9b1fb27785b2355668ea07c6e6fc5f55); libime2bridge.so
+       (w123 04411180f6613459df3ac6b9b37ce594) and libds7b.so (w123
+       9c534780ee1427918d0faa248f6db83c) untouched.  Smoke (installed):
+       qwen25 N=176 pick 3/1, 493.3 ms, ids 11 2548 279 11773; qwen17 N=445
+       pick 4/4, 536.3 ms, ids0 19.
+     - Note: FlagGems wave 286 held the board 14:49-16:42:47 (probes, battery,
+       copy family 1078 passed, spacemit 2294 passed); all A/B and corr runs
+       after 16:42:47.  Earlier arm attempts at 16:15-16:18 collided with
+       src_ab and produced corrupted ids0 (7995 vs 304); the w124_safe.sh
+       quiet-window watcher aborted/retried on overlap.  Harness
+       /work/mahiru/tl-campaign/work/w124/.
+     - Next: (a) attention 3.14 ms/layer at N<=1024 is still the largest
+       non-GEMM dense bucket (qwen06 94 ms, DS-7B 160 ms); (b) qkv tail1/
+       tail4 cost constants are ~0.25-0.35 ms/layer optimistic in the
+       qkv-only regime (wave 123 left 3 bins neutral); (c) high-x FFN job
+       (x=10/12) measured ~1-2 ms/layer above the N=1024 linear fit in the
+       N=672/832 auto runs (still won 2-4 pct; the refit gate keeps them);
+       (d) qwen8 int8 knob / DS-7B blob / N=1088..1216 single-head fallback
+       unchanged.

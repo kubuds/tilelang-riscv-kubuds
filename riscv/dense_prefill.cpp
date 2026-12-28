@@ -717,24 +717,9 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 const double base_f = acost((int)nblk, A, tf);
                 const double base_q = acost((int)nblk, Aq, tq);
                 const double base = base_f + (qkv_ok ? base_q : 0.0);
-                double best = 1e30;
-                int bx = 0;
-                // wave 104 capped the search at x=11 because the fp32 Y
-                // staging grows linearly with x and pushed past the 4 MB L2
-                // for FF >= 8192 (x=12 at qwen25 N=1216 was +0.25 pct).
-                // wave 106 f16 gate/up staging halves that footprint, and the
-                // x=12 arm now wins: qwen25 N=1216 -9.6 pct (3307 -> 2989 ms),
-                // qwen17 N=1088 -6.5 pct (1416 -> 1325 ms), llama N=1344
-                // -9.6 pct (3844 -> 3475 ms), greedy ids identical on all
-                // three (x 4 -> 12 removes one A100 wave for nblk = 4 mod 8).
-                for (int x = 1; x < nblk && x <= 12; ++x) {
-                    // wave 102: dense auto only takes whole-wave x values (no
-                    // tail-mode reliance): qwen4 x=4 at N=512 and x=6 at N=768
-                    // measured 8 and 5 pct SLOWER, qwen25 x=6 at N=1024 1.6 pct
-                    // slower (the tail model undercosted the dense tail path).
-                    if ((((int)nblk - x) & 7) != 0) continue;
+                auto xcost = [&](int x, double xf0, double xpc0) {
                     const int nr = (int)nblk - x;
-                    const double jf = XF + (double)x * XPc + (double)(x - 1) * XPt;
+                    const double jf = xf0 + (double)x * xpc0 + (double)(x - 1) * XPt;
                     const double jq = XQF + (double)x * XQPc + (double)(x - 1) * XQPt;
                     // wave 108: overlap refit (A100 waves slow by cont * job
                     // while the X100 job runs, measured x8 vs x0 phases with the
@@ -742,10 +727,66 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                     const double wf = std::max(acost(nr, A, tf) + 0.130 * jf, jf) + 0.0131 * x;
                     const double wq = qkv_ok
                         ? std::max(acost(nr, Aq, tq) + 0.100 * jq, jq) : 0.0;
-                    const double w = wf + wq;
-                    if (w < best - 1e-9) { best = w; bx = x; }
+                    return wf + wq;
+                };
+                auto xpick = [&](double xf0, double xpc0, double * bestp) {
+                    double best_ = 1e30;
+                    int bx_ = 0;
+                    // wave 104 capped the search at x=11 because the fp32 Y
+                    // staging grows linearly with x and pushed past the 4 MB L2
+                    // for FF >= 8192 (x=12 at qwen25 N=1216 was +0.25 pct).
+                    // wave 106 f16 gate/up staging halves that footprint, and the
+                    // x=12 arm now wins: qwen25 N=1216 -9.6 pct (3307 -> 2989 ms),
+                    // qwen17 N=1088 -6.5 pct (1416 -> 1325 ms), llama N=1344
+                    // -9.6 pct (3844 -> 3475 ms), greedy ids identical on all
+                    // three (x 4 -> 12 removes one A100 wave for nblk = 4 mod 8).
+                    for (int x = 1; x < nblk && x <= 12; ++x) {
+                        // wave 102: dense auto only takes whole-wave x values (no
+                        // tail-mode reliance): qwen4 x=4 at N=512 and x=6 at N=768
+                        // measured 8 and 5 pct SLOWER, qwen25 x=6 at N=1024 1.6 pct
+                        // slower (the tail model undercosted the dense tail path).
+                        if ((((int)nblk - x) & 7) != 0) continue;
+                        const double w = xcost(x, xf0, xpc0);
+                        if (w < best_ - 1e-9) { best_ = w; bx_ = x; }
+                    }
+                    if (bestp) *bestp = best_;
+                    return bx_;
+                };
+                double best = 1e30;
+                const int bx_cand = xpick(XF, XPc, &best);
+                const int bx_old = (best < base - 0.80) ? bx_cand : 0;
+                int bx_new = bx_old;
+                // wave 124: X100 FFN job cost refit.  Clean-window K3 N=1024
+                // warm get_x100 busy/layer x=1..8 linear fits (independent
+                // processes, tlrun) after wave 116 (A8 epilogue skips stage A)
+                // and wave 121 (residual fused into o_proj/down stores):
+                //   Qwen3-1.7B   hid 2048 ff  6144: 2.00 + 2.197x ms
+                //   Qwen2.5-3B   hid 2048 ff 11008: 3.00 + 3.600x ms
+                //   Qwen3-4B     hid 2560 ff  9728: 5.02 + 4.662x ms
+                //   Llama-3.2-3B hid 3072 ff  8192: 4.61 + 5.335x ms
+                // Per-block rates 0.05237 / 0.05011 / 0.05472 / 0.06282 ms/M.
+                // The wave-108 formula overcharged Qwen2.5-3B by 2.5 ms/layer
+                // at x=8 (XF 4.13 vs 3.00, rate 3.77 vs 3.60) and Qwen3-4B by
+                // 1.4; Qwen3-1.7B and Llama matched their old constants.  The
+                // new model only re-picks when its predicted gain over the
+                // wave-108 pick is >= 0.25 ms/layer when it raises x (>= 0.08
+                // otherwise), so existing selections remain anchors.
+                double XFn = XF, XPcn = XPc;
+                if (hid <= 2048 && ff >= 10240) { XFn = 3.00; XPcn = 0.05011 * Mff; }
+                else if (hid <= 2048) { XFn = 2.00; XPcn = 0.05237 * Mff; }
+                else if (hid <= 2560) { XFn = 5.02; XPcn = 0.05472 * Mff; }
+                else { XFn = 4.61; XPcn = 0.06282 * Mff; }
+                if (XFn != XF || XPcn != XPc) {
+                    double best_n = 1e30;
+                    const int bx_n = xpick(XFn, XPcn, &best_n);
+                    const int newpick = (best_n < base - 0.80) ? bx_n : 0;
+                    if (newpick != bx_old) {
+                        const double wo = (bx_old == 0) ? base : xcost(bx_old, XFn, XPcn);
+                        const double wn = (newpick == 0) ? base : best_n;
+                        if (wo - wn >= (newpick > bx_old ? 0.25 : 0.08)) bx_new = newpick;
+                    }
                 }
-                if (best < base - 0.80) x100x = bx;
+                if (bx_new > 0) x100x = bx_new;
             }
             if (x100x < 0) x100x = 0;
             if (x100x > 24) x100x = 24;
