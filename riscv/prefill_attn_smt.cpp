@@ -766,6 +766,9 @@ struct WkE {
     // packs it with a 256 B vector load + nibble split + u32 gather.
     int8_t a16q[16 * 64] __attribute__((aligned(64)));
     int tcmv;   // wave 125: V pack resident in TCM (N <= 512), no copy_v16k
+    // wave 126: partial V residency in spare TCM for every layout.
+    // vtcs is the 16 KB staging block (vtcm may point into vtres).
+    f16 *vtcs; f16 *vtres; int vtres_n;
 };
 static WkE g_wkE[8];
 static f16 *g_kbuf[8], *g_vbuf[8];
@@ -1044,6 +1047,10 @@ const int nqb = N / BM64E;
                 // (qblock, kb) pair (byte-identical reads, no extra pointer
                 // kept live across the softmax loop).
                 w.vtcm = w.vt + (size_t)kb * 8 * 16 * 64;
+            } else if (w.vtres && kb < w.vtres_n) {
+                // wave 126: kb is one of the V blocks resident in spare TCM
+                // (filled once after pack_v_e); point vtcm at it in place.
+                w.vtcm = w.vtres + (size_t)kb * 8 * 16 * 64;
             } else {
                 // wave 76: 16 KB V-block copy as a 4-group m8 loop (4 KB per
                 // iteration, groups v0/v8/v16/v24).  GCC unrolled the wave-38
@@ -1051,8 +1058,10 @@ const int nqb = N / BM64E;
                 // plus ~370 instructions of address arithmetic; four
                 // independent load groups overlap the load latency and the
                 // pointer walk costs two addi per 4 KB.  Same bytes.
+                // wave 126: restore the staging base after a resident kb.
                 copy_v16k((const uint8_t *)(w.vt + (size_t)kb * 8 * 16 * 64),
-                          (uint8_t *)w.vtcm);
+                          (uint8_t *)w.vtcs);
+                w.vtcm = w.vtcs;
             }
             const int diag = (kb * BN == q0);
             for (int g = 0; g < BM64E / 32; g++) {
@@ -1496,6 +1505,7 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
             char *base = (char *)sb.data;
             const int ok = sb.size >= 96 * 1024;
             w.vt = g_vbuf[slot];
+            w.vtcs = nullptr; w.vtres = nullptr; w.vtres_n = 0;
             const size_t kvbytes = (size_t)(a.N / 8) * 16 * 64 * 2;
             const size_t kneed = (size_t)77824 + kvbytes;
             // wave 65: shared-pair layout (ot2 65536, qp2 32768, s 8192, pt 4096,
@@ -1520,6 +1530,7 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                 w.kbmaj = 0;
                 w.kblk = nullptr;
                 w.tcmv = 1;
+                w.vtcs = w.vtcm;
             } else if (ok && sb.size >= kpair) {
                 w.ot = (float *)base;
                 w.ot2 = (float *)(base + 32768);
@@ -1532,6 +1543,17 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                 w.kbmaj = 0;
                 w.kblk = nullptr;
                 w.tcmv = 0;
+                w.vtcs = w.vtcm;
+                {
+                    // wave 126: spare TCM after kp holds the first V blocks
+                    const size_t vstart = kpair;
+                    const int m = (int)((sb.size - vstart) / 16384);
+                    const int nkb_max = a.N / 64;
+                    if (m > 0) {
+                        w.vtres = (f16 *)(base + vstart);
+                        w.vtres_n = m < nkb_max ? m : nkb_max;
+                    }
+                }
             } else {
                 w.ot2 = nullptr;
                 w.qp2 = nullptr;
@@ -1544,6 +1566,18 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                 w.kbmaj = (ok && !(sb.size >= kneed)) ? 1 : 0;
                 w.kblk = (w.kbmaj) ? (f16 *)(base + 77824) : nullptr;
                 w.tcmv = 0;
+                w.vtcs = w.vtcm;
+                if (ok) {
+                    // wave 126: kbmaj: 94208 after the 16 KB kblk slot;
+                    // kp resident: right after the K pack at kneed.
+                    const size_t vstart = w.kbmaj ? (size_t)94208 : kneed;
+                    const int m = (int)((sb.size - vstart) / 16384);
+                    const int nkb_max = a.N / 64;
+                    if (m > 0) {
+                        w.vtres = (f16 *)(base + vstart);
+                        w.vtres_n = m < nkb_max ? m : nkb_max;
+                    }
+                }
             }
             const int nkvh = a.NH / a.nkvg;
             const int qs = a.qs > 0 ? a.qs : 1;
@@ -1577,6 +1611,15 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                 if (kh != last_kh) {
                     pack_k_e(a.K, a.N, a.khs, kh, w.kp, w.kbmaj);
                     pack_v_e(a.V, a.N, a.vhs, kh, w.vt);
+                    if (w.vtres) {
+                        // wave 126: move the first vtres_n V blocks into
+                        // spare TCM once per task; same bytes as the
+                        // per-(qblock, kb) copies they replace.
+                        const int m = w.vtres_n;
+                        for (int kb = 0; kb < m; kb++)
+                            copy_v16k((const uint8_t *)(w.vt + (size_t)kb * 8 * 16 * 64),
+                                      (uint8_t *)(w.vtres + (size_t)kb * 8 * 16 * 64));
+                    }
                     last_kh = kh;
                 }
                 const int hbase = kh * a.nkvg;

@@ -5692,3 +5692,75 @@ variant is the only lever left for the near-tie flips.
        constants still ~0.25-0.35 ms/layer optimistic in the qkv-only regime;
        (d) qwen8 int8 knob / DS-7B blob / N=1088..1216 single-head fallback
        unchanged.
+
+156. wave 126 (2026-12-28): prefill attention keeps the first V blocks in spare
+     TCM in every layout (pair 513..1024, single-head 1088..1216, kbmaj 1280+;
+     bitwise; kernel -12..-14.8 pct at N=1280..2048, qwen06 TTFT -4.7..-6.6 pct
+     at N=1280..2048).
+     - Background: wave 125 next (b), only npad <= 512 kept the packed V in
+       TCM.  The pair layout (513..1024) still had spare TCM after kp
+       (393216 - 126976 - kvbytes): 118784 B at N=576 down to 4096 B at 1024,
+       i.e. floor(spare/16384) whole 16 KB V blocks.  The single-head fallback
+       is much emptier: kbmaj (N >= 1280) uses only 94208 B (ot/qp/s/pt/vtcm +
+       16 KB kblk) leaving 299008 B = 18 V blocks, and the kp-resident fallback
+       (1088..1216) has 20480..36864 B after kneed.
+     - Change (riscv/prefill_attn_smt.cpp): WkE gains vtcs (staging base) and
+       vtres/vtres_n at the END of the struct (hot offsets unchanged).  Each
+       layout computes m = floor((sb.size - vstart)/16384) capped at N/64 V
+       blocks: pair vstart=kpair, kbmaj vstart=94208, kp-resident fallback
+       vstart=kneed.  After pack_v_e the task copies those first m blocks from
+       the heap V pack into TCM once (copy_v16k).  In attn_pair_e the kb loop
+       points w.vtcm at vtres+kb*8192 for kb < vtres_n (no per-(qblock,kb)
+       copy) and copies non-resident blocks into vtcs (restoring w.vtcm=vtcs).
+       Read bytes are identical -> O/A16 dumps bitwise equal to w125 for
+       NH/NKV 16/8, 32/8, 28/4, 12/2, 24/8 at N=64..2048.
+     - Kernel probe (tm_main/tm_main2, 2 streams, a16=1, 3-8 pairs, load
+       2.5-2.6): N=512 unchanged 0.943; 576 1.238->1.214 (-2 pct); 640
+       1.469->1.429 (-2.7); 704 1.708->1.666 (-2.5); 768 1.967->1.915
+       (-2.6); 832 2.238->2.191 (-2.1); 896 2.543->2.493 (-2.0); 960
+       2.859->2.805 (-1.9); 1024 unchanged (3.161 vs 3.161, 25 reps);
+       1088 3.637->3.543 (-2.6); 1152 4.032->3.956 (-1.9); 1216 unchanged;
+       1280 5.652->4.853 (-14.1); 1408 6.777->5.777 (-14.8); 1536
+       7.874->6.744 (-14.4); 2048 13.348->11.668 (-12.6).
+     - Engine A/B (K3 warm, independent processes, 4 arms o1 n1 n2 o2 via
+       tlrun, load 2.6-10): qwen06 en_mixed TTFT/attn ms: N=576 259.5->256.2
+       (attn -2.3 pct); 640 276.2->274.3; 768 340.0->339.8; 1024 442.6->441.6
+       (attn 93.8 vs 93.6 unchanged); 1280 628.6->599.0 (-4.70 pct, attn
+       171.8->144.2 -16.0 pct); 1408 711.0->669.2 (-5.87 pct, attn
+       205.9->169.5 -17.7 pct); 1536 766.5->728.6 (-4.94 pct, attn
+       238.2->200.7 -15.8 pct); 2048 1150.4->1074.5 (-6.60 pct, attn
+       411.8->341.8 -17.0 pct).  Dense qwen17 (bridge is what provides
+       tl_prefill_attn_smt2 due to RTLD_GLOBAL interposition; libdense rebuilt
+       too): N=1280 attn 6.0->5.0 ms/layer (-17 pct), 1408 7.2-7.3->6.0,
+       1536 8.4-8.5->7.0-7.1; N=1024 3.3 unchanged; total within ffn noise.
+       DS-1.5B: N=1280 1419-1428->1376-1384 ms (attn 126.1->106.2, -15.8 pct),
+       1536 1745->1706-1724 (attn 176.6->146.7 -16.7 pct), 2048 2455-2472->
+       2407-2424 (attn 301.8->251.0), 1024 attn 70.1 unchanged.  DS-7B:
+       N=1280 attn 286.9->237.0 (-17.4 pct), 1536 403.7->334.2 (-17.2 pct),
+       1024 152.9 unchanged; total ffn noise (ds7b arms at different load).
+     - Correctness (old vs new installed libs, logits npy + greedy 16 ids):
+       ALL bitwise maxdiff 0.0 and ids 16/16 same: qwen06 EN 576..2048
+       (13 lengths; 2048 logits bitwise, ids skipped since MAXT=2048),
+       ds1b 1280/1536, qwen17 1280/1408/1536, llama 1280, ds7b
+       1024/1280/1536.  Kernel O/A16 dumps bitwise at N=64..2048 for five
+       NH/NKV shapes.  Engine attn unit rel 1.772e-4 (512) / 1.813e-4 (1024)
+       / 1.779e-4 (1536), TCM 393216.
+     - Regression (TL_PRELOAD=1 via tlrun, 23:24:02-23:27:50): cpu 9 files 88
+       passed, llvm 5 files 18 passed.
+     - Install: libime2bridge.so <- w126 c0e4dc62cb629dc2752aee3fbc6c7921
+       (backup .pre-w126.so = w125 e002d4b421837fd86b0deec2fd759582);
+       libdense.so <- w126 fb1c15f463f38ac88caebfa0e3cef0a4 (backup = w125
+       e0a810c4345cbd65c5e53dc8ba1fbe35); libds7b.so <- w126
+       f0afe6a14e34a46a93129ec215c01468 (backup = w125
+       f5d62404c03107c57448589138a9cf46).  Smoke (installed): qwen06 N=1024
+       440.8 ms attn 93.6, N=1536 735.5 ms attn 200.6; ds1b N=128 157.6 ms
+       attn 4.4, N=1536 1816.3 ms attn 148.9; dense qwen17 N=445 530.7 ms
+       pick 4/4, N=1408 1807.1 ms attn 6.0; ds7b N=128 710.3 ms.
+     - Note for future A/Bs: libdense.so's attention call resolves to the
+       RTLD_GLOBAL libime2bridge.so (dense_prefill.cpp's tl_prefill_attn_smt2
+       goes through the PLT and is preempted by the bridge loaded first), so a
+       dense attention A/B must vary BRIDGE_LIB as well as --lib.
+     - Next: (a) attention N=1024 3.14 ms/layer stays the wall (m=0: 4096 B
+       spare); (b) N=1088..1216 fallback still single-head and only m=1..2;
+       (c) dense qkv tail1/tail4 cost constants ~0.25-0.35 ms/layer optimistic
+       in the qkv-only regime; (d) qwen8 int8 knob / DS-7B blob unchanged.
