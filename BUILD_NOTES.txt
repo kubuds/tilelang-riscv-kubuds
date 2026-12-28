@@ -5422,3 +5422,74 @@ variant is the only lever left for the near-tie flips.
        remaining X100 job headroom below the A100 6-wave floor is ~0.1-0.2
        ms/layer; (d) qwen8 int8 knob / DS-7B blob / N=1088..1216 single-head
        fallback unchanged.
+
+152. wave 122 (2026-12-28): dense X100 qkv selector refit after wave 119's f16
+     staging (riscv/dense_prefill.cpp); 13 nblk bins change (qwen25 3, llama 10).
+     - Background: the wave-111 dense qkv selector still used the pre-w119 X100
+       qkv job model (first block Mq*1.016/14.8 ms, 0.058*Mq per block, 0.100
+       A100-FFN contention, 0.30 ms/layer gain threshold).  After wave 119 (f16
+       qkv staging + head widen) and wave 120 (P=32 panels) the job is faster;
+       clean-window xq=4/8/12 scans at N=1024 (w122_qkv_scan.py, forced xf=8,
+       independent processes via tlrun) give job busy/layer qwen17
+       2.43/4.18/5.96, qwen4 4.76/8.18/11.64, qwen25 1.69/2.79/3.98, llama
+       5.05/8.87/12.92 ms.  Fits: first-block cost 0.67/1.32/0.545/1.11 ms
+       (qk-norm hid<=2048 / qk-norm hid>=2560 / bias hid<=2048 / bias
+       hid>=3072), per-block rate 0.0526/0.0547/0.0546/0.0626*Mq; A100 wave
+       1.026/1.824/0.645/1.782 ms/layer (old Aq 0.111+0.1095*Mq kept, within
+       2-6 pct), A100 contention 0.06 (fits all four models within 0.05-0.35
+       ms/layer at xq=0/4/8/12/16/20).
+     - Change: the qkv selector computes both the wave-111 pick and the refit
+       pick; it adopts the refit pick only if the refit cost model improves on
+       the old pick by >= 0.08 ms/layer (>= 0.25 when the refit raises x), and
+       uses a 0.20 ms/layer gain threshold (was 0.30) for the refit scan.
+       Forced TL_PREFILL_X100_QKVX / g_x100 paths unchanged.  The FFN selector
+       block above still uses the old qkv cost, so FFN x picks are unchanged.
+     - Realized changes (x100x>0 gate): qwen25 nblk 17/18/26 (xq 0->1/2/2),
+       llama nblk 25/35/42/45/50/52/53/55/60/62 (xq 5->1, 7->3, 8->6, 9->5,
+       10->9, 10->8, 11->9, 11->7, 12->11, 12->10).  qwen17/qwen4 selections
+       unchanged everywhere.  qwen17 nblk 54 (10->12) measured -0.15 ms/layer
+       and is suppressed by the raise-x rule.  Validated small-N flips that
+       stay unreachable while x100x==0 gates qkv offload: qwen17 n13/14/23/
+       24/32, qwen4 n20/24, qwen25 n11/21/22/31/32, llama n24/30/40 (forced
+       xf=8 scans, qkv phase 0.10-0.34 ms/layer better; see next item (a)).
+     - Scans (N=1024 sweeps above plus flip checks): qwen17 nblk 13/14/18/20/
+       23/24/26/31/32/52/54/56/64, qwen4 20/24/52/56/64, qwen25 11/17/18/21/
+       22/26/31/32/44/52/64, llama 20/24/25/30/35/40/42/45/50/52/53/55/60/62/
+       64; 21 of 22 measured flip points positive, qwen17 n54 -0.15.
+     - Measured (K3 warm, independent processes via tlrun, 4 arms per lib
+       interleaved o/n, reps 3, load 2.0-10): qwen25 N=288 667.0/667.8 ->
+       658.6/659.9 ms (min -8.4 / med -8.0, -1.2 pct; qkv 1.69 -> 1.49
+       ms/layer), N=416 976.0/977.7 -> 969.8/970.5 (min -6.1 / med -7.1,
+       -0.7 pct; qkv 2.33 -> 2.12); llama N=560 1346.1/1356.5 -> 1334.8/
+       1336.5 (min -11.2 / med -20.0, -0.8..-1.5 pct; qkv 7.89 -> 7.52),
+       N=848 2065.3/2076.7 -> 2023.7/2026.3 (min -41.6 / med -50.4,
+       -2.0..-2.4 pct; qkv 12.01 -> 10.70), N=960 2377.7/2401.1 -> 2358.1/
+       2374.4 (min -19.6 / med -26.7, -0.8..-1.1 pct; qkv 12.73 -> 12.29).
+       Unchanged-pick arms drift: qwen25 N=1024 +16.7 min / +15.5 med (qkv
+       +0.06), llama N=1024 -9.9 / -14.7 (qkv -0.05), qwen17 N=1024 +1.7 /
+       +4.6 (qkv +0.01, 2 arms).
+     - Correctness (old installed lib vs w122, logits npy + greedy 16 ids):
+       qwen25 N=272/288/416 maxdiff 0.41/0.37/0.39 rel 1.35-1.51e-2 ids 16/16;
+       N=496/1024 bitwise 0.0 ids 16/16; llama N=560/720/848/960 maxdiff
+       0.27/0.26/0.23/0.20 rel 2.1-3.0e-2 ids 16/16, N=1024 bitwise 0.0;
+       llama N=400 maxdiff 0.19 ids 14/16 (2 ids in the degenerate two-token
+       repetition loop; zh_mix N=400 also a two-token loop and differs at one
+       swap step, both outputs degenerate); qwen17/qwen4 N=1024 bitwise 0.0.
+     - Regression (TL_PRELOAD=1 via tlrun, 08:16:17-08:22:09): cpu 9 files 88
+       passed, llvm 5 files 18 passed.
+     - Install: libdense.so <- w122 9b7bc6728648564709ebb2557f03885e (backup
+       .pre-w122.so = w121 9799da60fca3d58ae404fac96045ff27); libime2bridge.so
+       (w121 3fb3c8f2d322b95b578129546fca79be) / libds7b.so (w121
+       cc579fd9f19a316d7637599c574b9101) untouched.  Smoke (installed):
+       dense qwen17 N=445 533.9 ms pick 4/4 ids0 19.
+     - Rejected probe (bench/w122_silufuse_probe.cpp): fusing silu(g)*u and
+       the a8 quantize per BK=256 block through a 1 KB L1 buf is bitwise
+       equal (0 diff bytes) but 0.84-0.89x speed on FF 3072/8960/9728: the
+       g_S row scratch traffic is not the stage E+F limiter.
+     - Next: (a) decouple qkv-only offload from x100x>0 with a q/k/v-only
+       int8 build (~0.2-0.5 s cold, 90-240 MB) to unlock the 17 validated
+       small-N bins (qwen17/qwen4/qwen25/llama 0.10-0.34 ms/layer); (b)
+       attention 3.14 ms/layer at N<=1024 is still the largest non-GEMM bucket
+       (qwen06 94 ms, DS-7B 160 ms); (c) dense FFN selector still uses the
+       w108 constants (post w116/w121 job is slightly cheaper); (d) qwen8
+       int8 knob / DS-7B blob / N=1088..1216 single-head fallback unchanged.

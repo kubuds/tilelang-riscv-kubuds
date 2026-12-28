@@ -798,8 +798,24 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 auto xthrash = [&](int Nm, int Km) {
                     return xpanel(Km) > 4.0e6 ? (double)Nm * Km * 1.016 / 1e6 / 15.0 : 0.0;
                 };
-                const double XQF = Mq * 1.016 / 14.8;
-                const double XQPc = 0.058 * Mq;
+                // wave 122: X100 qkv job cost refit after wave 119's f16
+                // staging (K3 clean-window xq=4/8/12 scans at N=1024:
+                // qwen17 2.43/4.18/5.96, qwen4 4.76/8.18/11.64, qwen25
+                // 1.69/2.79/3.98, llama 5.05/8.87/12.92 ms/layer).  Measured
+                // first-block cost 0.67/1.32/0.545/1.11 ms for qk-norm
+                // hid<=2048 / qk-norm hid>=2560 / bias hid<=2048 / bias
+                // hid>=3072, per-block rate 0.0526/0.0547/0.0546/0.0626*Mq,
+                // A100 contention factor 0.06 (fits all four models within
+                // 0.05-0.35 ms/layer).  The new model replaces the wave-111
+                // pick only when it improves that pick's cost by >= 0.08
+                // ms/layer (>= 0.25 when it raises x, where job-bound
+                // surprises are costlier).
+                double XQF, xrq;
+                if (qknorm && hid >= 2560) { XQF = 1.32; xrq = 0.0547; }
+                else if (qknorm) { XQF = 0.67; xrq = 0.0526; }
+                else if (hid >= 3072) { XQF = 1.11; xrq = 0.0626; }
+                else { XQF = 0.545; xrq = 0.0546; }
+                const double XQPc = xrq * Mq;
                 const double XQPt = xthrash(qw, hid) + xthrash(kw, hid) + xthrash(kw, hid);
                 const double tq1 = 0.30 * Aq + 0.1, tq4 = 0.60 * Aq + 0.05;
                 const double tq[8] = {0, tq1, 1.1 * tq1, 0, tq4, 0, 0, 0};
@@ -810,20 +826,35 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                         return (double)(nb / 8) * wave + t[r];
                     return (double)((nb + 7) / 8) * wave;
                 };
+                auto qcost = [&](int x, double xqf, double xqpc, double cont) {
+                    if (x == 0) return acost((int)nblk, Aq, tq);
+                    const double jq = xqf + (double)x * xqpc + (double)(x - 1) * XQPt;
+                    return std::max(acost((int)nblk - x, Aq, tq) + cont * jq, jq);
+                };
                 const double base_q = acost((int)nblk, Aq, tq);
                 double best_q = base_q;
                 int bqx = 0;
                 for (int x = 1; x < nblk && x <= 12; ++x) {
-                    const int nr = (int)nblk - x;
-                    const double jq = XQF + (double)x * XQPc + (double)(x - 1) * XQPt;
-                    const double wq = std::max(acost(nr, Aq, tq) + 0.100 * jq, jq);
+                    const double wq = qcost(x, XQF, XQPc, 0.06);
                     if (wq < best_q - 1e-9) { best_q = wq; bqx = x; }
                 }
-                if (base_q - best_q >= 0.30) qkvx = bqx;
-                // Keep the wave-99/108 behavior (qkv at the FFN x) when the
-                // independent scan is indifferent, for the qk-norm layouts
-                // that had qkv offload enabled before this wave.
-                else if (qknorm && !bias) qkvx = x100x;
+                const double XQFo = Mq * 1.016 / 14.8, XQPco = 0.058 * Mq;
+                double best_o = base_q;
+                int bqo = 0;
+                for (int x = 1; x < nblk && x <= 12; ++x) {
+                    const double wq = qcost(x, XQFo, XQPco, 0.100);
+                    if (wq < best_o - 1e-9) { best_o = wq; bqo = x; }
+                }
+                const int old_qkvx = (base_q - best_o >= 0.30) ? bqo
+                                   : ((qknorm && !bias) ? x100x : 0);
+                // gain threshold 0.20 (was 0.30) picks up the small-N offloads
+                // that measured 0.10-0.26 ms/layer on qwen25/qwen17.
+                const int new_qkvx = (base_q - best_q >= 0.20) ? bqx : 0;
+                const double qd = qcost(old_qkvx, XQF, XQPc, 0.06) -
+                                  qcost(new_qkvx, XQF, XQPc, 0.06);
+                if (new_qkvx == old_qkvx) qkvx = new_qkvx;
+                else if (qd >= (new_qkvx > old_qkvx ? 0.25 : 0.08)) qkvx = new_qkvx;
+                else qkvx = old_qkvx;
             }
         }
         const int qlim = qkvx > 0 ? nblk - qkvx : 0;
