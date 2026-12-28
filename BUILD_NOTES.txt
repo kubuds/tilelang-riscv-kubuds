@@ -5621,3 +5621,74 @@ variant is the only lever left for the near-tie flips.
        N=672/832 auto runs (still won 2-4 pct; the refit gate keeps them);
        (d) qwen8 int8 knob / DS-7B blob / N=1088..1216 single-head fallback
        unchanged.
+
+155. wave 125 (2026-12-28): prefill attention keeps the V pack in TCM at
+     npad <= 512 (skip the heap V staging and per-block 16 KB copies;
+     bitwise; kernel -8..-10 pct at N=256/512, qwen06 N=512 TTFT -1.4..-2.1 pct).
+     - Background: wave 124 next (a), attention 3.14 ms/layer at N<=1024.  At
+       the pair layout the TCM held ot/ot2 (64 KB), qp/qp2 (32 KB), s (8 KB),
+       pt (4 KB), a 16 KB vtcm staging block and the K pack (kvbytes), and the
+       packed V lived in the heap (g_vbuf): every (qblock, kb) pair copied the
+       16 KB V block from the heap into TCM with copy_v16k (wave 76).
+     - Change (riscv/prefill_attn_smt.cpp): when 110592 + 2*kvbytes fits the
+       TCM (npad <= 512; N=512 uses 372736 of 393216 B) a new layout puts the
+       K pack at 110592 and the V pack right after it, with no vtcm staging
+       block.  pack_v_e writes the V pack into TCM; attn_pair_e sets
+       w.vtcm = w.vt + kb*8192 instead of copy_v16k, so pv reads the same bytes
+       in place.  The new WkE flag tcmv sits at the END of the struct: placed
+       after kblk it shifted the aligned fb/a16q fields and cost +3 pct at
+       N=1024 (3.26 vs 3.16 ms/layer); at the end N=1024 is unchanged.
+       N > 512 keeps the old pair layout (N=576..1024) and the kbmaj fallback
+       (N >= 1088) unchanged.
+     - Kernel probe (w91 tm_main, 2 streams, a16=1, 12 reps, 4 pairs
+       alternating old/new, load 2.4-2.8): N=64 0.059 -> 0.059; N=128
+       0.127-0.130 -> 0.122-0.123 (-4..-5 pct); N=256 0.375-0.383 -> 0.342-0.343
+       (-8.8 pct); N=512 1.030-1.045 -> 0.940-0.942 (-8.6..-9.9 pct); N=1024
+       unchanged (3.16).  O and A16 dumps bitwise equal at N=64/128/256/384/
+       448/512/576/1024.
+     - Engine A/B (warm, independent processes old/new alternating, load
+       2.7-4.7): qwen06 attn phase and total ms: N=128 5.6-5.8/63.6-64.0 ->
+       5.0-5.2/63.1-63.5; N=256 13.1-13.3/125.2-125.4 -> 11.9-12.1/124.0-124.4;
+       N=445 26.9-27.3/201.3-202.2 -> 24.7-24.9/198.1-198.9 (-1.3..-1.6 pct);
+       N=512 31.8-31.9/218.8-225.6 -> 29.0-29.5/215.5-217.0 (-3.3..-5.1 ms,
+       -1.4..-2.1 pct); N=1024 unchanged (93.0-93.2 vs 93.1-93.8; total
+       438.6-444.5 vs 440.5-445.0).  dense qwen17 N=445 535.4-535.8 ->
+       531.2-532.7 ms (attn 1.0 -> 0.9 ms/layer), N=512 654.5-654.6 ->
+       651.5-652.7, N=1024 unchanged; qwen25 N=512 attn 1.1 -> 1.0, llama
+       N=512 attn 1.6 -> 1.5 (end-to-end in qkv/ffn noise).  ds1b N=512 attn
+       24.0 -> 21.5 ms, N=256 9.4 -> 8.4, N=128 4.8 -> 4.4, N=1024 71.4 same;
+       ds7b N=512 attn 48.6 -> 45.0 ms (-7.4 pct), N=1024 152.0 -> 152.1.
+     - Correctness (pre-w125 vs w125, logits npy + greedy 16 ids): all
+       bitwise maxdiff 0.0 and ids 16/16 SAME: qwen06 EN 128/256/445/512/1024
+       and ZH 512; ds1b 128/256/512/1024; ds7b 128/512/1024; dense qwen17
+       445/512/1024 and zh_mix 512, qwen25 512, llama 512.  attn engine rel
+       1.595e-4 (128) / 1.772e-4 (512) / 1.813e-4 (1024), TCM 393216.
+     - Regression (TL_PRELOAD=1 via tlrun, 19:23:40-19:27:50): cpu 9 files 88
+       passed, llvm 5 files 18 passed.
+     - Install: libime2bridge.so <- w125 e002d4b421837fd86b0deec2fd759582
+       (backup .pre-w125.so = w123 04411180f6613459df3ac6b9b37ce594);
+       libdense.so <- w125 e0a810c4345cbd65c5e53dc8ba1fbe35 (backup = w124
+       cce7a28bb9bffe47e47bcf8c2ea25307); libds7b.so <- w125
+       f5d62404c03107c57448589138a9cf46 (backup = w123
+       9c534780ee1427918d0faa248f6db83c).  Smoke (installed): qwen06 N=512
+       217.4 ms attn 29.1, N=1024 468.8 ms first 311 attn 93.8; ds1b N=128
+       356.3 ms attn 4.4; dense qwen17 N=445 532.6 ms pick 4/4 attn 0.9;
+       ds7b N=128 708.2 ms.
+     - Negative probes this wave (not shipped, reverted): (1) DS-7B qkv-only
+       X100 offload (build_weights_qkv 469 MB + ds7b start_qkv): the X100 qkv
+       job costs 17.1 ms/layer at x=16 (qkbusy, 494 GFLOPS) = 1.06 ms/layer
+       per 16-token block vs A100 0.234 (4.5x slower), so forced x=16 makes
+       qkv 212 -> 480 ms (N=512) and 421 -> 518 ms (N=1024); x=8 gives N=512
+       212 -> 263 ms (worse) and N=1024 421 -> 385 ms (end-to-end within
+       noise); default left off and the code reverted.  (2) X100 team GEMM
+       panel sweep for dense K>=2048 shapes (bench/w125_probe.cpp, 7 threads):
+       current defaults are at/near best -- qwen17 gate 6144x2048 P=32 790-808
+       GFLOPS (P=16 +2 pct at xb=8 but -5 pct at xb=16; rgo=1 -14 pct), qwen25
+       gate P=32 727 (P=16 703), qwen4 gate rgo+P=8 648 vs rgo=0 529, llama
+       gate rgo+P=6 597 vs rgo=0 412; no kernel change.
+     - Next: (a) attention N=1024 3.14 ms/layer stays the wall (K+V packs
+       512 KB > 384 KB TCM, V copy stays); (b) npad 513..1024 unchanged, so
+       only N<=512 lengths gain from TCM-V; (c) dense qkv tail1/tail4 cost
+       constants still ~0.25-0.35 ms/layer optimistic in the qkv-only regime;
+       (d) qwen8 int8 knob / DS-7B blob / N=1088..1216 single-head fallback
+       unchanged.

@@ -765,6 +765,7 @@ struct WkE {
     // wave 63: direct A16 epilogue scratch (8 rows x 128 dims); wave 72
     // packs it with a 256 B vector load + nibble split + u32 gather.
     int8_t a16q[16 * 64] __attribute__((aligned(64)));
+    int tcmv;   // wave 125: V pack resident in TCM (N <= 512), no copy_v16k
 };
 static WkE g_wkE[8];
 static f16 *g_kbuf[8], *g_vbuf[8];
@@ -1037,7 +1038,14 @@ const int nqb = N / BM64E;
             } else {
                 kbase = w.kp + (size_t)kb * 8 * 64;
             }
-            {   // wave 76: 16 KB V-block copy as a 4-group m8 loop (4 KB per
+            if (w.tcmv) {
+                // wave 125: V pack lives in TCM at npad <= 512; point vtcm at
+                // the same 16 KB block in place instead of copying it every
+                // (qblock, kb) pair (byte-identical reads, no extra pointer
+                // kept live across the softmax loop).
+                w.vtcm = w.vt + (size_t)kb * 8 * 16 * 64;
+            } else {
+                // wave 76: 16 KB V-block copy as a 4-group m8 loop (4 KB per
                 // iteration, groups v0/v8/v16/v24).  GCC unrolled the wave-38
                 // intrinsic loop into 16 serial vle8->vse8 pairs on one group
                 // plus ~370 instructions of address arithmetic; four
@@ -1495,7 +1503,24 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
             // pack fit in TCM, so a KV head's two q heads share one V copy per
             // key block.  N > 1024 falls back to the wave-64 layout.
             const size_t kpair = (size_t)126976 + kvbytes;
-            if (ok && sb.size >= kpair) {
+            // wave 125: when both packs fit in TCM (npad <= 512) keep the V
+            // pack there too: kp at 110592, vt right after it; the 16 KB vtcm
+            // staging area is not needed.  Bytes read by pv are unchanged.
+            const size_t ktcmv = (size_t)110592 + 2 * kvbytes;
+            if (ok && sb.size >= ktcmv) {
+                w.ot = (float *)base;
+                w.ot2 = (float *)(base + 32768);
+                w.qp = (f16 *)(base + 65536);
+                w.qp2 = (f16 *)(base + 81920);
+                w.s = (float *)(base + 98304);
+                w.pt = (f16 *)(base + 106496);
+                w.vtcm = (f16 *)(base + 110592);
+                w.kp = (f16 *)(base + 110592);
+                w.vt = (f16 *)(base + 110592 + kvbytes);
+                w.kbmaj = 0;
+                w.kblk = nullptr;
+                w.tcmv = 1;
+            } else if (ok && sb.size >= kpair) {
                 w.ot = (float *)base;
                 w.ot2 = (float *)(base + 32768);
                 w.qp = (f16 *)(base + 65536);
@@ -1506,6 +1531,7 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                 w.kp = (f16 *)(base + 126976);
                 w.kbmaj = 0;
                 w.kblk = nullptr;
+                w.tcmv = 0;
             } else {
                 w.ot2 = nullptr;
                 w.qp2 = nullptr;
@@ -1517,6 +1543,7 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                 w.kp = (sb.size >= kneed) ? (f16 *)(base + 77824) : g_kbuf[slot];
                 w.kbmaj = (ok && !(sb.size >= kneed)) ? 1 : 0;
                 w.kblk = (w.kbmaj) ? (f16 *)(base + 77824) : nullptr;
+                w.tcmv = 0;
             }
             const int nkvh = a.NH / a.nkvg;
             const int qs = a.qs > 0 ? a.qs : 1;
