@@ -51,6 +51,16 @@ extern "C" void tl_prefill_attn_set_owrite(int tok0);
 extern "C" void tl_prefill_attn_set_a8(void * a8, long stride, int nb, int bk, int blkb,
                                         int tok0, int nreal);
 extern "C" int tl_prefill_attn_a8_written();
+extern "C" int tl_prefill_attn_smt2_hs_async(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                             float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                             long khs, long vhs);
+extern "C" int tl_prefill_attn_smt2_qs_bs_async(void * sA, void * sB, const void * Q, const void * K, const void * V,
+                                                float * O, int N, int NH, int nkvg, long orow, long ohead,
+                                                int qs, int qbs);
+extern "C" int tl_prefill_attn_smt2_hs_join();
+extern "C" void tl_prefill_attn_prog_reset();
+extern "C" void tl_prefill_attn_prog_off();
+extern "C" int tl_prefill_attn_prog_count(int qb);
 
 namespace dpf {
 
@@ -162,6 +172,8 @@ static int g_col2 = 1;             // wave 52: two-stream column mode for 2..4 t
 static int g_tail = 1;             // wave 89: column-split tail for nblk%8 in {1,2,4} (block mode)
 static int g_attn_qs = -1;
 static int g_attn_qs_used = 1;
+static int g_overlap = 1;          // wave 133: start the X100 FFN job while attention still runs
+static double g_ovwait_ms = 0.0;
 static int g_hfuse = 1;   // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
 static int g_qf16 = 1;      // wave 58: 1 = per-head f16 QKV GEMM direct into head-major homes (block mode)
 static int g_of16 = 0;      // wave 60: 1 = f16 o_proj/down staging (block mode, f16 GEMM epilogue + RVV residual add); default off: dense A/B mixed (-1.0..+1.6%)
@@ -294,6 +306,7 @@ extern "C" void dense_prefill_get_phases(double * qkv_ms, double * ffn_ms) {
     if (qkv_ms) *qkv_ms = dpf::g_qkv_ms;
     if (ffn_ms) *ffn_ms = dpf::g_ffn_ms;
 }
+extern "C" double dense_prefill_get_ovwait() { return dpf::g_ovwait_ms; }
 extern "C" void dense_prefill_get_ffn_split(double * out) {
     for (int i = 0; i < 8; ++i) out[i] = dpf::g_fb[i];
 }
@@ -400,6 +413,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     if (const char * e = getenv("TL_PREFILL_X100_CAPMB")) g_x100_capmb = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_PB")) x100ffn::set_panel_budget((size_t)atoll(e));
     if (const char * e = getenv("TL_PREFILL_X100_RGO")) x100ffn::set_rgo(atoi(e));
+    if (const char * e = getenv("TL_PREFILL_OVERLAP")) g_overlap = atoi(e) ? 1 : 0;
     if (g_xor_want && ensure_xor(a) != 0 && !g_xor_built) {
         fprintf(stderr, "dense_prefill: pre-XOR weights unavailable, in-kernel XOR kept\n");
         g_xor_want = 0;
@@ -1067,6 +1081,8 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         clock_gettime(CLOCK_MONOTONIC, &ta0);
         int arc;
         int pre_a8 = 0;   // wave 114: attention wrote the X100 A8 blocks itself
+        int x100_prestarted = 0;   // wave 133: X100 FFN job started during attention
+        int handled = 0;
         // wave 116: the direct A8 epilogue only needs every q-head pair (2*HD =
         // 256 = BK) to fill exactly one o_proj K block, which holds whenever a
         // KV head has an even number of q heads paired from an even index:
@@ -1091,6 +1107,56 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         // apply - one KV head per worker, the same split tl_prefill_attn_smt2 uses
         // in the 0.6B engine (wave 18). The single-stream call here halved the
         // dense attention throughput on every NKV=8 graph.
+        if (g_overlap && x100x > 0 && x100ffn::ready() && blk && !col2 && st2) {
+            // wave 133: port of the wave-127 overlap to the dense engine.  The
+            // X100 FFN job only needs the last x100x token blocks (qblocks
+            // qb_first..nqb-1); launch attention without blocking, poll the
+            // kernel per-slot qblock completion bits and start the X100 job
+            // as soon as those qblocks are done, so it overlaps the rest of the
+            // attention launch.  Same kernels and bytes, bitwise identical.
+            const int qb_first = (16 * (nblk - x100x)) / 64;
+            const int nqb_att = npad / 64;
+            const int want = nkv * attn_qs;
+            if (qb_first < nqb_att) {
+                tl_prefill_attn_prog_reset();
+                int lrc;
+                if (attn_qs > 1)
+                    lrc = tl_prefill_attn_smt2_qs_bs_async(st, st2, g_qh, g_kh, g_vh, g_pa, npad,
+                                                           nh, nh / nkv, (long)nh * hd, (long)hd,
+                                                           attn_qs, 1);
+                else
+                    lrc = tl_prefill_attn_smt2_hs_async(st, st2, g_qh, g_kh, g_vh, g_pa, npad,
+                                                        nh, nh / nkv, (long)nh * hd, (long)hd,
+                                                        (long)npad * hd, (long)npad * hd);
+                if (lrc == 0) {
+                    const double t_ov0 = now_ms();
+                    int all_done = 0;
+                    for (;;) {
+                        all_done = 1;
+                        for (int qb = qb_first; qb < nqb_att; qb++) {
+                            if (tl_prefill_attn_prog_count(qb) < want) { all_done = 0; break; }
+                        }
+                        if (all_done || now_ms() - t_ov0 > 20000.0) break;
+                        struct timespec ts_ov;
+                        ts_ov.tv_sec = 0; ts_ov.tv_nsec = 50000;
+                        nanosleep(&ts_ov, nullptr);
+                    }
+                    g_ovwait_ms += now_ms() - t_ov0;
+                    if (all_done) {
+                        const int ppre = (a8_ok && tl_prefill_attn_a8_written() > 0) ? 1 : 0;
+                        x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n, ppre);
+                        x100_prestarted = 1;
+                    }
+                    tl_prefill_attn_smt2_hs_join();
+                    tl_prefill_attn_prog_off();
+                    arc = 0;
+                    handled = 1;
+                } else {
+                    tl_prefill_attn_prog_off();
+                }
+            }
+        }
+        if (!handled) {
         if (attn_qs > 1 && st2)
             arc = tl_prefill_attn_smt2_qs(st, st2, g_qh, g_kh, g_vh, g_pa, npad, nh, nh / nkv,
                                           (long)nh * hd, (long)hd, attn_qs);
@@ -1103,6 +1169,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         else
             arc = tl_prefill_attn_smt(st, g_qh, g_kh, g_vh, g_pa, npad, nh, nh / nkv,
                                       (long)nh * hd, (long)hd);
+        }
         if (a8_ok) {
             pre_a8 = (arc == 0 && tl_prefill_attn_a8_written() > 0) ? 1 : 0;
             tl_prefill_attn_set_a8(nullptr, 0, 0, 0, 0, -1, 0);
@@ -1339,7 +1406,8 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         int x100_lim = 0;
         if (x100x > 0 && x100ffn::ready()) {
             x100_lim = nblk - x100x;
-            x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n, pre_a8);
+            if (!x100_prestarted)
+                x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n, pre_a8);
         } else if (x100x > 0) {
             x100x = 0; tail_mode_f = 0; tail_b0_f = 0;
         }

@@ -6128,3 +6128,56 @@ variant is the only lever left for the near-tie flips.
      - Next: (a) attention N=1024 3.14 ms/layer still the largest
        non-GEMM bucket; (b) qwen06 / dense qkv selectors unchanged;
        (c) DS-7B blob / qwen8 int8 knob unchanged.
+
+163. wave 133 (2026-12-30): dense prefill gains the wave-127 attention/FFN
+     overlap (riscv/dense_prefill.cpp).
+     - Background: qwen_graph and ds1b_prefill start the X100 FFN job as
+       soon as the attention launch finishes the last x100x token blocks
+       (wave 127); the dense engine still blocked on the whole attention
+       launch before x100ffn::start.
+     - Change: dense_prefill_fwd launches attention non-blocking
+       (tl_prefill_attn_smt2_hs_async for qs==1, smt2_qs_bs_async for
+       qs>1 with qbs=1), polls tl_prefill_attn_prog_count(qb) for qblocks
+       qb_first..nqb-1 (want = NKV * attn_qs), starts x100ffn::start as
+       soon as they are done (pre_a8 from tl_prefill_attn_a8_written when
+       a8_ok), then joins; the FFN phase skips the duplicate start.
+       TL_PREFILL_OVERLAP=0 disables; dense_prefill_get_ovwait() exports
+       the poll wait.  Kernels and bytes unchanged: every measured logits
+       npy is bitwise 0.0.
+     - In-process alternating A/B (w133_ovab.py, env TL_PREFILL_OVERLAP
+       0/1 alternating each rep, reps 2, logits md 0.0000; ffn phase
+       ms/layer and min total ms old -> new): qwen17 N=512 ffn 18.44 ->
+       17.32, total 650.0 -> 620.8 (-29.2 ms, -4.5 pct); N=1024 33.27 ->
+       32.37, 1227.0 -> 1192.8 (-34.2, -2.8 pct); qwen4 N=336 25.56 ->
+       25.09, 1140.2 -> 1118.1 (-1.9 pct); N=1024 68.10 -> 67.39, 3122.6
+       -> 3101.1 (-0.7 pct); qwen25 N=1024 58.21 -> 57.95, 2369.1 ->
+       2369.2 (min flat, median -6.1); llama N=640 45.76 -> 45.36, 1576.7
+       -> 1564.7 (-0.8 pct); N=1024 71.10 -> 69.17, 2449.0 -> 2430.2
+       (-0.8 pct, median -53.3).  Neutral at qwen17 N=352, qwen25
+       N=352/512, qwen4 N=512 (+-0.3 ms/layer, +-1 pct).  Poll wait
+       (ovwait) 0.5-4.3 ms/layer tracks 0.6-0.7 of the attention phase.
+     - Independent-process 4-arm A/B (o1 n1 n2 o2, reps 2, same window):
+       qwen17 N=1024 min 1227.7 -> 1209.1 (-1.5 pct), qwen25 N=1024
+       2372.3 -> 2315.4 (-1.7 pct vs o1); other points lie in the +-2-4
+       pct cross-process drift (llama N=1024 o1 2502 vs o2 2379), so the
+       in-process pairing is the reporting basis.
+     - Correctness (pre-w133 installed vs w133, logits npy + greedy 16
+       ids): 12/12 points bitwise 0.0000 ids 16/16: qwen17 176/448/1024,
+       qwen25 176/352/1024, qwen4 176/336/1024, llama 176/640/1024.
+     - Regression (TL_PRELOAD=1 via tlrun, 03:49:28-03:55:21 load 5.94):
+       cpu 9 files 88 passed, llvm 5 files 18 passed.
+     - Install: libdense.so <- w133 da001efecb54e7c4460b194479f72995
+       (backup .pre-w133.so = w129 b79c9474e1b1ba967d446cd3123d796d);
+       libime2bridge.so (w132c 090be0d337bdadb0a493ecb5f0cb93d5) and
+       libds7b.so (w127 4aa526f5a575b128a5e251d3c6e70643) unchanged.
+       Smoke (installed, 03:55:55-03:58:04): qwen17 N=445 525.2 ms pick
+       4/4, N=1024 1226.7; qwen25 N=352 897.1, N=1024 2348.9; qwen4
+       N=336 1141.0, N=1024 3090.6; llama N=640 1573.4, N=1024 2511.2;
+       qwen06 N=1024 440.9 attn 94.1; ds1b N=176 296.1, N=1024 1071.9;
+       ds7b N=128 705.9.
+     - Harness /work/mahiru/tl-campaign/work/w133/ (drive.log, ab2.log,
+       logs/, corr/, regress.log, smoke.log); NUC copy ~/work/tilelang-w133/.
+     - Next: (a) attention N=1024 3.14 ms/layer still the largest non-GEMM
+       bucket; (b) dense FFN selector does not yet charge the overlap head
+       start (t_ov), so picks at job-bound lengths may still leave waves;
+       (c) qwen8 int8 knob / DS-7B blob decision unchanged.
