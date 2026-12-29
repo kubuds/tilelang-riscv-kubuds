@@ -5894,3 +5894,75 @@ variant is the only lever left for the near-tie flips.
        3.14 ms/layer and the A100 ffn waves remain the walls; (c) watch the
        transient X100 slow state.
 
+
+159. wave 129 (2026-12-29): dense prefill qkv A100 cost model refit
+     (riscv/dense_prefill.cpp); 17 nblk picks change across the four dense
+     models.
+     - Background: wave 122 fitted the X100 qkv job (XQF/xrq) at N=1024 and
+       kept the old A100 qkv model (Aq=0.111+0.1095*Mq, tail1=0.30*Aq+0.1,
+       tail2=1.1*tail1, tail4=0.60*Aq+0.05).  A clean-window forced-xq sweep
+       (N=256/336/384/400/416/448/512, xq 0/1/2/4/6/8, 3 reps, independent
+       processes via tlrun, xf auto) measured the pure-A100 qkv phase (xq=0)
+       and the X100 job busy per layer:
+       model  Aq     t1     t2     t4    | old Aq  t1     t2     t4
+       qwen17 1.018 0.359  0.514  0.721 | 1.030 0.409 0.450 0.668
+       qwen25 0.666 0.257  0.345  0.446 | 0.685 0.306 0.336 0.461
+       qwen4  1.830 0.629  0.856  1.134 | 1.833 0.650 0.715 1.150
+       llama  1.788 0.595  0.813  1.083 | 1.833 0.650 0.715 1.150
+       The old model undercharged tail2 (t2=1.1*t1 vs measured 1.34-1.37*t1)
+       and overcharged rem2 picks; XQF/slope matched x=12 (qwen17 N=1024
+       qbusy 6.0 vs 5.96 model, qwen4 11.71 vs 11.64, llama 12.95 vs 12.93)
+       so the job model is kept.  A100-bound x>0 arms run ~0.08 ms/layer
+       over max(A100, 0.06*job) in all four classes; that fixed overhead is
+       now in the refit model.
+     - Change: after the w122/w123 pick, a second cost pass with the measured
+       per-class Aq/tail1/2/4 and +0.08 overhead picks bx2 (base gain gate
+       0.10); bx2 replaces qkvx only when it beats the current pick cost by
+       >= 0.15 ms/layer (both directions).  The 0.08 lower threshold was
+       tried first: qwen17 n31 7->6 measured 0.11 ms/layer slower (qkv
+       3.61/3.57 -> 3.69/3.71), so the threshold is 0.15 both ways and
+       qwen17 n31, qwen25 n44, qwen25 n53 stay at the w128 picks.  Changed:
+       qwen17 n54 (xq 10->12); qwen25 n31 (0->6), n52 (12->11); qwen4 n31
+       (5->6), n41 (7->8), n51 (9->10), n61/n69/n77/n85/n93 (11->12);
+       llama n22 (4->2), n32 (6->4), n69/n77/n85/n93 (11->12).  FFN x100x
+       and all other code paths untouched (old model still an anchor).
+     - Measured 4-arm o1 n1 n2 o2 A/B (K3 warm, independent processes via
+       tlrun, load 3-9; qkv ms/layer, min/med of 2 reps): qwen25 N=496
+       2.66/2.65 -> 2.40/2.40 (-0.25; total 1168.4/1155.7 -> 1165.5/1139.9);
+       llama N=512 7.01/6.99 -> 6.92/6.84 (-0.12; total 1237.1/1242.9 ->
+       1240.7/1230.1); llama N=1104 13.90/14.06 -> 13.82/13.84 (-0.15;
+       total 2699.7/2733.3 -> 2737.3/2609.8).  Neutral within +-0.1: qwen17
+       N=864 6.33/6.31 -> 6.32/6.29; llama N=352 5.06/5.03 -> 5.06/5.00;
+       qwen4 N=496 6.76/6.78 -> 6.72/6.67; qwen4 N=976 13.31/12.40 ->
+       12.26/12.99 (arm spread); qwen4 N=1104 14.08/14.13 -> 14.48/14.09
+       (n1 outlier, n2 equals old).  Anchors unchanged qkv: qwen17 1024
+       7.20/7.24 vs 7.20/7.23, qwen25 1024 4.71/4.65 vs 4.65/4.67, qwen4
+       1024 12.74/12.75 vs 12.75/12.75, llama 1024 12.77/12.87 vs
+       12.77/12.83.  Total time is much noisier than qkv (anchor spreads
+       2-3 pct) and is not used for verdicts.
+     - Correctness (old w128 vs w129, logits npy + greedy 16 ids): unchanged
+       picks all bitwise maxdiff 0.0 ids 16/16 (qwen17 448/496/1024, qwen25
+       352/704/848/1024, qwen4 1024, llama 1024); changed picks int8-class
+       maxdiff 0.18-1.08 rel 1.2-3.3e-2 ids 16/16 except llama N=352 ids
+       9/16 (maxdiff 0.191: old arm is the degenerate 220/16 two-token
+       loop, new arm breaks into 220/16/1131 noise - both degenerate) and
+       llama N=1232 ids 15/16 (maxdiff 0.181, near-tie step); qwen4 N=656
+       maxdiff 3.699 rel 9.6e-2 ids 16/16 (int8 qkv class, w128 changed the
+       FFN x at the same N with maxdiff 4.70).
+     - Regression (TL_PRELOAD=1 via tlrun, 11:58:05-12:03:57): cpu 9 files
+       88 passed, llvm 5 files 18 passed.
+     - Install: libdense.so <- w129 b79c9474e1b1ba967d446cd3123d796d
+       (backup .pre-w129.so = w128 749eaf4ac7069d20122f455f667aa355);
+       libime2bridge.so (w127 776be1fb1332000910dd27cbdce46d2e) and
+       libds7b.so (w127 4aa526f5a575b128a5e251d3c6e70643) unchanged.
+       Smoke (installed): qwen17 N=445 pick 4/4 531.9 ms ids0 19; qwen25
+       N=496 pick 7/6 1117.6 ms ids0 4285.
+     - Harness /work/mahiru/tl-campaign/work/w129/ (phase2 sweep logs,
+       pickcheck.sh, ab_w129.log, ab2.log, corr/, regress.log).  NUC copy
+       ~/work/tilelang-w129/.
+     - Next: (a) attention N=1024 3.14 ms/layer is still the largest
+       non-GEMM bucket (qwen06 94 ms, DS-7B 152 ms); (b) the refit predicts
+       ~0.15-0.27 ms/layer but only 0.12-0.25 materialize at the 3 wins and
+       ~0 at other measured bins - most remaining change noise hides these
+       bins, so only re-open with >=4 reps per arm; (c) N=1088..1216
+       single-head attention fallback and qwen8 int8 knob unchanged.

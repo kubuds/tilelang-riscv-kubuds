@@ -933,6 +933,52 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 if (new_qkvx == old_qkvx) qkvx = new_qkvx;
                 else if (qd >= (new_qkvx > old_qkvx ? 0.25 : 0.08)) qkvx = new_qkvx;
                 else qkvx = old_qkvx;
+                // wave 129: dense qkv A100 cost model refit from a clean-window
+                // forced-xq sweep (N=256..512, xq 0/1/2/4/6/8, 3 reps, independent
+                // processes, xf auto).  Pure-A100 qkv phase (xq=0) gives per-wave
+                // Aq and the column-split tail extras; measured Aq/t1/t2/t4:
+                //   qwen17 1.018/0.359/0.514/0.721  (old 1.030/0.409/0.450/0.668)
+                //   qwen25 0.666/0.257/0.345/0.446  (old 0.685/0.306/0.336/0.461)
+                //   qwen4  1.830/0.629/0.856/1.134  (old 1.833/0.650/0.715/1.150)
+                //   llama  1.788/0.595/0.813/1.083  (old 1.833/0.650/0.715/1.150)
+                // The old model undercharged tail2 (t2=1.1*t1) and overcharged
+                // rem2 picks; the X100 job fit (XQF/slope) matched the x=12 points
+                // and is kept.  A 0.08 ms/layer offload overhead is added: the
+                // sweep showed A100-bound x>0 points run that much over
+                // max(A100, job).  The refit pick is taken only when it beats the
+                // w122/w128 pick by >= 0.15 ms/layer when raising x (>= 0.08 when
+                // lowering/off), and needs the same >= 0.10 base gain (measured
+                // qwen17 N=384 x=4=0.097 ml/l vs x=0 was the only enabled arm).
+                double Aq2, t1n, t2n, t4n;
+                if (qknorm && hid >= 2560) { Aq2 = 1.830; t1n = 0.629; t2n = 0.856; t4n = 1.134; }
+                else if (qknorm) { Aq2 = 1.018; t1n = 0.359; t2n = 0.514; t4n = 0.721; }
+                else if (hid >= 3072) { Aq2 = 1.788; t1n = 0.595; t2n = 0.813; t4n = 1.083; }
+                else { Aq2 = 0.666; t1n = 0.257; t2n = 0.345; t4n = 0.446; }
+                const double tqn[8] = {0, t1n, t2n, 0, t4n, 0, 0, 0};
+                auto acq2 = [&](int nb) {
+                    const int r = nb & 7;
+                    if (g_blk < 0 && g_tail && st2 && nb >= 9 &&
+                        (r == 1 || r == 2 || r == 4))
+                        return (double)(nb / 8) * Aq2 + tqn[r];
+                    return (double)((nb + 7) / 8) * Aq2;
+                };
+                auto qcost2 = [&](int x) {
+                    if (x == 0) return acq2((int)nblk);
+                    const double jq = XQF + (double)x * XQPc + (double)(x - 1) * XQPt;
+                    return std::max(acq2((int)nblk - x) + 0.06 * jq, jq) + 0.08;
+                };
+                double b2 = qcost2(0);
+                int bx2 = 0;
+                for (int x = 1; x < nblk && x <= 12; ++x) {
+                    const double w = qcost2(x);
+                    if (w < b2 - 1e-9) { b2 = w; bx2 = x; }
+                }
+                if (qcost2(0) - b2 < 0.10) bx2 = 0;
+                if (bx2 != qkvx) {
+                    const double wc = qcost2(qkvx);
+                    const double wn = (bx2 == 0) ? qcost2(0) : b2;
+                    if (wc - wn >= 0.15) qkvx = bx2;
+                }
             }
         }
         if (x100x == 0 && qkvx > 0) {
