@@ -745,6 +745,9 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                         // tail-mode reliance): qwen4 x=4 at N=512 and x=6 at N=768
                         // measured 8 and 5 pct SLOWER, qwen25 x=6 at N=1024 1.6 pct
                         // slower (the tail model undercosted the dense tail path).
+                        // wave 128: tail-leaving x is searched separately below
+                        // (increase-only, verified by A/B); the base pick keeps
+                        // the whole-wave rule so existing selections stay anchors.
                         if ((((int)nblk - x) & 7) != 0) continue;
                         const double w = xcost(x, xf0, xpc0);
                         if (w < best_ - 1e-9) { best_ = w; bx_ = x; }
@@ -785,6 +788,32 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                         const double wn = (newpick == 0) ? base : best_n;
                         if (wo - wn >= (newpick > bx_old ? 0.25 : 0.08)) bx_new = newpick;
                     }
+                }
+                // wave 128: tail-leaving x candidates as an increase-only
+                // refinement over bx_new.  The wave-102 rejection was not
+                // reproduced: measured dense tail costs match the model (qwen17
+                // tail1/tail2/tail4 = 1.5/2.2/3.0 ms vs 1.76/1.94/2.99, qwen4
+                // 2.7/-/5.2 vs 2.90/-/5.71, llama 2.7/-/5.2 vs 2.89/-/5.69), the
+                // 0.130 contention term is conservative (measured 0.06-0.12) and
+                // the A100 tail only covers rem 1/2/4, so x that turns a rem
+                // 3/5/6/7 into a tail also drops a full wave.  Forced-x A/B at 13
+                // (model, N, x) points: 12 wins, 1 neutral; decreases rejected
+                // (qwen17 n21 x 5->3 measured 434 -> 444 ms).  Gains: qwen17
+                // N=176 318->266 (-16.5 pct), qwen4 N=176 780->646 (-17.2 pct),
+                // llama N=176 597->498 (-16.7 pct), qwen25 N=352 926->853
+                // (-7.9 pct), qwen17 N=1024 1244->1213 (-2.5 pct), qwen4 N=1024
+                // 3155->3068 (-2.7 pct).
+                if (bx_new < 12 && (int)nblk > bx_new + 1) {
+                    const int xtop = ((int)nblk - 1 < 12) ? (int)nblk - 1 : 12;
+                    double best_t = 1e30;
+                    int bx_t = 0;
+                    for (int x = bx_new + 1; x <= xtop; ++x) {
+                        const double w = xcost(x, XFn, XPcn);
+                        if (w < best_t - 1e-9) { best_t = w; bx_t = x; }
+                    }
+                    const double wcur = (bx_new == 0) ? base : xcost(bx_new, XFn, XPcn);
+                    if (bx_t > bx_new && best_t < base - 0.80 &&
+                        wcur - best_t >= 0.25) bx_new = bx_t;
                 }
                 if (bx_new > 0) x100x = bx_new;
             }
