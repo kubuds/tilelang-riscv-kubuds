@@ -509,13 +509,20 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         // split so the idle workers help (rem 1: cw4 one stream, rem 2: cw4 both
         // streams, rem 4: cw2 two blocks per stream).  Full waves stay in block
         // mode with the qf16 / fused FFN fast paths.
-        int tail_mode = 0, tail_b0 = 0;
-        if (g_blk < 0 && g_tail && st2 && !col2 && blk && nblk >= 9) {
-            const int rem = nblk & 7;
-            if (rem == 1) { tail_mode = 1; tail_b0 = nblk - 1; }
-            else if (rem == 2) { tail_mode = 2; tail_b0 = nblk - 2; }
-            else if (rem == 4) { tail_mode = 4; tail_b0 = nblk - 4; }
-        }
+        // wave 131: tail_of(nb) prices the wave-90 column-split tail for a
+        // block count nb.  The qkv and FFN tails are derived from their own
+        // remaining block counts (nblk - qkvx / nblk - x100x) so the FFN
+        // selector can leave a tail on A100 (tail-leaving x) while qkv keeps
+        // its tail when qkvx == 0.
+        auto tail_of = [&](int nb, int * tm, int * tb) {
+            *tm = 0; *tb = 0;
+            if (g_blk < 0 && g_tail && st2 && !col2 && blk && nb >= 9) {
+                const int rem = nb & 7;
+                if (rem == 1) { *tm = 1; *tb = nb - 1; }
+                else if (rem == 2) { *tm = 2; *tb = nb - 2; }
+                else if (rem == 4) { *tm = 4; *tb = nb - 4; }
+            }
+        };
         // wave 101: X100 host FFN helper (ported from qwen06 waves 95-98 and
         // dense_prefill wave 99).  The last x blocks per layer run their whole
         // o_proj + FFN sublayer on the otherwise idle X100 host cores; the
@@ -576,6 +583,42 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     if (w < best - 1e-9) { best = w; bx = x; }
                 }
                 if (best < base - 0.35) x100x = bx;
+                // wave 131: tail-leaving x is allowed once the wave-90 tail
+                // cost under X100 concurrency is measured.  Clean-window
+                // forced-x sweep (N=528/544/768/1040, ffn phase/28, qkv
+                // offload off): A = 4.59 ms/layer per 8-block wave,
+                // tail1/2/4 = 2.40/3.45/3.76, job = 2.82 + 1.84x, contention
+                // 0.14*job (fixed phase overhead 0.79 cancels in comparisons).
+                // The scan considers every x (tail-free or leaving rem 1/2/4;
+                // rem 3/5/6/7 costs a full wave) and only replaces the
+                // wave-130 pick when the new model predicts >= 0.35 ms/layer
+                // better for it: picks change at nblk 11/22/33/44 (x 3->2,
+                // 6->5, 9->8, 12->11, each leaving a tail1 on A100).
+                if (g_x100 < 0) {
+                    const double A2 = 4.59;
+                    const double X02 = 2.82, XPB2 = 1.84, CONT2 = 0.14;
+                    const double TL2[8] = {0.0, 2.40, 3.45, 0.0, 3.76, 0.0, 0.0, 0.0};
+                    const bool tail_ok2 = (g_blk < 0 && g_tail && st2);
+                    auto acost2 = [&](int nb) -> double {
+                        const int r = nb & 7;
+                        if (tail_ok2 && nb >= 9 && (r == 1 || r == 2 || r == 4))
+                            return (double)(nb / 8) * A2 + TL2[r];
+                        return (double)((nb + 7) / 8) * A2;
+                    };
+                    auto cost2 = [&](int x) -> double {
+                        if (x <= 0) return acost2((int)nblk);
+                        const double job = X02 + (double)x * XPB2;
+                        return std::max(acost2((int)nblk - x) + CONT2 * job, job) + AC * (double)x;
+                    };
+                    const int x_old = x100x;
+                    double best2 = 1e30;
+                    int bx2 = 0;
+                    for (int x = 1; x < nblk && x <= 16; ++x) {
+                        const double w = cost2(x);
+                        if (w < best2 - 1e-9) { best2 = w; bx2 = x; }
+                    }
+                    if (bx2 > 0 && cost2(x_old) - best2 >= 0.35) x100x = bx2;
+                }
             }
             if (x100x > 0) {
                 const size_t est = x100ffn::int8_bytes(HID, NH, NKV, FF, NL);
@@ -595,22 +638,24 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
             }
         }
-        // wave 130: when x100x > 0 the A100 FFN remainder nblk-x is a whole
-        // wave count, so the wave-90 tail launch is suppressed (with x100x ==
-        // 0 tail_mode_f == tail_mode, bitwise unchanged).
-        int tail_mode_f = (x100x > 0) ? 0 : tail_mode;
-        int tail_b0_f = (x100x > 0) ? 0 : tail_b0;
         // wave 111: X100 qkv GEMM+head offload for the same last x blocks as
         // the FFN job (qwen06 wave 96 / dense wave 99 path, extended to the
         // Qwen2 bias+rope head stage).  The A100 qkv kernel skips those blocks
         // and attention waits for the X100 job before launching.
+        // wave 131: qkvx stays tied to a tail-free FFN pick (nblk % 8 == 0 and
+        // nblk - x100x a whole wave count), same reach as wave 130;
+        // tail-leaving FFN picks keep qkvx = 0.
         int qkvx = 0;
-        if (x100x > 0 && g_x100_qkv && blk && !col2 && tail_mode == 0 &&
-            (nblk % 8) == 0 && g_qf16 && g_hfuse && a.KC16 && a.VC16) {
+        if (x100x > 0 && g_x100_qkv && blk && !col2 && (nblk % 8) == 0 &&
+            ((nblk - x100x) % 8) == 0 && g_qf16 && g_hfuse && a.KC16 && a.VC16) {
             const char * qkx = getenv("TL_PREFILL_X100_QKVX");
             const int qkforce = (qkx && atoi(qkx) > 0) ? atoi(qkx) : 0;
             qkvx = qkforce > 0 ? std::min(qkforce, (int)nblk - 1) : x100x;
         }
+        int tail_mode = 0, tail_b0 = 0;        // qkv
+        int tail_mode_f = 0, tail_b0_f = 0;    // ffn
+        tail_of((int)(qkvx > 0 ? nblk - qkvx : nblk), &tail_mode, &tail_b0);
+        tail_of((int)(x100x > 0 ? nblk - x100x : nblk), &tail_mode_f, &tail_b0_f);
         const int qlim = qkvx > 0 ? nblk - qkvx : 0;
         if (qkvx > 0)
             x100ffn::start_qkv(l, xb, a.an[l], nblk - qkvx, nblk, n,
@@ -942,7 +987,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n);
         } else if (x100x > 0) {
             x100x = 0;
-            tail_mode_f = tail_mode; tail_b0_f = tail_b0;
+            tail_of((int)nblk, &tail_mode_f, &tail_b0_f);
         }
         auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2,
                              tail_mode_f, tail_b0_f, oa16p, x100_lim);

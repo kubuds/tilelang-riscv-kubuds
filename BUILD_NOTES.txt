@@ -6017,3 +6017,60 @@ variant is the only lever left for the near-tie flips.
        bucket; (b) tail-leaving x under X100 concurrency needs a larger tail
        penalty before revisiting (N=768 x=12 was 1 ms/layer below model);
        (c) qwen8 int8 knob / DS-7B blob decision unchanged.
+
+161. wave 131 (2026-12-29): ds1b prefill X100 FFN selector allows
+     tail-leaving x with measured tail costs (riscv/ds1b_prefill.cpp).
+     - Background: wave 130 restricted the ds1b X100 FFN selector to
+       tail-free x (nblk - x a whole 8-block wave count) because one
+       tail-leaving trial (N=768 nblk 48 x 8->12) was slower.  The wave-90
+       tail cost under X100 concurrency was never measured; a clean-window
+       forced-x sweep (N=528/544/768/1040, ffn phase/28, qkv offload off,
+       2 passes, TL_PREFILL_X100_QKV=0) gives A = 4.59 ms/layer per
+       8-block wave, tail1/2/4 = 2.40/3.45/3.76, X100 job = 2.82 + 1.84x,
+       contention 0.14*job (fixed phase overhead 0.79; <=0.5 ms/layer
+       residual).  Raw: N=528 x8 19.25 vs x9 20.23 (tail1 beats one more
+       job block); N=544 x2 20.27 vs x8 20.66 (tail2 does not pay);
+       N=768 x8 25.66 vs x12 26.45; N=1040 x9 35.90 vs x16 35.82 (tie).
+     - Change: FFN and qkv tails are derived from their own remaining
+       block counts via tail_of(nb) (nblk - x100x / nblk - qkvx) instead
+       of one tail from nblk; with x100x > 0 the FFN tail launch is no
+       longer suppressed when the remainder leaves rem 1/2/4.  The qkv
+       X100 offload stays tied to tail-free picks (nblk % 8 == 0 and
+       nblk - x100x a whole wave count), same reach as wave 130.  A second
+       scan over every x <= 16 with the measured constants only replaces
+       the wave-130 pick when it is >= 0.35 ms/layer better for it: only
+       nblk 11/22/33/44 change (x 3->2, 6->5, 9->8, 12->11, each leaving a
+       tail1 on A100); all other picks stay wave-130 (bitwise).
+       Rejected: enabling the wave-127 overlap for tail-free FFN picks at
+       nblk % 8 in {1,2,4} (gate tail_mode_f == 0) measured +10 ms at
+       N=544 (x=2 job is smaller than the A100 waves, async/poll overhead
+       exposed); the overlap gate keeps the qkv-tail condition.
+     - Measured (warm, independent processes via tlrun, 2 pairs o-n-n-o,
+       reps 4, load 3-8; TTFT ms): N=352 431.7/444.8 -> 424.4/425.1
+       (-1.6..-4.5 pct), N=528 643.2/650.8 -> 623.6/621.4 (-3.4..-4.5),
+       N=704 852.0/848.8 -> 826.0/816.8 (-2.7..-3.7); N=176 (x 3->2)
+       237.9 -> 237.5/237.7 neutral; zh single-rep N=352 433.8 -> 421.3,
+       528 642.3 -> 620.4, 704 834.0 -> 816.3.  Anchors unchanged (N=144
+       172.5/172.0 vs 172.7/171.7, N=336 394.9/395.3 vs 390.5/397.4,
+       N=544 643.0/652.2 vs 655.6/642.7, N=1024 1071.7/1067.5 vs
+       1072.8/1067.5).
+     - Correctness (w130b vs w131c, logits npy + greedy 16 ids): unchanged
+       picks bitwise 0.0 ids 16/16 (N=144/336/544/768/1024); changed
+       picks int8-class maxdiff 0.38-0.53 rel 1.55-2.63e-2 ids 16/16
+       (base 176/352/528/704; zh 352/528/704 0.49-0.52 rel 2.1-2.4e-2).
+     - Regression (TL_PRELOAD=1 via tlrun, 19:17:28-19:23:21 load 5.82):
+       cpu 9 files 88 passed, llvm 5 files 18 passed.
+     - Install: libime2bridge.so <- w131c 11ca66c5faa01fd62d00593fa712e283
+       (backup .pre-w131.so = w130b c96eb09e21a123ca79878d97b2f20e26);
+       libdense.so (w129 b79c9474e1b1ba967d446cd3123d796d) and libds7b.so
+       (w127 4aa526f5a575b128a5e251d3c6e70643) unchanged.  Smoke
+       (installed): ds1b N=176 237.8 (ids 572 264 12305 879), N=336 398.6,
+       N=528 627.4, N=1024 1082.4; qwen06 N=1024 440.4 ms pick 16/16,
+       N=1536 717.8; dense qwen17 N=445 528.5 pick 4/4; ds7b N=128 709.0.
+     - Harness /work/mahiru/tl-campaign/work/w131/ (cal.log, ab1.log,
+       ab2.log, corr/, corr_zh/, regress.log, smoke.log); NUC copy
+       ~/work/tilelang-w131/.
+     - Next: (a) attention N=1024 3.14 ms/layer still the largest non-GEMM
+       bucket; (b) ds1b qkvx stays gated to nblk % 8 == 0 tail-free picks
+       (job ~0.6+0.15x ms/layer), decoupling it with a qkv cost model is
+       untested; (c) qwen8 int8 knob / DS-7B blob decision unchanged.
