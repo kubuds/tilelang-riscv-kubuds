@@ -520,12 +520,16 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         // dense_prefill wave 99).  The last x blocks per layer run their whole
         // o_proj + FFN sublayer on the otherwise idle X100 host cores; the
         // int8 weights are the engine's repacked Q4_0 blobs requantized once
-        // per model.  Only full 8-block waves are touched (nblk % 8 == 0) so
-        // the wave-90 tail path and its bitwise outputs stay untouched, and
-        // auto needs >= 0.35 ms/layer gain.
+        // per model.  wave 130: the selector is no longer limited to
+        // nblk % 8 == 0; it considers every x whose A100 remainder nblk-x is a
+        // whole 8-block wave count (x = nblk % 8 + 8k), so non-wave-aligned
+        // lengths offload the partial wave (or replace the wave-90 tail) and
+        // run the remainder tail-free with the block kernel.  The base cost
+        // keeps charging the wave-90 tail for x=0.  Tail-leaving x was tried
+        // and rejected (N=768 nblk 48 x 12 was 29 ms slower than x=8), so the
+        // remaining blocks stay tail-free.  Auto still needs >= 0.35 ms/layer.
         int x100x = 0;
-        if (st2 && blk && !col2 && tail_mode == 0 && (nblk % 8) == 0 &&
-            g_x100 != 0 && !g_x100_denied) {
+        if (st2 && blk && !col2 && g_x100 != 0 && !g_x100_denied) {
             const int align_ok = ((HID % 256) == 0) && ((FF % 256) == 0) &&
                                  (((NH * HD) % 256) == 0) && (((NKV * HD) % 256) == 0);
             if (g_x100 > 0) {
@@ -544,15 +548,31 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 // (N=512 -7.8 pct, N=640 -9.1 pct), nblk 64/72 pick x=16
                 // (N=1024 -6.3 pct, N=1152 -4..6 pct), nblk 48/56 stay x=8
                 // (x=16 job 32.7 > 6-wave A100 28.8).
+                // wave 130: base charges the wave-90 tail (rem 1/2/4, nb>=9)
+                // with the ds1b tail costs implied by the wave-90/109
+                // clean-window deltas (tail1 1.58, tail2 2.66, tail4 3.21
+                // ms/layer vs A = 4.80 per full 8-block wave); candidates are
+                // tail-free (nblk-x multiple of 8).  Other constants are the
+                // wave-109 refit (job = 2.30 + 1.90x, contention 0.12*job,
+                // owrite 0.006*x).
                 const double A = 4.80;
                 const double X0 = 2.30, XPB = 1.90, CONT = 0.12, AC = 0.006;
-                const double base = (double)(nblk / 8) * A;
+                const double TL[8] = {0.0, 1.58, 2.66, 0.0, 3.21, 0.0, 0.0, 0.0};
+                const bool tail_ok = (g_blk < 0 && g_tail && st2);
+                auto acost = [&](int nb) -> double {
+                    const int r = nb & 7;
+                    if (tail_ok && nb >= 9 && (r == 1 || r == 2 || r == 4))
+                        return (double)(nb / 8) * A + TL[r];
+                    return (double)((nb + 7) / 8) * A;
+                };
+                const double base = acost((int)nblk);
                 double best = 1e30;
                 int bx = 0;
                 for (int x = 1; x < nblk && x <= 16; ++x) {
-                    const int na = (nblk - x + 7) / 8;
+                    const int nr = (int)nblk - x;
+                    if (nr & 7) continue;
                     const double job = X0 + (double)x * XPB;
-                    const double w = std::max((double)na * A + CONT * job, job) + AC * (double)x;
+                    const double w = std::max((double)(nr / 8) * A + CONT * job, job) + AC * (double)x;
                     if (w < best - 1e-9) { best = w; bx = x; }
                 }
                 if (best < base - 0.35) x100x = bx;
@@ -575,6 +595,11 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 }
             }
         }
+        // wave 130: when x100x > 0 the A100 FFN remainder nblk-x is a whole
+        // wave count, so the wave-90 tail launch is suppressed (with x100x ==
+        // 0 tail_mode_f == tail_mode, bitwise unchanged).
+        int tail_mode_f = (x100x > 0) ? 0 : tail_mode;
+        int tail_b0_f = (x100x > 0) ? 0 : tail_b0;
         // wave 111: X100 qkv GEMM+head offload for the same last x blocks as
         // the FFN job (qwen06 wave 96 / dense wave 99 path, extended to the
         // Qwen2 bias+rope head stage).  The A100 qkv kernel skips those blocks
@@ -917,12 +942,13 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 x100ffn::start(l, g_pa, a.fn[l], xb, nblk - x100x, nblk, n);
         } else if (x100x > 0) {
             x100x = 0;
+            tail_mode_f = tail_mode; tail_b0_f = tail_b0;
         }
         auto fc = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 0, nw, blk, 0, col2,
-                             tail_mode, tail_b0, oa16p, x100_lim);
+                             tail_mode_f, tail_b0_f, oa16p, x100_lim);
         if (blk && st2) {
             auto fc2 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l, 4, 8, 1, 0, 0,
-                                   tail_mode, tail_b0, oa16p, x100_lim);
+                                   tail_mode_f, tail_b0_f, oa16p, x100_lim);
             if (!fc2.valid()) fprintf(stderr, "ds1b_prefill: ffn stream2 launch not admitted\n");
             fc.sync();
             fc2.sync();
@@ -935,13 +961,13 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         } else {
             fc.sync();
         }
-        if (tail_mode) {
+        if (tail_mode_f) {
             auto ft0 = st->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l,
-                                  0, 4, 0, 0, 0, tail_mode, tail_b0, oa16p, x100_lim);
+                                  0, 4, 0, 0, 0, tail_mode_f, tail_b0_f, oa16p, x100_lim);
             if (!ft0.valid()) fprintf(stderr, "wave90: ffn tail stream0 launch not admitted\n");
-            if (tail_mode == 2 || tail_mode == 4) {
+            if (tail_mode_f == 2 || tail_mode_f == 4) {
                 auto ft1 = st2->launch(spert::Grid{4u}, ffn_kernel, &a, g_qa, a_row, xb, g_pa, n, l,
-                                       4, 4, 0, 1, 0, tail_mode, tail_b0, oa16p, x100_lim);
+                                       4, 4, 0, 1, 0, tail_mode_f, tail_b0_f, oa16p, x100_lim);
                 if (!ft1.valid()) fprintf(stderr, "wave90: ffn tail stream1 launch not admitted\n");
                 ft0.sync();
                 ft1.sync();
@@ -950,7 +976,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             }
         }
         if (x100x > 0) x100ffn::wait();
-        if ((blk || tail_mode) && l == NL - 1) {
+        if ((blk || tail_mode_f) && l == NL - 1) {
             auto fh = st->launch(
                 spert::Grid{4u},
                 [](spert::Context * ctx, Args * a, uint8_t * qa, size_t a_row, float * xb, int n) {
