@@ -6074,3 +6074,57 @@ variant is the only lever left for the near-tie flips.
        bucket; (b) ds1b qkvx stays gated to nblk % 8 == 0 tail-free picks
        (job ~0.6+0.15x ms/layer), decoupling it with a qkv cost model is
        untested; (c) qwen8 int8 knob / DS-7B blob decision unchanged.
+
+162. wave 132 (2026-12-29): ds1b prefill qkv X100 offload decoupled from
+     the FFN pick with its own cost model (riscv/ds1b_prefill.cpp).
+     - Background: wave 131 left qkvx tied to a tail-free FFN pick
+       (nblk % 8 == 0 and nblk - x100x a whole wave count), so every
+       non-wave-aligned length ran qkv only on the A100.
+     - Clean-window forced-xq sweep (N=144..1152, qkv phase/28, overlap
+       off, 2 reps, independent processes via tlrun; sweep2/3/4 logs):
+       A100 qkv A(nb) = 0.15 + 0.0493*nb ms/layer (tail1/2/4 =
+       0.15/0.19/0.25, rem 3/5/6/7 costs a full wave); X100 qkv job
+       J(x) = 0.42 + 0.155x ms/layer (measured 0.69/1.05/1.35/1.66/
+       1.9/2.2/2.75 at x=2..16); contention C = 0.15*job on the A100
+       qkv phase.  Measured optima at nblk 32/33/34/36/40/44/48/56/64/
+       72 are x 8/6-8/6-8/8/8/8-12/8/8-12/10-16/16.
+     - Change: qkvx is scanned independently of x100x (x <= 16, gain
+       over x=0 >= 0.05 ms/layer, tail-leaving x only when >= 0.08
+       ms/layer better than the tail-free pick).  All nblk % 8 == 0
+       picks stay the wave-131 x100x (bitwise anchors); 99 other nblk
+       gain a qkvx.  The wave-127/131 overlap gate keeps the wave-131
+       qkv-tail rule via a separate ov_tail_mode so the decoupling does
+       not flip the attention overlap timing.
+     - Measured TTFT (warm, independent processes o-n-n-o, reps 3,
+       22:58-23:02, load 4.25): N=144 171.8 -> 167.8 (-2.3 pct),
+       176 236.8 -> 234.9, 336 406.8 -> 385.4 (-5.3 pct, qkv
+       36.0 -> 30.2 ms), 480 513.0 -> 503.8 (-1.2 pct, qkv
+       46.8 -> 44.3), 528 635.4 -> 633.7, 544 651.2 -> 648.1,
+       576 669.5 -> 669.5, 608 703.7 -> 697.0 (-1.0 pct, qkv
+       58.1 -> 52.5), 704 829.1 -> 826.2, 864 1036.8 -> 1021.3
+       (-1.5 pct, qkv 81.2 -> 71.5), 928 1054.5 -> 1052.3 (qkv
+       87.2 -> 76.2); N=352 425.9 -> 429.7 (+0.9 pct, qkv +0.4 ms,
+       ffn drift).  Anchors with unchanged picks (768/896/1024/1152)
+       stay bitwise and are within 1.3 pct drift; N=1024 1077.6 ->
+       1063.7 shows the drift scale.
+     - Correctness (w131 vs w132c, logits npy + greedy 16 ids):
+       unchanged picks bitwise 0.0 ids 16/16 (768/896/1024/1152);
+       changed picks int8-class maxdiff 0.34-0.80 rel 1.5-4.2e-2 ids
+       16/16 (base 144/176/336/352/480/528/544/576/608/704/864/928;
+       zh 176/336/528/544/704/864).  zh N=1024 bitwise.
+     - Regression (TL_PRELOAD=1 via tlrun, 23:05:40-23:11:32 load
+       10.43): cpu 9 files 88 passed, llvm 5 files 18 passed.
+     - Install: libime2bridge.so <- w132c 090be0d337bdadb0a493ecb5f0cb93d5
+       (backup .pre-w132.so = w131c 11ca66c5faa01fd62d00593fa712e283);
+       libdense.so (w129 b79c9474e1b1ba967d446cd3123d796d) and
+       libds7b.so (w127 4aa526f5a575b128a5e251d3c6e70643) unchanged.
+       Smoke (installed): ds1b N=176 236.3 (ids 572 264 12305 879),
+       336 380.7, 528 629.7, 1024 1068.3; qwen06 N=1024 442.0 ms pick
+       16/16, N=1536 720.8; dense qwen17 N=445 532.1 pick 4/4; ds7b
+       N=128 709.2.
+     - Harness /work/mahiru/tl-campaign/work/w132/ (sweep2/3/4.log,
+       ab.log, corr/, corr_zh/, regress.log, smoke.log); NUC copy
+       ~/work/tilelang-w132/.
+     - Next: (a) attention N=1024 3.14 ms/layer still the largest
+       non-GEMM bucket; (b) qwen06 / dense qkv selectors unchanged;
+       (c) DS-7B blob / qwen8 int8 knob unchanged.

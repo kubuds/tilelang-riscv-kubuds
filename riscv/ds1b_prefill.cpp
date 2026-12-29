@@ -642,18 +642,66 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         // the FFN job (qwen06 wave 96 / dense wave 99 path, extended to the
         // Qwen2 bias+rope head stage).  The A100 qkv kernel skips those blocks
         // and attention waits for the X100 job before launching.
-        // wave 131: qkvx stays tied to a tail-free FFN pick (nblk % 8 == 0 and
-        // nblk - x100x a whole wave count), same reach as wave 130;
-        // tail-leaving FFN picks keep qkvx = 0.
+        // wave 131 tied qkvx to a tail-free FFN pick (nblk % 8 == 0 and
+        // nblk - x100x a whole wave count).
+        // wave 132 decouples qkvx from the FFN pick with its own cost model.
+        // Clean-window forced-xq sweep (N=144..1152, qkv phase/28, overlap
+        // off, 2 reps, independent processes via tlrun): A100 qkv
+        // A(nb) = 0.15 + 0.0493*nb ms/layer (tail1/2/4 = 0.15/0.19/0.25,
+        // rem 3/5/6/7 costs a full wave); X100 qkv job J(x) = 0.42 + 0.155x
+        // ms/layer; while the job runs the A100 qkv phase slows by C*job
+        // with C = 0.15.  The scan takes the tail-free pick unless a
+        // tail-leaving x wins by >= 0.08 ms/layer, needs >= 0.05 ms/layer
+        // over x = 0 and x <= 16.  Every nblk % 8 == 0 pick stays the
+        // wave-131 x100x (bitwise anchors); non-wave-aligned nblk gain a
+        // qkvx (the measured optima at nblk 32..72 are x 8..16).
         int qkvx = 0;
-        if (x100x > 0 && g_x100_qkv && blk && !col2 && (nblk % 8) == 0 &&
-            ((nblk - x100x) % 8) == 0 && g_qf16 && g_hfuse && a.KC16 && a.VC16) {
+        if (x100x > 0 && g_x100_qkv && blk && !col2 &&
+            g_qf16 && g_hfuse && a.KC16 && a.VC16) {
             const char * qkx = getenv("TL_PREFILL_X100_QKVX");
             const int qkforce = (qkx && atoi(qkx) > 0) ? atoi(qkx) : 0;
-            qkvx = qkforce > 0 ? std::min(qkforce, (int)nblk - 1) : x100x;
+            if (qkforce > 0) {
+                qkvx = std::min(qkforce, (int)nblk - 1);
+            } else if (g_x100 > 0) {
+                qkvx = x100x;
+            } else {
+                const double B0 = 0.15, B1 = 0.0493;
+                const double J0 = 0.42, J1 = 0.155, CQ = 0.15;
+                auto qacost = [&](int nb) -> double {
+                    if (nb <= 0) return 0.0;
+                    const int r = nb & 7;
+                    if (r == 0) return B0 + B1 * (double)nb;
+                    const double t = r == 1 ? 0.15 : (r == 2 ? 0.19 : (r == 4 ? 0.25 : -1.0));
+                    if (t >= 0.0) return B0 + B1 * (double)(nb - r) + t;
+                    return B0 + B1 * (double)(nb + (8 - r));
+                };
+                auto qcost = [&](int x) -> double {
+                    if (x <= 0) return qacost((int)nblk);
+                    const double job = J0 + J1 * (double)x;
+                    const double a100 = qacost((int)nblk - x);
+                    return std::max(a100 + CQ * job, job);
+                };
+                const double base = qcost(0);
+                double bt = 1e30, ba = 1e30;
+                int bxt = 0, bxa = 0;
+                for (int x = 1; x < nblk && x <= 16; ++x) {
+                    const double w = qcost(x);
+                    if (((nblk - x) % 8) == 0 && w < bt - 1e-9) { bt = w; bxt = x; }
+                    if (w < ba - 1e-9) { ba = w; bxa = x; }
+                }
+                if (bxa != bxt && bt - ba < 0.08) { bxa = bxt; ba = bt; }
+                if (bxa > 0 && base - ba >= 0.05) qkvx = bxa;
+            }
         }
         int tail_mode = 0, tail_b0 = 0;        // qkv
         int tail_mode_f = 0, tail_b0_f = 0;    // ffn
+        int ov_tail_mode = 0, ov_tail_b0 = 0;  // wave 132: overlap gate keeps
+                                               // the wave-131 qkv tail rule
+        {
+            const int ov_nb = (x100x > 0 && (nblk % 8) == 0 && ((nblk - x100x) % 8) == 0)
+                              ? (int)nblk - (int)x100x : (int)nblk;
+            tail_of(ov_nb, &ov_tail_mode, &ov_tail_b0);
+        }
         tail_of((int)(qkvx > 0 ? nblk - qkvx : nblk), &tail_mode, &tail_b0);
         tail_of((int)(x100x > 0 ? nblk - x100x : nblk), &tail_mode_f, &tail_b0_f);
         const int qlim = qkvx > 0 ? nblk - qkvx : 0;
@@ -706,7 +754,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
         if (g_oa16) tl_prefill_attn_set_a16(g_oa16_buf, n);
         if (x100x > 0) tl_prefill_attn_set_owrite(16 * (nblk - x100x));
         int handled = 0;
-        if (g_overlap && x100x > 0 && x100ffn::ready() && blk && !col2 && tail_mode == 0 && st2 &&
+        if (g_overlap && x100x > 0 && x100ffn::ready() && blk && !col2 && ov_tail_mode == 0 && st2 &&
             (attn_qbs > 1 || attn_qs > 1)) {
             const int qb_first = (16 * (nblk - x100x)) / 64;
             const int nqb_att = npad / 64;
