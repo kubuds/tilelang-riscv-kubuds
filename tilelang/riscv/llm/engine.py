@@ -706,10 +706,15 @@ class Engine:
                     raise RuntimeError("batched prefill disabled for large models")
                 if os.environ.get("TL_NO_BATCH"):
                     raise RuntimeError("batched prefill disabled by TL_NO_BATCH")
-                self.f_layer_m8 = tilelang.compile(build_layer_m8(m, maxseq),
-                                                   out_idx=None,
-                                                   execution_backend="tvm_ffi")
+                # The RVV Q8 GEMV template is hardwired to M=8 (the IME2 path is
+                # the only one with selectable MR plans), so TL_MR only applies
+                # to ime2q4 blobs; keep the row count pinned here.
+                self.MR = 8
+                self.f_layer_m8 = tilelang.compile(
+                    build_layer_m8(m, maxseq, MR=self.MR), out_idx=None,
+                    execution_backend="tvm_ffi")
                 self.pref_plans = {self.MR: self.f_layer_m8}
+                print(f"[engine] batched prefill on, MR={self.MR}", flush=True)
             except Exception as exc:  # noqa: BLE001
                 # ime2q4 builds its own M=4 program below; only the RVV path can
                 # legitimately end up here.
@@ -813,5 +818,18 @@ class Engine:
 
 
 def load_tokenizer(path: str):
-    from tokenizers import Tokenizer
-    return Tokenizer.from_file(path)
+    """Qwen3 tokenizer from tokenizer.json.
+
+    Prefers the Rust ``tokenizers`` package; falls back to the pure-python
+    implementation in ``mini_tokenizer`` on boards where it cannot be
+    installed (riscv64 has no wheel and building it needs a Rust toolchain).
+    Both read the same file; encode is exact for ASCII prompts, decode always.
+    """
+    try:
+        from tokenizers import Tokenizer
+
+        return Tokenizer.from_file(path)
+    except ImportError:
+        from .mini_tokenizer import MiniTokenizer
+
+        return MiniTokenizer(path)
