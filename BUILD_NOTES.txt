@@ -6527,3 +6527,71 @@ variant is the only lever left for the near-tie flips.
        scan (~18 min) and ship the dense x cap raise with a high-x penalty;
        (b) attention N<=1024 floors; (c) qwen8 int8 knob / DS-7B blob
        unchanged.
+169. wave 139 (2026-12-31 dawn): dense X100 state gate for the x cap (normal
+     state enables xcap 24, slow state keeps the wave-135 cap 12); slow-state
+     forced-x scan to x=24.
+     - Background: wave 138 deferred the dense cap raise (12 -> 24) until a
+       normal-window scan, but the board stayed in the slow X100 team-GEMM
+       state all night.  State audit at 03:04-03:43: bench/w138_state_check.py
+       reads qwen17 gate 552.5 GFLOPS (0.69x), qwen25 536.1 (0.74), qwen4
+       495.8 (0.77), llama 451.5 (0.76); both probe binaries (w125_probe_now
+       and the rebuilt /tmp one) give 548-564, P=16 and P=32 the same, xb=1/2/
+       4/8/16 = 382/481/529/557/579 GFLOPS, freq sampled 200x = 2000000 kHz
+       during the run (userspace, max 2.15 GHz, boost 2.4 available but off),
+       MADV_HUGEPAGE / MADV_NOHUGEPAGE 551/547 vs default 561 (no THP effect),
+       no apt/OTA/kernel change since boot (uptime 82 d), no other process on
+       the board (FlagGems w296 ALLDONE 03:41:47).  Engine qwen06 N=1024
+       552.4 ms (qkv 138.9, attn 95.6, ffn 317.8, busy/l 12.60) vs 438-442
+       normal (w136, busy/l 8.50); N=1088 567.4 ms.  The state can also flip
+       to normal for a short window: one auto qwen17 N=1024 rep at 04:11 saw
+       job 26.9 ms (ratio 1.00 to the wave-134 model) and 46.4 ms/layer total,
+       then 04:14 was slow again (ratio 1.5-1.7).
+     - Slow-state forced-x scan (w138_scan.py, xs=10..24, N=1024/1536/2048, reps 2,
+       independent processes via guard; logs scan_s17/s25/s4/sl): min TTFT ms
+       per model/N at the measured best x and at x=12:
+         qwen17 N=1024 x10 1263.6 vs x12 1446.3; N=1536 x12 1902.1 (x10 1952,
+           x14 1916, x16 1986, x20 2317); N=2048 x16 2609.3 (x12 2674, x18 2628,
+           x24 2943).
+         qwen25 N=1024 x10 2569.9 vs x12 2805.9; N=1536 x12 3768.0 (x10 3858);
+           N=2048 x12 5198.6 (x16 5323.5).
+         qwen4  N=1024 x10 3402.5 vs x12 3793.4; N=1536 x12 5133.5 (x10 5281);
+           N=2048 x16 7326.7 (x12 7426.5).
+         llama  N=1024 x10 2715.7 vs x12 3018.6; N=1536 x12 3906.3 (x10 4040);
+           N=2048 x14 5551.5 (x16 5558, x12 5604).
+       The job time is not linear in x across N at high x (qwen17 x=24 xbusy
+       67.3/72.3/83.6 ms at N=1024/1536/2048, x=10 35.7/34.6/34.3): the slow
+       state adds a large first-block intercept and an N-dependent slowdown at
+       high x, so the cap raise under the wave-134 constants would pick x=20/24
+       at N>=1536 and regress (examples above).
+     - Change (riscv/dense_prefill.cpp): in auto mode (g_x100 < 0), after each
+       FFN wait the engine snapshots busy_ms/blocks before wait() and compares
+       db with jpred = XFn + dk*XPcn + (dk-1)*XPt (the shape constants are
+       stashed when the pick is computed).  2 consecutive ratios <= 1.20 set
+       g_xcal_mode = 1 (normal, xcap 24); 2 consecutive >= 1.35 set 2 (slow,
+       xcap 12); otherwise the counters reset; mode 0 (start) uses xcap 12.
+       The five x loops, the wave-128 tail-up guard/xtop and the final clamp
+       use xcap.  TL_PREFILL_X100_STATE=1|2 forces the mode; a one-line stderr
+       message reports each transition.  Slow-state picks are exactly the
+       wave-135 chain (cap 12).
+     - Validation (libdense.w139.so 781ce9b43715884e6d7074783fbfdc46 installed,
+       backup .pre-w139.so = w137 e9a6430414830997ed2f574df82c64d2):
+       auto/slow qwen17 N=1024/1536/2048 pick 12/12, logits maxdiff 0.0
+       bitwise, greedy ids 16/16 at 1024/1536 (N=2048 MAXT=2048 cannot decode;
+       logits 0.0).  Forced normal state=1: qwen17 N=1280 16/16, N=1536 20/20
+       (maxdiff 0.581/1.152, rel 1.9e-2/2.8e-2, ids 16/16); qwen25 16/16 and
+       20/22 (0.412/0.386, ids 16/16); llama 16/15 and 16/16 (0.195/0.195,
+       ids 16/16).  Slow-state timings of the cap-24 picks are worse as
+       expected (qwen17 N=1536 2321 vs 1924 ms), hence the gate.
+     - Regression (TL_PRELOAD=1 via tlrun, per file): cpu 9 files 88 passed,
+       llvm 5 files 18 passed (14 files 106).  Smoke (installed): qwen17 N=445
+       pick 4/4 550.6 ms ids0 19, N=1024 pick 12/12 1455.7 ms ids0 315; gate
+       printed "X100 state slow (ratio 2.02), xcap 12".
+     - Harness /work/mahiru/tl-campaign/work/w139/ (w139_corr2.py, w139_cmp2.py,
+       w139_regress.py, scan139.sh, build_w139.sh, logs/, corr/), NUC copy
+       ~/work/tilelang-w139/.
+     - Next: (a) root-cause the slow X100 state (freq/THP/pin/compile already
+       excluded; the probe reads 0.69x while single-thread vmadot and A100
+       phases are normal); (b) in the slow state the N=1024 optimum is x=10
+       (9-14 pct TTFT win; x=8 not scanned) but a state-aware job model needs
+       the N-dependent high-x term above; (c) qwen8 int8 knob / DS-7B blob
+       unchanged.

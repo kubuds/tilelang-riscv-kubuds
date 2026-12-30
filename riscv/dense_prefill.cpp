@@ -186,6 +186,19 @@ static int g_x100_qkvo = 1;          // wave 123: q/k/v-only offload when the FF
 static int g_x100_a8 = 1;            // wave 114: attention epilogue writes the X100 o_proj A8 blocks (0 disables)
 static int g_x100_capmb = 4600;      // wave 99: int8 weight blob cap in MB (0 = unlimited)
 static int g_x100_denied = 0;        // one-shot stderr guard for cap / build refusal
+// wave 139: board-state gate for the X100 FFN/qkv offload.  The X100 team
+// GEMM path has two measured states (wave 128 / 138 / 139): in the slow
+// state the team jobs take ~1.3-1.5x longer (large first-block intercept)
+// while the A100 phases stay unchanged.  The selector measures the ratio
+// between the observed job time and the wave-134 model prediction after
+// each FFN job: normal (ratio <= 1.20) enables the extended x search
+// (xcap 24, wave 138 intent); slow (ratio >= 1.35) keeps the wave-135 cap
+// 12 picks unchanged.  g_xcal_mode: 0 unknown (cap 12), 1 normal (cap 24),
+// 2 slow (cap 12).  TL_PREFILL_X100_STATE=1|2 forces the mode for tests.
+static int g_xcal_mode = 0;
+static int g_xcal_ok = 0, g_xcal_bad = 0;
+static int g_xcal_force = 0;
+static double g_xcal_xfn = 0.0, g_xcal_xpcn = 0.0, g_xcal_xpt = 0.0;
 static double g_attn_ms = 0.0, g_total_ms = 0.0, g_qkv_ms = 0.0, g_ffn_ms = 0.0;
 static double g_fb[8] = {0};
 static double g_qb[8] = {0};
@@ -411,6 +424,11 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     if (const char * e = getenv("TL_PREFILL_X100_QKVO")) g_x100_qkvo = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_X100_A8")) g_x100_a8 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_X100_CAPMB")) g_x100_capmb = atoi(e);
+    if (const char * e = getenv("TL_PREFILL_X100_STATE")) {
+        g_xcal_force = atoi(e);
+        if (g_xcal_force == 1) g_xcal_mode = 1;
+        else if (g_xcal_force == 2) g_xcal_mode = 2;
+    }
     if (const char * e = getenv("TL_PREFILL_X100_PB")) x100ffn::set_panel_budget((size_t)atoll(e));
     if (const char * e = getenv("TL_PREFILL_X100_RGO")) x100ffn::set_rgo(atoi(e));
     if (const char * e = getenv("TL_PREFILL_OVERLAP")) g_overlap = atoi(e) ? 1 : 0;
@@ -662,6 +680,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
             if (nblk == 4) blk = 0;
             if (nblk >= 2 && nblk <= 4) col2 = 1;
         }
+        const int xcap = (g_xcal_mode == 1) ? 24 : 12;   // wave 139: state-gated cap
         // wave 99: X100 host helper (ported from qwen06 waves 95-98). The last
         // x blocks per layer run their complete o_proj+FFN sublayer (and, on
         // qk-norm models, their q/k/v GEMMs) on the otherwise idle X100 host
@@ -758,7 +777,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                     // qwen17 N=1088 -6.5 pct (1416 -> 1325 ms), llama N=1344
                     // -9.6 pct (3844 -> 3475 ms), greedy ids identical on all
                     // three (x 4 -> 12 removes one A100 wave for nblk = 4 mod 8).
-                    for (int x = 1; x < nblk && x <= 12; ++x) {
+                    for (int x = 1; x < nblk && x <= xcap; ++x) {
                         // wave 102: dense auto only takes whole-wave x values (no
                         // tail-mode reliance): qwen4 x=4 at N=512 and x=6 at N=768
                         // measured 8 and 5 pct SLOWER, qwen25 x=6 at N=1024 1.6 pct
@@ -805,6 +824,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 else if (hid <= 2048) { XFn = 1.69; XPcn = 0.05017 * Mff; }
                 else if (hid <= 2560) { XFn = 3.31; XPcn = 0.05954 * Mff; }
                 else { XFn = 4.04; XPcn = 0.05985 * Mff; }
+                g_xcal_xfn = XFn; g_xcal_xpcn = XPcn; g_xcal_xpt = XPt;
                 if (XFn != XF || XPcn != XPc) {
                     double best_n = 1e30;
                     const int bx_n = xpick(XFn, XPcn, &best_n);
@@ -829,8 +849,8 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 // llama N=176 597->498 (-16.7 pct), qwen25 N=352 926->853
                 // (-7.9 pct), qwen17 N=1024 1244->1213 (-2.5 pct), qwen4 N=1024
                 // 3155->3068 (-2.7 pct).
-                if (bx_new < 12 && (int)nblk > bx_new + 1) {
-                    const int xtop = ((int)nblk - 1 < 12) ? (int)nblk - 1 : 12;
+                if (bx_new < xcap && (int)nblk > bx_new + 1) {
+                    const int xtop = ((int)nblk - 1 < xcap) ? (int)nblk - 1 : xcap;
                     double best_t = 1e30;
                     int bx_t = 0;
                     for (int x = bx_new + 1; x <= xtop; ++x) {
@@ -895,7 +915,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                     };
                     double best_m = mcost(0);
                     int bx_m = 0;
-                    for (int x = 1; x < nblk && x <= 12; ++x) {
+                    for (int x = 1; x < nblk && x <= xcap; ++x) {
                         const double w = mcost(x);
                         if (w < best_m - 1e-9) { best_m = w; bx_m = x; }
                     }
@@ -1003,14 +1023,14 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 const double base_q = acost((int)nblk, Aq, tq);
                 double best_q = base_q;
                 int bqx = 0;
-                for (int x = 1; x < nblk && x <= 12; ++x) {
+                for (int x = 1; x < nblk && x <= xcap; ++x) {
                     const double wq = qcost(x, XQF, XQPc, 0.06);
                     if (wq < best_q - 1e-9) { best_q = wq; bqx = x; }
                 }
                 const double XQFo = Mq * 1.016 / 14.8, XQPco = 0.058 * Mq;
                 double best_o = base_q;
                 int bqo = 0;
-                for (int x = 1; x < nblk && x <= 12; ++x) {
+                for (int x = 1; x < nblk && x <= xcap; ++x) {
                     const double wq = qcost(x, XQFo, XQPco, 0.100);
                     if (wq < best_o - 1e-9) { best_o = wq; bqo = x; }
                 }
@@ -1060,7 +1080,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 };
                 double b2 = qcost2(0);
                 int bx2 = 0;
-                for (int x = 1; x < nblk && x <= 12; ++x) {
+                for (int x = 1; x < nblk && x <= xcap; ++x) {
                     const double w = qcost2(x);
                     if (w < b2 - 1e-9) { b2 = w; bx2 = x; }
                 }
@@ -1514,7 +1534,32 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 ft0.sync();
             }
         }
+        double xcal_b = 0.0; long xcal_k = 0;
+        if (x100x > 0 && g_x100 < 0) { xcal_b = x100ffn::busy_ms(); xcal_k = x100ffn::blocks(); }
         if (x100x > 0) x100ffn::wait();
+        if (x100x > 0 && g_x100 < 0 && g_xcal_force == 0 && g_xcal_xpcn > 0.0) {
+            const double db = x100ffn::busy_ms() - xcal_b;
+            const double dk = (double)(x100ffn::blocks() - xcal_k);
+            const double jpred = g_xcal_xfn + dk * g_xcal_xpcn + (dk - 1.0) * g_xcal_xpt;
+            if (dk > 0.5 && db > 0.0 && jpred > 0.5) {
+                const double ratio = db / jpred;
+                if (ratio <= 1.20) {
+                    g_xcal_bad = 0;
+                    if (++g_xcal_ok >= 2 && g_xcal_mode != 1) {
+                        g_xcal_mode = 1;
+                        fprintf(stderr, "dense_prefill: X100 state normal (ratio %.2f), xcap 24\n", ratio);
+                    }
+                } else if (ratio >= 1.35) {
+                    g_xcal_ok = 0;
+                    if (++g_xcal_bad >= 2 && g_xcal_mode != 2) {
+                        g_xcal_mode = 2;
+                        fprintf(stderr, "dense_prefill: X100 state slow (ratio %.2f), xcap 12\n", ratio);
+                    }
+                } else {
+                    g_xcal_ok = 0; g_xcal_bad = 0;
+                }
+            }
+        }
         if ((blk || tail_mode || tail_mode_f) && l == nl - 1) {
             auto fh = st->launch(
                 spert::Grid{4u},
