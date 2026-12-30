@@ -49,7 +49,7 @@ _COMPILER = shlex.split(os.environ.get("CC", "gcc"))
 _PROBE_SRC = "int main(void) { return 0; }"
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _gcc_accepts(flag: str) -> bool:
     """True when the host gcc accepts ``flag`` (compiled probe, cached)."""
     try:
@@ -188,6 +188,16 @@ def get_compile_flags(target: Target) -> list[str]:
         # TileLang kernel must not inherit (it changes the assembler's view of
         # the ISA and has no business in the RVV fallback).
         lib_dir = Path(__file__).resolve().parents[2] / "build" / "lib"
+        lib = lib_dir / "libtl_riscv_ime2.so"
+        if not lib.exists():
+            # Fail here rather than at the link step: "cannot find -ltl_riscv_ime2"
+            # gives no hint that the cause is either a board without the matrix
+            # unit or a build whose vmadot probe was false.
+            raise FileNotFoundError(
+                f"ime2=True needs {lib}, but this build did not produce it "
+                "(the CMake probe TL_HAVE_XSMTVDOTII was false, or the board has no IME2 unit); "
+                "drop ime2 or use a preset for a board that has one"
+            )
         flags.append("-DTL_RISCV_IME2=1")
         flags += [
             "-Wl,--no-as-needed",
