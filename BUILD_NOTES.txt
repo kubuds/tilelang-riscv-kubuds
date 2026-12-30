@@ -6595,3 +6595,69 @@ variant is the only lever left for the near-tie flips.
        (9-14 pct TTFT win; x=8 not scanned) but a state-aware job model needs
        the N-dependent high-x term above; (c) qwen8 int8 knob / DS-7B blob
        unchanged.
+
+170. wave 140 (2026-12-31): root cause of the wave-128/138 slow X100 state (rtw89_pci
+     IRQ storm on one CPU) + normal-state validation of the wave-139 cap-24 picks
+     (no engine source change).
+     - Root cause: /proc/interrupts showed rtw89_pci firing ~10,600 interrupts/s on
+       CPU 2 (count 521.9M at 06:36, +53k in 5 s), effective affinity CPU 2, irq/114-
+       rtw89_pci SCHED_FIFO prio 50; the WiFi interface had associated at 17:47 on
+       12-30 (13 h earlier), matching the slow-state window, with no traffic (wlan
+       rx_packets flat over 5 s).  The 7-worker X100 team (x100_ffn.h worker_main pins
+       CPU_SET(tid), CPUs 0-6) has one worker on the storm CPU; it loses its core and
+       every pthread_barrier_wait waits for it.  Probe (bench/w140_skip2_probe.cpp,
+       same w125_probe shape, workers pinned {0,1,3,4,5,6,7}): qwen17 gate 6144x2048
+       base 544.8 GFLOPS vs skip2 832.9, qwen25 526.3 vs 770.7, qwen4 488.5 vs 667.7,
+       llama 448.3 vs 614.8.  Moving /proc/irq/114/smp_affinity_list to CPU 7 moved
+       the slow core with it (base 825-842, skip2 540-558), confirming causality.
+       Single-thread vmadot and the A100 phases never noticed because they are not
+       on the storm CPU; the L2-resident 7-thread probe stays normal because its
+       ~1 us bursts do not build up the barrier wait.
+     - Fix: ip link set wlP4p1s0 down and up re-associated to another BSSID
+       (d8:31:2c:c0:d0:68), IRQ rate fell to ~40-100/s; engine back to normal:
+       qwen06 N=1024 437.8/437.9 ms (qkv 100.2 attn 93.7 ffn 243.8, busy/l 8.33,
+       stages 1.626 0.215 3.662 0.628 2.124; w136 baseline 438-442), dense qwen17
+       N=1024 auto 1197.9 ms (xbusy 26.79, ffn 32.40; w135 1221.7), state check
+       1.02-1.06x NORMAL.  The IRQ affinity was restored to 0-7 after the test.
+       bench/w138_state_check.py now samples /proc/interrupts (2 s) and prints
+       IRQ_STORM cpuN name rate/s for any single-CPU IRQ >= --irq-rate (default
+       2000/s); its docstring records the root cause.  Harness w140/ops.log.
+     - Normal-state validation of the wave-139 state gate (board normal now):
+       forced-x sweeps (w138_scan.py, xs=-1,12,16,20,24, N=1024/1280/1536/2048,
+       reps 2, independent processes via guard; logs scan140_s17/s25/s4/sl):
+       auto picks at N>=1280 are the cap-24 chain and beat x=12 in every model:
+       qwen17 N=1280 1487.8 vs 1542.3, N=1536 1812.8 vs 1915.5, N=2048 2484.4 vs
+       2655.6; qwen25 N=1280 2809.3 vs 2906.6, N=1536 3532.3 vs 3711.7, N=2048
+       5097.1 vs 5414.5; qwen4 N=1280 3953.7 vs 4048.2, N=1536 4924.0 vs 5031.4,
+       N=2048 6801.5 vs 7155.1; llama N=1280 3022.9 vs 3071.8, N=1536 3774.6 vs
+       3897.9, N=2048 5281.1 vs 5504.2.  N=1024 auto stays at x=12 in all four
+       (qwen17 1202.1, qwen25 2293.1, qwen4 3089.6, llama 2396.3 ms).
+     - Drift-controlled in-process A/B (w135_diag.py --pairs, auto vs forced, reps
+       2-3, alternating): qwen17 1280 auto 16/16 vs 12/12 dmed +56.1 ms (auto
+       faster, md 0.581); 2048 auto 23/23 vs 12/12 +191.2 ms (md 0.528); qwen25 2048
+       auto 24/24 vs 12/12 +352.9 ms (md 0.435); qwen25 1536 auto 20/22 vs 16/16
+       -25.1 ms (forced 16 faster by 0.7 pct, the only miss: the N=1536 optimum is
+       x=16, model picks 20); qwen4 2048 auto vs forced 24/24 dmed -25.3 ms with
+       md 0.000 (the sweep 6801 vs 7206 gap was cross-arm drift); qwen17 1024 auto
+       12/14 vs 12/12 +2.8 ms and qwen25 1024 auto 12/14 vs 12/12 +20.4 ms (qkv x=14
+       pick is neutral/positive, md 1.125/0.365).  The job cost at high x grows with
+       N even in the normal state (qwen17 x=24 xbusy 46.3 at N=1024 -> 55.8 at
+       N=2048; qwen25 78.5 -> 106.3; qwen4 102.5 -> 138.4; llama 107.8 -> 142.9),
+       which is why the wave-134 N=1024 fit overestimates at N=1024 and underprices
+       N=2048; the picks still hold.
+     - Regression (TL_PRELOAD=1 via tlrun, per file, 07:17:24-07:26:47, start load
+       4.57): cpu 9 files 88 passed, llvm 5 files 18 passed (14 files 106).
+       Smoke (installed w139 libdense + w137 bridge/ds7b, board normal): qwen06
+       N=1024 444.3 ms pick 16/16, dense qwen17 N=445 525.3 (pick 4/4) / N=1024
+       1203.8 (pick 12/12), ds1b N=176 236.9 ms, ds7b N=128 709.1 ms.
+     - No engine source or .so install (libdense w139 781ce9b4, libime2bridge w137
+       ef060200, libds7b w137 9d3b90f2 unchanged).  Repo changes:
+       bench/w140_skip2_probe.cpp (new), bench/w138_state_check.py (IRQ rate scan +
+       docstring), BUILD_NOTES 170.  Harness /work/mahiru/tl-campaign/work/w140/
+       (ops.log, wp_skip2.cpp, wp_base, wp_skip2, scan140.sh, scan140_s17/s25/s4/sl.log,
+       w140_regress.py, regress.log), NUC copy ~/work/tilelang-w140/.
+     - Next: (a) if the board is DEGRADED again, run bench/w138_state_check.py first
+       and check its IRQ lines (a WiFi re-association can restart the rtw89 storm;
+       down/up of wlP4p1s0 cleared it); (b) qwen25 N=1536 x=20 should be 16 (-0.7 pct;
+       an N-dependent job term would fix it, small); (c) qwen8 int8 knob / DS-7B
+       blob unchanged.
