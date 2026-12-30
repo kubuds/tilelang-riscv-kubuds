@@ -6,7 +6,7 @@ import os
 import sys
 from collections.abc import Callable
 
-import torch
+from tilelang._torch_compat import torch  # noqa: F401
 
 from tilelang.utils.device import Event, device_synchronize as _cuda_synchronize
 

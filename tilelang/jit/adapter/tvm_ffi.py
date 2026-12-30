@@ -12,7 +12,9 @@ from collections.abc import Callable
 import sys
 import threading
 
-import torch
+import numpy as np
+
+from tilelang._torch_compat import TORCH_AVAILABLE, numpy_dtype_of, torch  # noqa: F401
 from tilelang import tvm
 from tvm import runtime, tirx
 from tvm.target import Target
@@ -227,8 +229,13 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         current_device_functor = None
 
         # Convert TVM types to native Python types during initialization
-        # Convert tvm.DataType to torch.dtype for tensor creation
-        param_dtypes = [param.torch_dtype() for param in self.params]
+        # Convert tvm.DataType to torch.dtype for tensor creation.  On hosts
+        # without torch (RISC-V boards such as K1) outputs are allocated with
+        # numpy instead; see tilelang._torch_compat.
+        if TORCH_AVAILABLE:
+            param_dtypes = [param.torch_dtype() for param in self.params]
+        else:
+            param_dtypes = [numpy_dtype_of(str(param.dtype)) for param in self.params]
         # Convert TVM shape arrays to native Python lists
         param_shapes = []
 
@@ -243,8 +250,14 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                     native_shape.append(dim)
             tl_dtype = param.dtype
             if tl_dtype.bits < 8:
-                storage_dtype: dtype = dtype(param.torch_dtype())
-                native_shape[-1] = native_shape[-1] * tl_dtype.bits * tl_dtype.lanes // (storage_dtype.bits * storage_dtype.lanes)
+                if TORCH_AVAILABLE:
+                    storage_dtype: dtype = dtype(param.torch_dtype())
+                    storage_bits = storage_dtype.bits * storage_dtype.lanes
+                else:
+                    # No torch: outputs are numpy arrays, sub-byte storage is
+                    # always one byte per element (int8/uint8).
+                    storage_bits = numpy_dtype_of("int8").itemsize * 8
+                native_shape[-1] = native_shape[-1] * tl_dtype.bits * tl_dtype.lanes // storage_bits
             param_shapes.append(native_shape)
 
         dynamic_symbolic_map = self.dynamic_symbolic_map
@@ -331,18 +344,21 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                         else:  # Already converted to Python int during initialization
                             shape.append(s)
 
-                    if out_device is None:
-                        if current_device_functor is None:
-                            current_device_functor = self.get_current_device_functor()
-                        out_device = current_device_functor()
-
                     if len(shape) == 0:
                         param_name = self.params[i].name if hasattr(self.params[i], "name") else f"parameter_{i}"
                         raise ValueError(
                             f"Cannot create output tensor (name={param_name}) - 0-dimensional tensors are not supported. "
                             f"Expected shape: {shape}"
                         )
-                    tensor_list[i] = torch.empty(*shape, dtype=dtype, device=out_device)
+                    if TORCH_AVAILABLE:
+                        if out_device is None:
+                            if current_device_functor is None:
+                                current_device_functor = self.get_current_device_functor()
+                            out_device = current_device_functor()
+                        tensor_list[i] = torch.empty(*shape, dtype=dtype, device=out_device)
+                    else:
+                        # numpy fallback: no device placement, one host array.
+                        tensor_list[i] = np.empty(shape, dtype=dtype)
 
             if out_device is not None:
                 self._prepare_torch_device(out_device)

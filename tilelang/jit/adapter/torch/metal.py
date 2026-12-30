@@ -2,7 +2,7 @@ from __future__ import annotations
 from functools import wraps
 from collections.abc import Callable
 
-import torch
+from tilelang._torch_compat import torch  # noqa: F401
 from tvm import tirx
 
 from tilelang import tvm as tvm

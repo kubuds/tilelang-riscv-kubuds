@@ -132,9 +132,16 @@ def _disable_tvm_ffi_torch_c_dlpack(torch_module):
 
 @contextlib.contextmanager
 def _lazy_load_lib():
-    import torch  # preload torch to avoid dlopen errors
+    # Preload torch to avoid dlopen errors, but do not require it: RISC-V boards
+    # such as SpacemiT K1 have no torch build, and the CPU/RISC-V numpy path does
+    # not need one (see tilelang._torch_compat).
+    try:
+        import torch  # preload torch to avoid dlopen errors
+    except ImportError:
+        torch = None
 
-    _disable_tvm_ffi_torch_c_dlpack(torch)
+    if torch is not None:
+        _disable_tvm_ffi_torch_c_dlpack(torch)
 
     if sys.platform.startswith("win32"):
         yield

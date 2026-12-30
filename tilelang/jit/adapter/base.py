@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-import torch
+from tilelang._torch_compat import torch  # noqa: F401
 
 from tilelang.engine.param import KernelParam
 

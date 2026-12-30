@@ -1,6 +1,6 @@
 # cython: language_level=3
 
-import torch
+from tilelang._torch_compat import torch as torch
 cimport cython
 import ctypes
 from libc.stdint cimport int64_t, uintptr_t

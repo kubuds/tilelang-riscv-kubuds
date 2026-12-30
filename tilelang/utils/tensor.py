@@ -1,7 +1,7 @@
 """The profiler and convert to torch utils"""
 
 from enum import Enum
-import torch
+from tilelang._torch_compat import torch  # noqa: F401
 from tvm import tirx
 import numpy as np
 

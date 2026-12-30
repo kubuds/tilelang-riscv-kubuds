@@ -3,7 +3,7 @@ import logging
 from typing import Any
 from collections.abc import Callable
 
-import torch
+from tilelang._torch_compat import torch  # noqa: F401
 from tvm import tirx
 from tvm.target import Target
 

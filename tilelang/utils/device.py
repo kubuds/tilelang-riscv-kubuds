@@ -1,6 +1,6 @@
 import os
 
-import torch
+from tilelang._torch_compat import torch  # noqa: F401
 
 IS_CUDA = torch.cuda.is_available()
 

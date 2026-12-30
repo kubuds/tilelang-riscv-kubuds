@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Literal
 from collections.abc import Callable
 from functools import partial
-import torch
+from tilelang._torch_compat import torch  # noqa: F401
 from dataclasses import dataclass
 from tilelang.utils.tensor import (
     get_tensor_supply,

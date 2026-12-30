@@ -1,7 +1,7 @@
 from tilelang import tvm
 from tvm import ir
 import functools
-import torch
+from tilelang._torch_compat import torch  # noqa: F401
 import tvm_ffi
 from typing import Generic, TypeVar, TYPE_CHECKING
 from tvm import tirx

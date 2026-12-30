@@ -9,7 +9,7 @@ from functools import partial
 from math import isfinite
 from typing import Literal
 
-import torch
+from tilelang._torch_compat import torch  # noqa: F401
 
 from tilelang.utils.device import IS_CUDA, IS_NPU, Event, device_synchronize
 

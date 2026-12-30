@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import torch
+from tilelang._torch_compat import torch  # noqa: F401
 from tilelang import tvm as tvm
 from tvm.tirx import Buffer, IntImm, Var, PrimExpr
 import tilelang.language as T

@@ -22,7 +22,7 @@ from tqdm.auto import tqdm
 import logging
 import concurrent.futures
 import queue
-import torch
+from tilelang._torch_compat import torch  # noqa: F401
 import os
 import sys
 import json

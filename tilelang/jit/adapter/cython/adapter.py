@@ -3,7 +3,7 @@
 from __future__ import annotations
 import ctypes
 import logging
-import torch
+from tilelang._torch_compat import torch  # noqa: F401
 
 from typing import Any
 from collections.abc import Callable
