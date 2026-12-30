@@ -53,7 +53,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Only available/meaningful when the target has the V extension; an rv64gc
+ * translation unit (step-1 baseline, L-A tier chips) must not see it. */
+#if defined(__riscv_vector)
 #include <riscv_vector.h>
+#endif
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -169,6 +173,7 @@ static inline void gemm_f32_impl(int M, int N, int K, const float *A,
   if (M <= 0 || N <= 0 || K <= 0) {
     return;
   }
+#if defined(__riscv_vector)
   const int panel_n = 256;
   const int MR = 8;
 
@@ -263,6 +268,28 @@ static inline void gemm_f32_impl(int M, int N, int K, const float *A,
       }
     }
   }
+#else
+  /* RV64GC fallback (no V extension): the step-1 baseline and the L-A tier
+   * chips (SG2042/Titan) never see the RVV intrinsics above. */
+  const int MR = 8;
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int i0 = 0; i0 < M; i0 += MR) {
+    const int imax = (i0 + MR <= M) ? (i0 + MR) : M;
+    for (int i = i0; i < imax; ++i) {
+      const float *a = A + (size_t)i * lda;
+      float *c = C + (size_t)i * ldc;
+      for (int j = 0; j < N; ++j) {
+        float acc = (beta != 0) ? c[j] : 0.0f;
+        for (int k = 0; k < K; ++k) {
+          acc += a[k] * B[(size_t)k * ldb + j];
+        }
+        c[j] = acc;
+      }
+    }
+  }
+#endif
 }
 
 } // namespace rv

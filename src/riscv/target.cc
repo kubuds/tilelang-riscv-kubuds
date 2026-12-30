@@ -55,6 +55,9 @@ namespace refl = tvm::ffi::reflection;
 TVM_REGISTER_TARGET_KIND("riscv", kDLCPU)
     .add_attr_option<ffi::String>("march", refl::DefaultValue("rv64gc"))
     .add_attr_option<ffi::String>("mabi", refl::DefaultValue("lp64d"))
+    // GCC -mtune string (e.g. "spacemit-x60" on the K1).  Empty means the
+    // compiler default, which is what every non-K1 target relied on before.
+    .add_attr_option<ffi::String>("mtune", refl::DefaultValue(""))
     // 0 = unspecified.  Kernels must then be VLEN-agnostic (see step 2).
     .add_attr_option<int64_t>("vlen", refl::DefaultValue(0))
     // SpacemiT IME2 matrix unit.  Off by default: enabling it changes the

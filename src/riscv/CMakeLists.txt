@@ -21,12 +21,26 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64" AND NOT TARGET tilelang_riscv_ime2)
   set(TL_IME2_SRC  ${CMAKE_CURRENT_SOURCE_DIR}/src/tl_templates/riscv/ime2/ime2_gemm_k3.c)
   set(TL_IME2_LIB  ${CMAKE_BINARY_DIR}/lib/libtl_riscv_ime2.so)
   set(TL_IME2_ARCH "rv64gcv_zfh_zvfh_zba_zbb_zbs_zicbop_zihintpause_zawrs_zicond_xsmtvdotii")
-  add_custom_command(
-    OUTPUT ${TL_IME2_LIB}
-    COMMAND ${CMAKE_C_COMPILER} -O3 -fPIC -shared -march=${TL_IME2_ARCH}
-            -mabi=lp64d -fopenmp ${TL_IME2_SRC} -o ${TL_IME2_LIB}
-    DEPENDS ${TL_IME2_SRC}
-    COMMENT "Building libtl_riscv_ime2.so (A100 vmadot kernels)"
-    VERBATIM)
-  add_custom_target(tilelang_riscv_ime2 ALL DEPENDS ${TL_IME2_LIB})
+  # The `vmadot` mnemonics only exist in SpacemiT's GCC (K3 A100).  Probe the
+  # assembler first: on a stock toolchain (K1's Bianbu gcc 13.2) the arch flag
+  # is rejected, and a hard `ALL` target would abort the entire build over a
+  # cluster-specific kernel that cannot run on this board anyway.
+  include(CheckCSourceCompiles)
+  set(CMAKE_REQUIRED_FLAGS "-march=${TL_IME2_ARCH} -mabi=lp64d")
+  check_c_source_compiles("int main(void) { __asm__ volatile(\"vmadot v0, v1, v2, i8\"); return 0; }"
+                          TL_HAVE_XSMTVDOTII)
+  unset(CMAKE_REQUIRED_FLAGS)
+  if(TL_HAVE_XSMTVDOTII)
+    add_custom_command(
+      OUTPUT ${TL_IME2_LIB}
+      COMMAND ${CMAKE_C_COMPILER} -O3 -fPIC -shared -march=${TL_IME2_ARCH}
+              -mabi=lp64d -fopenmp ${TL_IME2_SRC} -o ${TL_IME2_LIB}
+      DEPENDS ${TL_IME2_SRC}
+      COMMENT "Building libtl_riscv_ime2.so (A100 vmadot kernels)"
+      VERBATIM)
+    add_custom_target(tilelang_riscv_ime2 ALL DEPENDS ${TL_IME2_LIB})
+  else()
+    message(STATUS "Skipping libtl_riscv_ime2.so: ${CMAKE_C_COMPILER} does not accept "
+                   "-march=${TL_IME2_ARCH} (XSMTVDotII is K3 A100 only)")
+  endif()
 endif()

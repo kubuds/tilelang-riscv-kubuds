@@ -1,0 +1,92 @@
+"""Named target presets for the RISC-V backend.
+
+Why a preset table
+------------------
+The ``riscv`` target kind carries its ISA facts as target attributes
+(``march``/``mabi``/``vlen``/``rvv``/``blas``/``ime2``/``mtune``; see
+``src/riscv/target.cc``).  Spelling those out at every call site is how
+mistakes happen: a K1 kernel compiled without ``vlen=256`` is VLEN-agnostic
+and slower, and one compiled with ``ime2=True`` on a board without the matrix
+unit fails at load time.  The presets below are the one place where the
+per-SoC values live, with the provenance of each value next to it.
+
+Using a preset
+--------------
+The values are plain TVM target-attribute dicts, so they can go straight into
+``tvm.target.Target`` (the JSON-dict form TVM 0.25 requires) or into
+``tilelang.compile(..., target=...)``::
+
+    from tilelang.riscv.targets import target_config
+    from tilelang import tvm
+
+    cfg = target_config("k1")          # {"kind": "riscv", "march": "rv64gcv", ...}
+    with tvm.target.Target(cfg):
+        ...
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+__all__ = ["RISCV_TARGET_PRESETS", "target_config", "preset_names"]
+
+#: Per-SoC target attributes.  Each entry is a full target dict (``kind``
+#: included) so callers need no defaults of their own.
+RISCV_TARGET_PRESETS: dict[str, dict[str, Any]] = {
+    "generic-rv64gc": {
+        "kind": "riscv",
+        "march": "rv64gc",
+        "mabi": "lp64d",
+    },
+    # SpacemiT K1: 8x X60, RV64GCV + Zba/Zbb/Zbc/Zbs + ZVFH, RVV 1.0 with
+    # VLEN=256 (Bianbu 2.2.1, kernel 6.6, gcc 13.2).  No IME: the X60's
+    # "ime" H-extension bit appears in /proc/cpuinfo, but its matrix
+    # intrinsics are not the A100 IME2 ABI, so K1 is an RVV-tier target.
+    # mtune=spacemit-x60 is accepted by Bianbu's gcc 13.2 (probed at compile
+    # time, see tilelang/riscv/toolchain.py).
+    "k1": {
+        "kind": "riscv",
+        "march": "rv64gcv",
+        "mabi": "lp64d",
+        "vlen": 256,
+        "rvv": True,
+        "mtune": "spacemit-x60",
+    },
+    # SpacemiT K3, X100 cluster: RVV 1.0, VLEN=256 (same core ISA class as K1,
+    # different SoC).  Numbers measured on K3 are in docs/RISCV_BACKEND.md.
+    "k3-x100": {
+        "kind": "riscv",
+        "march": "rv64gcv",
+        "mabi": "lp64d",
+        "vlen": 256,
+        "rvv": True,
+    },
+    # SpacemiT K3, A100 cluster: RVV 1.0 at VLEN=1024 plus the SpacemiT IME2
+    # int8 matrix unit (separate .so).
+    "k3-a100": {
+        "kind": "riscv",
+        "march": "rv64gcv",
+        "mabi": "lp64d",
+        "vlen": 1024,
+        "rvv": True,
+        "ime2": True,
+    },
+}
+
+
+def preset_names() -> list[str]:
+    return sorted(RISCV_TARGET_PRESETS)
+
+
+def target_config(name: str, **overrides: Any) -> dict[str, Any]:
+    """Return a copy of the named preset, optionally with attributes replaced.
+
+    ``overrides`` lets a caller add ``blas="openblas"`` or change ``vlen``
+    without mutating the shared table.
+    """
+    try:
+        cfg = dict(RISCV_TARGET_PRESETS[name])
+    except KeyError:
+        raise KeyError(f"unknown RISC-V preset {name!r}; known: {preset_names()}") from None
+    cfg.update(overrides)
+    return cfg

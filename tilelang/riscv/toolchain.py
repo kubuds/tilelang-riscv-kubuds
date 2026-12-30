@@ -25,7 +25,10 @@ produce for a generic riscv64 build.
 
 from __future__ import annotations
 
+import functools
 import os
+import shlex
+import subprocess
 from pathlib import Path
 
 from tvm.target import Target
@@ -34,6 +37,32 @@ from tvm.target import Target
 # `libopenblas.so` development symlink in the runtime-only package, so the
 # linker needs either -l:libopenblas.so.0 or an absolute path.
 _DEFAULT_OPENBLAS = "/usr/lib/riscv64-linux-gnu/libopenblas.so.0"
+
+# Compiler feature probes.  The RISC-V userlands this backend meets do not all
+# ship the same gcc: K3's Bianbu carries a gcc that accepts
+# ``-mrvv-vector-bits=zvl`` and ``-mtune=spacemit-x100``, while K1's Bianbu
+# 2.2.1 carries gcc 13.2, which rejects ``-mrvv-vector-bits`` outright
+# ("unrecognized command-line option").  Hard-coding the flag therefore breaks
+# every compile on K1, so each optional flag is probed once per process and
+# dropped when the compiler does not know it.
+_COMPILER = shlex.split(os.environ.get("CC", "gcc"))
+_PROBE_SRC = "int main(void) { return 0; }"
+
+
+@functools.lru_cache(maxsize=None)
+def _gcc_accepts(flag: str) -> bool:
+    """True when the host gcc accepts ``flag`` (compiled probe, cached)."""
+    try:
+        proc = subprocess.run(
+            [*_COMPILER, "-x", "c", "-", "-o", os.devnull, flag],
+            input=_PROBE_SRC,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
 
 
 def _attr_str(target: Target, name: str, default: str) -> str:
@@ -100,6 +129,7 @@ def get_compile_flags(target: Target) -> list[str]:
 
     march = _attr_str(target, "march", "rv64gc")
     mabi = _attr_str(target, "mabi", "lp64d")
+    mtune = _attr_str(target, "mtune", "")
 
     # GCC has no numeric form for -mrvv-vector-bits: it accepts only
     # "scalable" or "zvl", and the concrete width comes from the Zvl*b
@@ -133,8 +163,24 @@ def get_compile_flags(target: Target) -> list[str]:
 
     # Only pin the vector width when the caller actually knows it.  An unknown
     # VLEN must stay unspecified so the compiler can emit VLEN-agnostic code.
-    if vlen:
+    # The flag itself is GCC>=14: gcc 13 (K1's Bianbu 2.2.1) rejects it, and
+    # there -march=rv64gcv_zvl256b already carries the same information, so it
+    # is probed and dropped instead of failing every compile.
+    if vlen and _gcc_accepts("-mrvv-vector-bits=zvl"):
         flags.append("-mrvv-vector-bits=zvl")
+
+    # -mtune is optional per-SoC tuning (K1: "spacemit-x60").  Unlike the VLEN
+    # pin above it never changes semantics, only scheduling, so an unsupported
+    # name is a configuration error worth reporting rather than silently
+    # ignoring.
+    if mtune:
+        tune_flag = f"-mtune={mtune}"
+        if not _gcc_accepts(tune_flag):
+            raise ValueError(
+                f"target attribute mtune={mtune!r} is not supported by "
+                f"{' '.join(_COMPILER)!r}; drop mtune or use a gcc that knows it."
+            )
+        flags.append(tune_flag)
 
     if bool(target.attrs.get("ime2", False)):
         # Step 3: the IME2 kernel is a separate shared library because it must
