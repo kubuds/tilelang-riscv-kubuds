@@ -6336,3 +6336,58 @@ variant is the only lever left for the near-tie flips.
        coin flips, qwen4/llama wave cost drifts 5 pct between N=512 and 1024);
        (c) qwen8 int8 knob / DS-7B blob / N=1088..1216 single-head fallback
        unchanged.
+166. wave 136 (2026-12-30): prefill attention phase profile + A100 SEW throughput
+     probe (no engine change; probes benchmark only).
+     - Phase profile (patched copy of riscv/prefill_attn_smt.cpp in the harness;
+       8-worker sums/8 = per-worker ms/layer; N=1024 a16=1 base 3.19, profiled
+       wall 3.53): qk 0.68, pv 0.65, softmax 0.95, epilogue 0.45, pack_k 0.10,
+       pack_v 0.19, pack_q 0.14, copy_v 0.15 (sum 3.30).  N=512 base 1.03:
+       qk 0.175, pv 0.16, soft 0.25, epi 0.225, pack_k 0.04, pack_v 0.05,
+       pack_q 0.06, copy 0 (tcmv layout keeps the V pack in TCM).  At N=512
+       both packs write TCM and cost the same; at N=1024 the pair layout
+       (kpair 389120 of 393216 B, 4 KB spare) puts the V pack in heap: 2 MB
+       read + 2 MB write per layer on top of K's 2 MB read = ~6 MB/layer at
+       ~21 GB/s aggregate (DDR cap), and copy_v16k re-reads that heap V pack
+       at ~116 GB/s aggregate (L3).  Pack phases are bytes-bound, not compute.
+     - Engine flags probe (tm_eng, same kernel + engine flag setters; min over
+       6 clean batches, load 3.9-5.0): a16-only 3.133-3.177 ms/layer,
+       +owrite 3.207-3.248, +owrite+a8 (engine mode) 3.120-3.142: the X100 A8
+       epilogue replaces 15 A16 blocks and is 0.03-0.05 ms/layer cheaper.
+       Engine phases at N=1024 (w115_ph, clean windows): total 438-442,
+       qkv 100.5-102.0, attn 93.2-93.7, ffn 242.8-245.2, pick 16/16,
+       ovwait increment 1.91 ms/layer; TL_PREFILL_OVERLAP=0: attn 92.8-93.1
+       (overlap costs ~0.02 ms/layer), ffn 247.7-253.0, total +3-10 ms.
+       Engine attn 3.34-3.37/layer vs tm_eng 3.13: the gap is the real-data
+       lazy-max slow path (random probe data never triggers it) plus context,
+       not flags or the overlap.
+     - qkv sub-phases (wid0 ms/layer, N=1024, clean 16:02 run load 2.6):
+       norm+quant 0.27, qkv GEMM 2.79, qhead 0.31, kvhead 0.15 (sum 3.52 vs
+       qkv phase 3.60); X100 FFN job busy 8.59 ms/layer incremental.
+     - A100 SEW throughput (bench/w136_sew_probe.cpp, 1 core, spert; 8 chains
+       for m2, 2 for m4): vfadd/vfmadd e32m2 2.225-2.230 ns/op = 28.7 elem/ns;
+       e16m2 2.226-2.230 ns/op = 57.4-57.5 elem/ns; e32m4 4.456-4.457; e16m4
+       4.455-4.458 -> f16 ALU does 2x elements/ns at the same ns/op (the unit
+       is instruction-width bound, not element bound).  vfncvt f32m4->f16m2
+       4.457 ns/op and f32m2->f16m1 2.228 ns/op (conversion costs as a f32 op
+       per 64 elements).
+     - f16 softmax exp prototype (bench/w136_exp_probe.cpp, TCM-resident 8 KB
+       S + 4 KB P, 1 pass = 4 groups x 4 j-pairs of 8x64 = 2048 exp elements,
+       min of 5 runs, 2000 passes): f32 1281.6 ns/pass vs f16 1285.1 ns/pass
+       (timing neutral).  GCC emits 5-6 vsetvli vtype switches, 2 vmv2r.v and
+       a reload of negmv16 per pair (30 -> ~34 instructions), erasing the 2x
+       lane gain.  P differs in 1144/2048 elements (55.9%), max 5 ulp, max rel
+       3.13e-3; numpy simulation of the same sequence over N(0,128) scores
+       gives row sums within 2.8e-4 rel (sim_exp16.py in the harness).  A
+       hand-asm f16 exp could remove ~8 of 30 ops in the 0.45 ms/layer exp
+       segment (<=0.1 ms/layer, ~3 pct of attention) and would change P by
+       1-5 ulp, so it is left as a candidate, not shipped.
+     - Regression: TL_PRELOAD=1 via tlrun, 16:03:42-16:13:07 (start load 2.65),
+       cpu 9 files 88 passed, llvm 5 files
+       18 passed (14 files 106).  Harness /work/mahiru/tl-campaign/work/w136/
+       (monitor logs gap_results.log/gap2-4.log, phase_qb.py, exp_probe.cpp,
+       sew_probe.cpp, sim_exp16.py, regress.log), NUC copy ~/work/tilelang-w136/.
+     - Next: (a) attention N=1024 is mapped to its floors (qk+pv 1.33 vmadot
+       issue, softmax 0.95 ALU/element, epilogue 0.43, pack 0.42 bytes-bound,
+       copy 0.15 L3); no bitwise lever >1 pct found; (b) dense selector
+       constants, qwen8 int8 knob, DS-7B blob, N=1088..1216 single-head
+       fallback unchanged.
