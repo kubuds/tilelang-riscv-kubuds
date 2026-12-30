@@ -6469,3 +6469,61 @@ variant is the only lever left for the near-tie flips.
        selector constants unchanged (picks at N=1088/1216 stay xf=12/xq=12);
        (c) at N=1536+ the attention kernel is now 6-18 pct faster but dense
        TTFT is FFN-bound; (d) qwen8 int8 knob / DS-7B blob unchanged.
+168. wave 138 (2026-12-30 evening): X100 host-helper throughput state audit and dense forced-x scan to XMAX (no engine change).
+     - Background: wave 137 next item (b), the dense auto picker caps the
+       X100 offload at x <= 12.  Before raising the cap the real X100 FFN
+       job cost for x = 14..24 was scanned with the installed wave-137 libs
+       (forced dense_prefill_set_x100(x), reps 2, N = 1024/1536/2048, xs =
+       10,12,14,16,18,20,24).  During the scan the board was in the wave-128
+       transient state: the X100 helper jobs are 1.3-1.5x slower while the
+       A100 phases are exactly unchanged.
+     - State audit (bench/w138_state_check.py, added by this wave; compiles
+       and runs bench/w125_probe.cpp against the wave-125 references): qwen17
+       gate 6144x2048 790-808 -> 551-566 GFLOPS (0.69-0.71x), qwen25 727 -> 515-527
+       (0.71-0.73x), qwen4 rgo+P=8 648 -> 484-493 (0.75-0.76x), llama rgo+P=6 597 -> 449-452
+       (0.76x).  Unchanged by userspace governor 2.15 GHz (+3.8 pct only, set
+       back to 2.0), pin map (0-6 558-565, +1 558, skip6 562, unpinned 482)
+       or build flags (-O2/-O3 same).  Single-thread w94 BK256 6144x1024
+       114-120 GFLOPS is unchanged (ref 118.9-120.1); w94 sustain 7-thread
+       L2-resident 512x1024 731-754 GFLOPS.  Engine anchors, qwen17 N=1024:
+       forced x=0 (A100-only) 1347.1 ms, qkv 8.19, attn 3.29, ffn 36.62
+       ms/layer vs wave 135 1353.8/8.23/3.34/36.78 (identical); forced x=12
+       1436.9-1454 ms, qkv 8.4-8.8, attn 3.33-3.35, ffn 39.5-39.8, xbusy
+       41.0-41.3 vs wave 135 1221.7, ffn 33.97, xbusy 29.18 (job 1.4x).
+       qwen06 N=1024 569.9 ms (qkv 144.0, attn 94.6, ffn 331.2, busy/l 13.18,
+       pick 16/16) vs wave 136 438-442 (qkv 100.5, attn 93.2, ffn 242.8);
+       qwen06 N=1088 565.1 (qkv 142.1, attn 104.9, ffn 318.0).  The A100
+       attention is normal in both.  The whole x100_ffn team path (dense and
+       qwen06) is slow right now, so absolute TTFT from ~17:00 on (wave 137
+       included) is not comparable to the morning baselines; wave 137 ran old
+       vs new libs inside one window, so its relative gains stand.
+     - Dense forced-x scan in the degraded window (min TTFT ms; xs 10/12/14/
+       16/18/20/24): qwen17 N=1024 1264/1437/1623/1719/1885/2105/2375; N=1536
+       1981/1939/1952/1987/2162/2331/2587; N=2048 2806/2751/2742/2670/2697/
+       2714/2916.  qwen25 N=1024 2372/2717/3040/3230/3559/3977/4453; N=1536
+       3652/3552/3584/3751/4053/4329/4876; N=2048 5072/4948/4952/4829/4895/
+       5049/5627.  qwen4 N=1024 3410/3807/4281/4591/5058/5531/6317; N=1536
+       5264/5127/5448/5642/6052/6519/7375; N=2048 7425/7185/7287/7059/7419/
+       7503/8419.  llama N=1024 2716/3034/3455/3756/4154/4544/5257; N=1536
+       3951/3879/4181/4316/4748/4743/5818; N=2048 5709/5692/5485/5667/5815/
+       6173/6864.  In this state x=10-12 wins except N=2048 where x=16 wins
+       on qwen17 (-2.9 pct), qwen25 (-2.4 pct), qwen4 (-1.8 pct) and llama
+       (x=14, -3.6 pct), the same direction as the normal-state model (whose
+       optimum is x=16..20 at N=1536+; the degraded job cost moves it down
+       4-8 blocks).  No selector change: the cap 12 -> 16 raise with a high-x
+       job penalty needs a clean-window scan, so the dense auto picks stay
+       unchanged.
+     - Regression (TL_PRELOAD=1 via tlrun, per file, 23:36:26-23:45:48,
+       start load 3.53): cpu 9 files 88 passed, llvm 5 files 18 passed (14
+       files 106).
+     - No engine source change and no .so install.  bench/w138_state_check.py
+       added: compiles bench/w125_probe.cpp and prints STATE_CHECK NORMAL or
+       DEGRADED (worst ratio vs the wave-125 references); run it before any
+       X100 A/B.
+     - Harness /work/mahiru/tl-campaign/work/w138/ (w138_scan.py, scan138.sh,
+       logs/scan_s17.log, scan_s25.log, scan_s4.log, scan_sl.log, regress.log),
+       NUC copy ~/work/tilelang-w138/.
+     - Next: (a) run bench/w138_state_check.py; when NORMAL redo the xs to 24
+       scan (~18 min) and ship the dense x cap raise with a high-x penalty;
+       (b) attention N<=1024 floors; (c) qwen8 int8 knob / DS-7B blob
+       unchanged.
