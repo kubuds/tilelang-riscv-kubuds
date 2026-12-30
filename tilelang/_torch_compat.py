@@ -37,7 +37,6 @@ except ImportError:  # pragma: no cover - the K1/Bianbu case
 if TORCH_AVAILABLE:
     torch = _torch
 else:
-
     _DTYPE_NAMES = (
         "bool",
         "short",
@@ -153,8 +152,13 @@ def numpy_dtype_of(dtype_str: str):
     if dtype_str == "bfloat16":
         try:
             import ml_dtypes
-
-            return _np.dtype(ml_dtypes.bfloat16)
-        except ImportError:  # pragma: no cover - ml_dtypes is a hard dep
-            return _np.dtype("float32")
+        except ImportError as exc:
+            # Substituting float32 here would allocate a half-width buffer and
+            # return quietly wrong numbers; a missing package is worth a loud
+            # error instead.
+            raise ImportError(
+                "bfloat16 tensors on a host without torch need the ml_dtypes package "
+                "(pip install ml_dtypes); refusing to substitute float32"
+            ) from exc
+        return _np.dtype(ml_dtypes.bfloat16)
     return _np.dtype(dtype_str)
