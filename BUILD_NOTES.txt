@@ -6181,3 +6181,85 @@ variant is the only lever left for the near-tie flips.
        bucket; (b) dense FFN selector does not yet charge the overlap head
        start (t_ov), so picks at job-bound lengths may still leave waves;
        (c) qwen8 int8 knob / DS-7B blob decision unchanged.
+
+164. wave 134 (2026-12-30): dense prefill X100 FFN selector refit: X100 job
+     model, tail2 cost, 0.30 gate, downward tail search (riscv/dense_prefill.cpp).
+     - Why: wave 133 next list (b) (dense FFN selector without overlap head
+       start).  Probing the picks showed two larger model errors behind it:
+       the wave-124 X100 FFN job fit (x=1..8, older window) and the tail2 cost
+       tf[2] = 1.1*tf1 were both low, so the wave-128 tail-leaving picks sat
+       on rem2 (2-block) A100 tails whose real cost is close to tf4.
+     - Probes (K3 2026-12-30 06:41-07:33, independent processes via tlrun,
+       warm, load printed per script):
+       * xbusy/layer at the auto picks, 10-13 points per model (x=1..12),
+         linear fits: Qwen3-1.7B 1.69+2.104x (was 2.00+2.196x, rms 0.29),
+         Qwen2.5-3B 0.00+4.119x (was 3.00+3.596x, rms 0.64), Qwen3-4B
+         3.31+5.073x (was 5.02+4.447x, rms 1.10), Llama-3.2-3B 4.04+5.081x
+         (was 4.61+5.333x, rms 0.55); per-block rates 0.05017 / 0.05740 /
+         0.05954 / 0.05985 ms per M.
+       * no-job A100 tail probes (forced x=0, nblk 9/10/12, 2 reps):
+         tail1/tail2/tail4 ms/layer = qwen17 1.75/2.55/3.15, qwen25
+         2.62/4.22/4.92, qwen4 2.82/4.72/5.32, llama 2.95/4.85/5.55.
+         tf1/tf4 formulas hold; tf2 = 0.3*tf1+0.7*tf4 lands within 0.15 of
+         all four (1.1*tf1 was 0.6-1.7 ms/layer low).
+     - Change: tf[2] = 0.3*tf1 + 0.7*tf4; XFn/XPcn refit per shape above;
+       base gate 0.80 -> 0.30 in the three selector uses (the corrected tail2
+       lowers the predicted gain of the tail-leaving picks; the old gate
+       reverted the w128 qwen17 nblk 23/32 and qwen4 nblk 32 picks to x=0 and
+       lost 13.5-27.8 ms, while qwen17 N=512 x 6->7, N=368 x 5->3 and qwen4
+       N=512 x 6->4 measured wins); after the upward tail scan also search x
+       below the whole-wave pick with the same 0.25 gain guard (qwen17
+       nblk=11 1->2 measured 265.0 -> 256.9 ms, qwen25 nblk=11 3->2 488.1 ->
+       476.8).  Pick flips: qwen17 30, qwen25 33, qwen4 33, llama 28 nblk
+       values (nblk 10..126), almost all rem2 -> rem 0/1/4 or whole-wave
+       offloads at nblk 10/20/24; unchanged picks stay bitwise.
+     - Forced-x in-process A/B (w134_xab.py, 2 reps, alternating arms, md
+       logits): 42 flipped points measured, 38 wins/neutral, 4 losses.  Wins
+       (N, old->new, dmed ms): qwen17 160 0->2 -37.2; 176 1->2 -8.1; 368
+       5->3 -26.7; 384 0->4 -10.2; 512 6->7 -5.7 (xq 7); 528 7->5 -4.6; 672
+       8->10 -4.5; 976 11->12 -10.6; qwen25 160 0->2 -80.5; 176 3->2 -11.3;
+       368 5->3 -118.5; 384 0->4 -38.2; 528 7->5 -25.9; 576 8->4 -24.1; 704
+       10->8 -54.5; 864 12->10 -116.1; 976 11->12 -127.1; qwen4 160 0->1
+       -41.1; 176 1->2 -15.2; 320 0->4 -58.0; 384 0->4 -20.3; 400 5->1
+       -31.8; 496 5->6 -36.0; 512 6->4 -16.1; 672 8->6 -15.1; 688 9->7
+       -50.9; 848 11->9 -37.4; 976 11->12 -76.0; llama 160 0->1 -32.0; 368
+       0->3 -39.2; 480 4->5 -43.9; 640 6->8 -60.2; 800 8->10 -45.7; 960
+       10->12 -52.7; 976 11->12 -53.2.
+       Losses: qwen17 240 0->3 +31.4 (job-bound + rem4 candidate; the job
+       slows ~2.4 ms under the tail launch); qwen25 832 12->11 +26.1; qwen4
+       816 11->10 +11.6; llama 816 9->10 +10.8 (three whole-wave -> rem1
+       moves where the model over-predicts the job saving; the 4-arm re-run
+       of the last two is inside cross-process drift).  Neutral: qwen25 336
+       5->4 +2.2, qwen25 352 4->5 -0.5, qwen25 672 10->9 -0.9.  Untested
+       flips are the repeating nblk 62..126 rem2->rem1/rem4 family (same
+       shape as the measured 53/54/61 wins).
+     - Independent-process 4-arm A/B (o1 n1 n2 o2, reps 2, auto picks; the
+       n1qwen25 arm was re-run after FlagGems w293_a/b/c/d/f/battery/target
+       occupied the board 07:37:54-09:2x; min ms old -> new): qwen17 N=160
+       253.0 -> 216.0 (-14.6 pct), 512 619.8 -> 612.2 (-1.2 pct), 976
+       1173.1 -> 1161.9 (-1.0 pct); qwen25 160 477.5 -> 391.7 (-18.0 pct),
+       832 1819.1 -> 1882.3 (+3.5 pct, the known loss), 976 2217.9 -> 2214.7
+       (-0.1 pct; o1/o2 drift 67 ms); qwen4 400 1286.8 -> 1255.4 (-2.4 pct),
+       816 2466.5 -> 2427.2 (-1.6 pct), 976 3009.5 -> 2919.9 (-3.0 pct);
+       llama 368 924.5 -> 879.8 (-4.8 pct), 816 1899.7 -> 1900.9 (+0.1 pct),
+       960 2335.8 -> 2206.8 (-5.5 pct).
+     - Correctness (pre-w134 vs w134, logits npy + greedy 16 ids): anchors
+       N=1024 and 256 on all four models bitwise 0.0000 ids 16/16; 16 changed
+       points (en_mixed + zh_mix): maxdiff 0.196-0.904, ids 16/16 all (llama
+       368/800/960 0.249/0.249/0.196, zh 0.203).
+     - Regression (TL_PRELOAD=1 via tlrun, 09:00:59-09:55:33; FlagGems w293
+       a-f/battery/target/fam occupied the board 07:37:54-09:47:26; per-file
+       pytest 3-64 s, start load 4.92): cpu 9 files 88 passed, llvm 5 files
+       18 passed.
+     - Install: libdense.so <- w134 39c1bb14455e010a3037daf1ec868c85 (backup
+       .pre-w134.so = w133 da001efecb54e7c4460b194479f72995); libime2bridge.so
+       (w132c 090be0d337bdadb0a493ecb5f0cb93d5) and libds7b.so (w127
+       4aa526f5a575b128a5e251d3c6e70643) unchanged.
+     - Harness /work/mahiru/tl-campaign/work/w134/ (logs/scan3.log, xab1-5
+       logs, logs/tailprobe.log, corr/, corr_cmp.log, logs/ab.log,
+       logs/rerun_n1q25.log, regress.log, w134_art*.tgz); NUC copy
+       ~/work/tilelang-w134/.
+     - Next: (a) attention N=1024 3.14 ms/layer still the largest non-GEMM
+       bucket; (b) dense selector still lacks the overlap head start t_ov
+       and a tail + X100-job contention term (the four loss points above);
+       (c) qwen8 int8 knob / DS-7B blob decision unchanged.

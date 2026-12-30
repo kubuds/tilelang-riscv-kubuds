@@ -717,7 +717,11 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 const double XQPt = xthrash(qw, hid) + xthrash(kw, hid) + xthrash(kw, hid);
                 const double tf1 = 0.25 * A + 0.6, tf4 = 0.60 * A + 0.2;
                 const double tq1 = 0.30 * Aq + 0.1, tq4 = 0.60 * Aq + 0.05;
-                const double tf[8] = {0, tf1, 1.1 * tf1, 0, tf4, 0, 0, 0};
+                // wave 134: tail2 measured 0.3*tf1 + 0.7*tf4 (x=0 no-job probes,
+                // K3 07:0x): qwen17 2.55 vs 2.62, qwen25 4.22 vs 4.17, qwen4
+                // 4.72 vs 4.87, llama 4.85 vs 4.85 ms; 1.1*tf1 was 0.6-1.7
+                // ms/layer low and made the tail-leaving picks sit on rem2.
+                const double tf[8] = {0, tf1, 0.3 * tf1 + 0.7 * tf4, 0, tf4, 0, 0, 0};
                 const double tq[8] = {0, tq1, 1.1 * tq1, 0, tq4, 0, 0, 0};
                 const bool qkv_ok = qknorm && !bias && g_qf16 && g_hfuse &&
                                     a.KC16 && a.VC16 && g_x100_qkv;
@@ -771,7 +775,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 };
                 double best = 1e30;
                 const int bx_cand = xpick(XF, XPc, &best);
-                const int bx_old = (best < base - 0.80) ? bx_cand : 0;
+                const int bx_old = (best < base - 0.30) ? bx_cand : 0;
                 int bx_new = bx_old;
                 // wave 124: X100 FFN job cost refit.  Clean-window K3 N=1024
                 // warm get_x100 busy/layer x=1..8 linear fits (independent
@@ -788,15 +792,23 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 // new model only re-picks when its predicted gain over the
                 // wave-108 pick is >= 0.25 ms/layer when it raises x (>= 0.08
                 // otherwise), so existing selections remain anchors.
+                // wave 134: refit from fresh xbusy/layer scans (K3 06:41-06:50,
+                // 10 points per model, x=1..12 at the auto picks; independent
+                // processes via tlrun).  Linear fits:
+                //   Qwen3-1.7B   1.69 + 2.104x (was 2.00 + 2.196x)
+                //   Qwen2.5-3B   0.00 + 4.119x (was 3.00 + 3.596x)
+                //   Qwen3-4B     3.31 + 5.073x (was 5.02 + 4.447x)
+                //   Llama-3.2-3B 4.04 + 5.081x (was 4.61 + 5.333x)
+                // Per-block rates 0.05017 / 0.05740 / 0.05954 / 0.05985 ms/M.
                 double XFn = XF, XPcn = XPc;
-                if (hid <= 2048 && ff >= 10240) { XFn = 3.00; XPcn = 0.05011 * Mff; }
-                else if (hid <= 2048) { XFn = 2.00; XPcn = 0.05237 * Mff; }
-                else if (hid <= 2560) { XFn = 5.02; XPcn = 0.05472 * Mff; }
-                else { XFn = 4.61; XPcn = 0.06282 * Mff; }
+                if (hid <= 2048 && ff >= 10240) { XFn = 0.00; XPcn = 0.05740 * Mff; }
+                else if (hid <= 2048) { XFn = 1.69; XPcn = 0.05017 * Mff; }
+                else if (hid <= 2560) { XFn = 3.31; XPcn = 0.05954 * Mff; }
+                else { XFn = 4.04; XPcn = 0.05985 * Mff; }
                 if (XFn != XF || XPcn != XPc) {
                     double best_n = 1e30;
                     const int bx_n = xpick(XFn, XPcn, &best_n);
-                    const int newpick = (best_n < base - 0.80) ? bx_n : 0;
+                    const int newpick = (best_n < base - 0.30) ? bx_n : 0;
                     if (newpick != bx_old) {
                         const double wo = (bx_old == 0) ? base : xcost(bx_old, XFn, XPcn);
                         const double wn = (newpick == 0) ? base : best_n;
@@ -826,8 +838,22 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                         if (w < best_t - 1e-9) { best_t = w; bx_t = x; }
                     }
                     const double wcur = (bx_new == 0) ? base : xcost(bx_new, XFn, XPcn);
-                    if (bx_t > bx_new && best_t < base - 0.80 &&
+                    if (bx_t > bx_new && best_t < base - 0.30 &&
                         wcur - best_t >= 0.25) bx_new = bx_t;
+                }
+                // wave 134: the whole-wave pick can be beaten by a smaller x
+                // (the tail loop only searches upward; qwen17 nblk=11 1->2
+                // measured 265.0 -> 256.9 ms, qwen25 nblk=11 3->2).  Same 0.25
+                // gain guard against the current pick.
+                if (bx_new >= 2) {
+                    double best_d = 1e30;
+                    int bx_d = 0;
+                    for (int x = 1; x < bx_new; ++x) {
+                        const double w = xcost(x, XFn, XPcn);
+                        if (w < best_d - 1e-9) { best_d = w; bx_d = x; }
+                    }
+                    const double wcur = xcost(bx_new, XFn, XPcn);
+                    if (bx_d >= 1 && wcur - best_d >= 0.25) bx_new = bx_d;
                 }
                 if (bx_new > 0) x100x = bx_new;
             }
