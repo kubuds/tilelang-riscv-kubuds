@@ -855,6 +855,57 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                     const double wcur = xcost(bx_new, XFn, XPcn);
                     if (bx_d >= 1 && wcur - best_d >= 0.25) bx_new = bx_d;
                 }
+                // wave 135: measured no-job tail costs (wave-134 tailprobe) as a
+                // refinement candidate.  The analytic 0.25*A+0.6 / 0.6*A+0.2
+                // tails overprice llama's tail4 (5.69 vs the measured 5.55),
+                // which kept the tail scan from enabling the measured win at
+                // llama nblk 24/32 (forced x=4 vs auto x=0, 3 reps in-process
+                // alternating: N=384 ffn 26.83 vs 27.08, N=512 34.63 vs 36.04
+                // ms/layer, total -6.9 / -40.0 ms).  The measured-tail pick
+                // replaces the current pick only when it wins >= 0.30 ms/layer
+                // on the measured tails AND the analytic model also prefers it
+                // by >= 0.15; both hold only for llama nblk 24/32, every other
+                // pick (all anchors) is unchanged.
+                {
+                    double mtf1, mtf2, mtf4;
+                    if (qknorm && hid >= 2560) { mtf1 = 2.82; mtf2 = 4.72; mtf4 = 5.32; }
+                    else if (qknorm) { mtf1 = 1.75; mtf2 = 2.55; mtf4 = 3.15; }
+                    else if (hid >= 3072) { mtf1 = 2.95; mtf2 = 4.85; mtf4 = 5.55; }
+                    else { mtf1 = 2.62; mtf2 = 4.22; mtf4 = 4.92; }
+                    const double mtf[8] = {0, mtf1, mtf2, 0, mtf4, 0, 0, 0};
+                    auto acost_m = [&](int nb, double wave, const double *t) {
+                        const int r = nb & 7;
+                        if (g_blk < 0 && g_tail && st2 && nb >= 9 &&
+                            (r == 1 || r == 2 || r == 4))
+                            return (double)(nb / 8) * wave + t[r];
+                        return (double)((nb + 7) / 8) * wave;
+                    };
+                    auto mcost = [&](int x) {
+                        if (x == 0)
+                            return acost_m((int)nblk, A, mtf) +
+                                   (qkv_ok ? acost_m((int)nblk, Aq, tq) : 0.0);
+                        const int nr = (int)nblk - x;
+                        const double jf = XFn + (double)x * XPcn + (double)(x - 1) * XPt;
+                        const double jq = XQF + (double)x * XQPc + (double)(x - 1) * XQPt;
+                        const double wf = std::max(acost_m(nr, A, mtf) + 0.130 * jf, jf) +
+                                          0.0131 * x;
+                        const double wq = qkv_ok
+                            ? std::max(acost_m((int)nblk - x, Aq, tq) + 0.100 * jq, jq) : 0.0;
+                        return wf + wq;
+                    };
+                    double best_m = mcost(0);
+                    int bx_m = 0;
+                    for (int x = 1; x < nblk && x <= 12; ++x) {
+                        const double w = mcost(x);
+                        if (w < best_m - 1e-9) { best_m = w; bx_m = x; }
+                    }
+                    if (bx_m != bx_new) {
+                        const double wm_cur = mcost(bx_new);
+                        const double wa_cur = (bx_new == 0) ? base : xcost(bx_new, XFn, XPcn);
+                        const double wa_new = (bx_m == 0) ? base : xcost(bx_m, XFn, XPcn);
+                        if (wm_cur - best_m >= 0.30 && wa_cur - wa_new >= 0.15) bx_new = bx_m;
+                    }
+                }
                 if (bx_new > 0) x100x = bx_new;
             }
             if (x100x < 0) x100x = 0;

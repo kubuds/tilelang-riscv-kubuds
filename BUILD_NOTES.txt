@@ -6263,3 +6263,76 @@ variant is the only lever left for the near-tie flips.
        bucket; (b) dense selector still lacks the overlap head start t_ov
        and a tail + X100-job contention term (the four loss points above);
        (c) qwen8 int8 knob / DS-7B blob decision unchanged.
+165. wave 135 (2026-12-30): dense prefill X100 FFN selector: measured-tail
+     refinement (riscv/dense_prefill.cpp); validation of the wave-133/134
+     next-list items (no overlap head-start term shipped).
+     - Why: wave 134 next list (b) (selector lacks the overlap head start t_ov
+       and a tail + X100-job contention term; the four loss points).  This
+       wave first validated those points and the head-start hypothesis
+       directly before touching code.
+     - Validation A/B (K3 2026-12-30, independent processes via tlrun, warm,
+       3 reps in-process alternating, only the FFN x forced, qkv pick
+       unchanged; ffn ms/layer auto -> forced):
+       * wave-134 loss points: qwen17 240 auto x=3 9.19 vs x=0 9.43 (w134
+         pick 0.24 better), qwen25 832 x=11 45.69 vs x=12 45.64 (tie), qwen4
+         816 x=10 53.02 vs x=11 54.47, llama 816 x=10 54.36 vs x=9 55.00 ->
+         the "regressions" are noise; no tail + X100-job penalty term added.
+       * overlap head-start candidate flips (w133 suggestion, 9 points):
+         qwen17 416 2->6 14.34 -> 15.19 (loss); qwen25 336 4->5 19.48 ->
+         19.50 (tie); qwen25 576 4->8 31.96 -> 32.48 (loss); qwen25 848 9->12
+         47.12 -> 47.35 (loss); qwen4 400 1->5 27.64 -> 29.87 (loss); qwen4
+         832 8->11 54.38 -> 54.00 (win 0.38, logits md 8.6 on the repeated
+         prompt, not used); llama 480 5->6 33.35 -> 32.52 (win 0.83); llama
+         512 0->4 36.02 -> 35.08 (win 0.94); llama 880 7->11 59.21 -> 59.78
+         (loss).  t_ov is real only on llama; no t_ov term shipped.
+       * fresh clean-window scan (x=0..12 at N=512 and N=1024, 2 reps):
+         xbusy/layer fits qwen17 1.88+2.053x, qwen25 2.80+3.419x, qwen4
+         5.52+4.479x, llama 5.60+4.762x; pure-A100 ffn (x=0, N=512/1024)
+         qwen17 18.53/36.78, qwen25 30.79/61.38, qwen4 36.01/76.00, llama
+         36.16/75.88 (qwen4/llama wave cost drifts 9.0 vs 9.5 between N=512
+         and 1024, ~5 pct).  At N=1024 every auto pick is the scanned best
+         (qwen17 x=8 33.34 vs x=12 33.97 but min total favors x=12: 1221.7
+         vs 1238.5); at N=512 llama auto x=0 vs x=4 35.00 vs 36.16 (-1.16
+         ms/layer): the analytic tail4 formula (0.6*A+0.2 = 5.69) overprices
+         the measured llama tail4 5.55, and the 0.30 gate keeps x=4 out.
+     - Change: after the wave-134 pick chain, recompute the pick with the
+       measured no-job tail costs from the wave-134 tailprobe (qwen17
+       1.75/2.55/3.15, qwen25 2.62/4.22/4.92, qwen4 2.82/4.72/5.32, llama
+       2.95/4.85/5.55) and take it only when it beats the current pick by
+       >= 0.30 ms/layer on the measured tails AND the analytic model also
+       prefers it by >= 0.15.  Both hold only for llama nblk 24 and 32
+       (N=384/512, x 0 -> 4); every other pick is unchanged.
+     - A/B (same process, 3 reps): llama N=384 x=4 vs x=0 ffn 26.83 vs 27.08
+       (-0.25 ms/layer, total 923.9 vs 930.8 ms), N=512 34.63 vs 36.04 (-1.41
+       ms/layer, total 1201.7 vs 1241.7 ms, -3.2 pct).  Pick check with the
+       new library: llama 384/512 xf=4, 368 3/3, 960 12/11, 1024 12/12;
+       qwen17 1024 12/12, 512 7/7, 256 0/0; qwen4 400 1/5, 1024 12/12;
+       qwen25 1024 12/12.
+     - Correctness (w134 39c1bb14 vs w135 e8c8c1e8, logits npy + greedy 16
+       ids): anchors bitwise 0.0000 ids 16/16 (llama en 368/1024, qwen17
+       1024, qwen4 400, qwen25 1024); changed llama en 384 md 0.294 rel 3.0e-2
+       ids 16/16, en 512 0.388/4.1e-2 ids 14/16 (both flips are near-ties:
+       step12 old 13 by 0.0121 vs new 11 by 0.0060, step15 old 374 by 0.0093
+       vs new 358 by 0.0114; the sequence is the degenerate 11/13/19 loop),
+       zh 384 0.238/2.7e-2 15/16, zh 512 0.243/2.8e-2 16/16.  Note: forcing x
+       on qwen4 N=832 changes logits by md 8.0-8.9 (rel 0.20-0.23, top-1
+       unchanged, x=8 repeat md 0.000) - that is the repeated-prompt int8
+       amplification seen in wave 101, not a bug.
+     - Regression (TL_PRELOAD=1 via tlrun, 11:35:01-11:44:24, start load
+       3.33): cpu 9 files 88 passed, llvm 5 files 18 passed (14 files 106).
+     - Install: libdense.so <- w135 e8c8c1e8dfc235458fb56f3e984fd3b6 (backup
+       .pre-w135.so = w134 39c1bb14455e010a3037daf1ec868c85); libime2bridge.so
+       (w132c 090be0d337bdadb0a493ecb5f0cb93d5) and libds7b.so (w127
+       4aa526f5a575b128a5e251d3c6e70643) unchanged.  Smoke (installed):
+       qwen17 N=445 pick 4/4 526.4 ms ids0 19, N=160 2/2 218.9; llama N=160
+       pick 1/0 453.2 ids0 198, N=384 4/4 935.9, N=512 4/4 1225.7.
+     - Harness /work/mahiru/tl-campaign/work/w135/ (logs/xab.log,
+       logs/scan.log, logs/corr.log, logs/regress.log, corr/); NUC copy
+       ~/work/tilelang-w135/.
+     - Next: (a) attention N=1024 3.14 ms/layer still the largest non-GEMM
+       bucket; (b) dense selector constants still carry ~1 ms/layer
+       calibration noise (llama x=4/6 overpriced, the overlap head start is
+       real on llama ~0.5-1.5 ms/layer but the candidate flips elsewhere are
+       coin flips, qwen4/llama wave cost drifts 5 pct between N=512 and 1024);
+       (c) qwen8 int8 knob / DS-7B blob / N=1088..1216 single-head fallback
+       unchanged.
