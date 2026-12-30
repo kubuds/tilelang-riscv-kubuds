@@ -34,9 +34,14 @@ import numpy as np
 import tilelang
 import tilelang.language as T
 from tilelang import tvm
+from tilelang.riscv.capabilities import resolve_target
 
-RISCV_TARGET = {"kind": "riscv", "march": "rv64gcv", "mabi": "lp64d",
-                "vlen": 256}
+# Target for the LLM kernels.  This used to be the K3-X100 preset spelled out
+# inline, which meant a board that is not K3 still compiled with K3's shape and
+# silently skipped per-SoC tuning (K1 wants mtune=spacemit-x60).  Resolution now
+# goes through the preset table: TL_RISCV_SOC wins, then board detection, and an
+# unrecognised board keeps the old K3-X100 default so K3 behaviour is unchanged.
+RISCV_TARGET = resolve_target(default="k3-x100")
 
 
 @dataclass

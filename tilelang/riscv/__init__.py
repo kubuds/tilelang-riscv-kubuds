@@ -15,3 +15,4 @@ __all__ = ["BACKEND"]
 
 from . import gemm_riscv as gemm_riscv  # noqa: E402,F401  registers the GEMM impl
 from .targets import RISCV_TARGET_PRESETS, preset_names, target_config  # noqa: E402,F401
+from .capabilities import detect_soc, detect_vlen, resolve_target, validate_target  # noqa: E402,F401

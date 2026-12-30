@@ -20,8 +20,13 @@ The values are plain TVM target-attribute dicts, so they can go straight into
     from tilelang import tvm
 
     cfg = target_config("k1")          # {"kind": "riscv", "march": "rv64gcv", ...}
+    cfg = target_config("auto")        # the preset for the board we are running on
     with tvm.target.Target(cfg):
         ...
+
+``"auto"`` resolves through ``tilelang.riscv.capabilities``: it reads
+``/proc/cpuinfo`` and the device tree, honouring ``TL_RISCV_SOC`` when set, and
+falls back to ``generic-rv64gc`` on a board it does not recognise.
 """
 
 from __future__ import annotations
@@ -78,12 +83,23 @@ def preset_names() -> list[str]:
     return sorted(RISCV_TARGET_PRESETS)
 
 
-def target_config(name: str, **overrides: Any) -> dict[str, Any]:
+def target_config(name: str = "auto", **overrides: Any) -> dict[str, Any]:
     """Return a copy of the named preset, optionally with attributes replaced.
 
     ``overrides`` lets a caller add ``blas="openblas"`` or change ``vlen``
     without mutating the shared table.
+
+    ``name="auto"`` (the default) picks the preset for the board this process
+    runs on; see ``tilelang.riscv.capabilities.detect_soc``.
     """
+    if name == "auto":
+        # Imported here rather than at module scope: capabilities imports this
+        # module, so a top-level import would be circular.
+        from .capabilities import resolve_target
+
+        cfg = dict(resolve_target())
+        cfg.update(overrides)
+        return cfg
     try:
         cfg = dict(RISCV_TARGET_PRESETS[name])
     except KeyError:
