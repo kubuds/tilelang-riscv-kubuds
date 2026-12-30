@@ -6391,3 +6391,81 @@ variant is the only lever left for the near-tie flips.
        copy 0.15 L3); no bitwise lever >1 pct found; (b) dense selector
        constants, qwen8 int8 knob, DS-7B blob, N=1088..1216 single-head
        fallback unchanged.
+
+167. wave 137 (2026-12-30): prefill attention shared-pair layout + direct A8 epilogue for npad > 1040.
+     - Background: the shared-pair layout (two q heads of a KV head together,
+       one K/V block serving both, ot2/qp2 in TCM) only fit while
+       126976 + kvbytes <= 393216, i.e. npad <= 1024; N = 1088..1216 ran the
+       single-head layout with the K pack in TCM and N >= 1280 ran single-head
+       kb-major K blocks.  Neither single-head path can pair, so a8_pair_block
+       never ran for these lengths: dense and qwen06 long prompts wrote fp32 O
+       rows for the X100 blocks and the helper ran its stage-A aquant from g_pa.
+     - Change (riscv/prefill_attn_smt.cpp, launch_attn layout branch): add a
+       layout when ok && sb.size >= 143360: ot 0, ot2 32768, qp 65536, qp2
+       81920, s 98304, pt 106496, vtcm 110592, 16 KB kb-major K block kblk
+       at 126976..143360, K pack in the worker heap buffer g_kbuf (kbmaj=1),
+       V pack in g_vbuf with the first m = (sb.size-143360)/16384 V blocks
+       resident in TCM at 143360 (m = 15 of 393216 B).  Both q heads of a pair
+       then run together as at npad <= 1024 (attn_pair_e already handles
+       w.kbmaj and vtres), so the a8 pair epilogue applies and the X100 A8
+       direct write works for every N > 1040; pre_a8=1 skips the helper stage-A
+       aquant.  No other code path changes: npad <= 1024 keeps the ktcmv/kpair
+       layouts, and the old single-head branch stays as a fallback when TCM <
+       143360 B.
+     - Kernel probe (bench/w137_pair_kbmaj_probe.cpp, two streams, a16=1, 10
+       reps min ms/layer, load 2.6-2.7, NH16 NKV8): N=1024 anchor 3.136 ->
+       3.161 (layout untouched, noise); N=1088 3.588 -> 3.529 (-1.6 pct);
+       1152 3.977 -> 3.895 (-2.1); 1216 4.439 -> 4.275 (-3.7); 1280 4.901 ->
+       4.678 (-4.5); 1536 6.844 -> 6.457 (-5.7); 2048 11.854 -> 10.825
+       (-8.7); 3072 26.991 -> 23.000 (-14.8); 4096 48.161 -> 39.632 (-17.7).
+       Other shapes at N=1088: NH32 NKV8 qs1 6.802 -> 6.577 (-3.3 pct), NH16
+       NKV2 qs4 3.440 -> 3.420 (-0.6), NH28 NKV4 qs2 6.599 -> 6.385 (-3.2),
+       NH12 NKV2 qs3 3.370 -> 3.300 (-2.1).
+     - Correctness: kernel O and A16 dumps byte-identical old vs new at
+       NH16/NKV8 N=1088/1152/1216/1280/1536/2048 and at the four other shapes
+       N=1088/1216; the A8 bytes written by the pair epilogue equal
+       x100ffn::a8_set_row on the old fp32 O (ref_a8 dump: NH16 NKV8 at
+       N=1088/1216, NH16 NKV2 qs4 at N=1216).  Engine logits npy + greedy ids
+       old vs new: qwen06 N=1024/1088/1152/1216/1280/1536/2048 maxdiff 0.0
+       ids 16/16; dense qwen17/qwen25/qwen4/llama N=1088/1216 maxdiff 0.0 ids
+       16/16; ds1b N=1088/1216 bitwise ids 16/16; ds7b N=1088/1216 bitwise
+       ids 8/8.
+     - Engine A/B TTFT (independent processes o1 n1 n2 o2; qwen06 reps 3,
+       dense reps 2, ds1b reps 2; load 2.5-8.5; min avg of the two arms ms):
+       qwen06 (ms total, 28 layers): N=1088 602.3 -> 556.5 (-7.6 pct; attn
+       107.7 -> 104.5, ffn 352 -> 323), N=1216 657.9 -> 603.9 (-8.2 pct; attn
+       135.8 -> 125.7), N=1536 887.0 -> 813.9 (-8.2 pct; attn 210.0 -> 189.0),
+       N=2048 1083.8 -> 1039.0 (-4.1 pct; attn 356.5 -> 314.4), N=1024 anchor
+       510.7 -> 513.4 (noise; attn 94.5 both).  dense (ms/layer for attn/ffn):
+       qwen17 N=1088 1445.9 -> 1396.5 (-3.4 pct; attn 3.8 -> 3.7, ffn 39.4 ->
+       38.0), N=1216 1569.0 -> 1476.8 (-5.9 pct; attn 4.8 -> 4.5, ffn 42.0 ->
+       39.7); qwen4 N=1088 4037.2 -> 3786.6 (-6.2 pct; attn 7.2 -> 6.8, ffn
+       89.3 -> 84.2), N=1216 4327.4 -> 4088.3 (-5.5 pct; attn 9.1 -> 8.2, ffn
+       95.0 -> 89.6); qwen25 N=1088 2755.1 -> 2729.4 (-0.9 pct), N=1216
+       2966.0 -> 2929.4 (-1.2 pct; attn 4.6 -> 4.3); llama rerun 4 arms N=1088
+       3024.1 -> 2994.1 (-1.0 pct), N=1216 3175.5 -> 3137.2 (-1.2 pct; the
+       first llama window showed +3.5/+2.1 pct ffn drift; the change does not
+       touch the llama FFN path since nkvg=3 keeps a8 off).  ds1b neutral
+       (N=1216 attn phase 100.5 -> 98.4 ms total, total inside 2 pct noise,
+       X100 FFN bound); ds7b attention phase total 181.4 -> 173.8 ms at N=1088
+       and 226.6 -> 210.2 at N=1216, total FFN-bound.
+     - The dense/qwen06 ffn phase also drops 1-5 ms/layer: pre_a8=1 skips the
+       helper stage-A a8_set_row pass and its fp32 O row reads (qwen06 stage0
+       0.41 ms/layer at N=1088, stage log 0.000 in the new arm).
+     - Regression (TL_PRELOAD=1 via tlrun, per file, 19:21:37-19:30:59, start
+       load 5.17): cpu 9 files 88 passed, llvm 5 files 18 passed (14 files 106).
+     - Install: libime2bridge.so <- w137 ef060200ae3ee10f559860863500647a,
+       libdense.so <- w137 e9a6430414830997ed2f574df82c64d2, libds7b.so <- w137
+       9d3b90f24f3ec877f897692776bf27c2; backups .pre-w137.so = w132c
+       090be0d337bdadb0a493ecb5f0cb93d5, w135 e8c8c1e8dfc235458fb56f3e984fd3b6,
+       w127 4aa526f5a575b128a5e251d3c6e70643.  Smoke (installed): qwen06
+       N=1088 548.1, 1216 627.6, 1536 851.7 ms; ds1b N=176 280.7, N=1216
+       1440.6; qwen17 N=445 537.4, N=1088 1425.5; llama N=160 469.7, N=1216
+       3221.7; ds7b N=128 709.8 ms.
+     - Harness /work/mahiru/tl-campaign/work/w137/ (bench/w137_pair_kbmaj_probe.cpp
+       = tm_w137.cpp, ref_a8.cpp, corr/, logs/, ab_*.log, regress.log), NUC
+       copy ~/work/tilelang-w137/.
+     - Next: (a) attention N<=1024 still at its mapped floors; (b) dense
+       selector constants unchanged (picks at N=1088/1216 stay xf=12/xq=12);
+       (c) at N=1536+ the attention kernel is now 6-18 pct faster but dense
+       TTFT is FFN-bound; (d) qwen8 int8 knob / DS-7B blob unchanged.

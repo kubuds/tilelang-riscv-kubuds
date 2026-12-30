@@ -1582,6 +1582,37 @@ static spert::Future launch_attn(spert::Stream * st, const WArgs & a, int wbase,
                         w.vtres_n = m < nkb_max ? m : nkb_max;
                     }
                 }
+            } else if (ok && sb.size >= (size_t)143360) {
+                // wave 137: shared-pair layout with the 16 KB kb-major K block
+                // staged in TCM for npad > 1040 (1088..1216 and the kbmaj lengths >= 1280).
+                // Same buffers and offsets as
+                // the kpair layout up to vtcm; the K pack lives in the worker's
+                // heap buffer (kb-major), one 16 KB block is copied into kblk
+                // per (qblock, kb) and shared by both q heads of a pair, and the
+                // spare TCM after kblk holds the first m V blocks.  Both heads
+                // of a pair then run together as at npad <= 1024, so the direct
+                // X100 A8 epilogue also applies to these lengths.
+                w.ot = (float *)base;
+                w.ot2 = (float *)(base + 32768);
+                w.qp = (f16 *)(base + 65536);
+                w.qp2 = (f16 *)(base + 81920);
+                w.s = (float *)(base + 98304);
+                w.pt = (f16 *)(base + 106496);
+                w.vtcm = (f16 *)(base + 110592);
+                w.kp = g_kbuf[slot];
+                w.kbmaj = 1;
+                w.kblk = (f16 *)(base + 126976);
+                w.tcmv = 0;
+                w.vtcs = w.vtcm;
+                {
+                    const size_t vstart = (size_t)143360;
+                    const int m = (int)((sb.size - vstart) / 16384);
+                    const int nkb_max = a.N / 64;
+                    if (m > 0) {
+                        w.vtres = (f16 *)(base + vstart);
+                        w.vtres_n = m < nkb_max ? m : nkb_max;
+                    }
+                }
             } else {
                 w.ot2 = nullptr;
                 w.qp2 = nullptr;
