@@ -6858,3 +6858,52 @@ variant is the only lever left for the near-tie flips.
        separate diagnosis (not main-thread placement); (b) the 0.13 contention term in
        the dense selector could shrink once unpinned flaps are gone; (c) qwen8 int8
        precision / DS-7B blob unchanged.
+175. wave 145 (2026-01-01): dense FFN contention re-measured after wave 144 (normal-state
+     0.10, not 0.13); lowering the selector 0.130 term to 0.10 does not survive A/B
+     (8 bins: 2 wins ~1-2 pct, 2 losses ~1-2 pct, 4 ties) — no engine change, 0.130 and
+     the wave-144 picks stay.
+     - Why: wave 144 Next (b).  0.130 was fitted (wave 108) when the prefill caller
+       could land on an X100 worker core; after the wave-144 MainCpuPin it should
+       shrink.  Clean K3 windows (TL_PREFILL_OVERLAP=0, TL_PREFILL_X100_STATE=1,
+       N=1024, x=0/1/8, 2 reps, one model per process behind a no-trit313 quiet guard,
+       monitor confirming no triton313 during each run; state check NORMAL 1.03 right
+       before): contention = (A - (ffn0 - ffn8)) / xbusy8 with A = (ffn0 - lm_head) / 8:
+       qwen17 0.097, qwen25 0.104, qwen4 0.111, llama 0.04-0.05 (llama unstable:
+       ffn0 80.24 vs 85.78 ms/layer in two runs, A 9.9 vs model 9.15, xbusy8 52.7 vs
+       48.7 vs model 44.7).  Normal-state contention is therefore about 0.10.
+     - Candidate (not shipped): final auto pick pass after the w128/w134/w135 cascade:
+       re-evaluate the pick with contention g_x100_cont (0.10, normal state only) and
+       switch only when the new model predicts >= 0.50 ms/layer over the w144 pick
+       (TL_PREFILL_X100_CONT=0 disables).  Switch set: qwen17 nblk 42/63/84, qwen25
+       31/73/83/92/93/102/107/112, qwen4 20/102/112, llama 20/40/50/60/65/70/75/80/85/
+       90/95/100/105/110/115/120, qwen8 none.
+     - A/B (same lib libdense.w145.so, arms TL_PREFILL_X100_CONT=0 vs 0.10 alternating
+       o n n o in one process, reps 2, TL_PREFILL_X100_STATE=1, quiet board; min ms over
+       reps, mean of the two arms; nblk x_old->x_new):
+         llama  N=640  8->7   tie        1528.7 vs 1526.5 ms (-0.1 pct)
+         llama  N=1280 16->15 -1.8 pct   3232.9 vs 3174.6 ms (xbusy 91.9 -> 86.5)
+         qwen17 N=1008 15->14 tie       1195.5 vs 1201.6 ms (+0.5 pct)
+         qwen17 N=1344 20->19 tie       1623.8 vs 1628.3 ms (+0.3 pct)
+         qwen25 N=1168 16->13 -1.1 pct  2723.5 vs 2693.8 ms (ffn 66.1 -> 65.0)
+         qwen25 N=1472 20->19 +2.2 pct  3362.4 vs 3435.1 ms (old arm spread 2.7 pct)
+         qwen4  N=1632 21->20 +1.0 pct  5469.4 vs 5522.8 ms (ffn 116.8 -> 121.2)
+         qwen4  N=1792 23->22 -0.9 pct  6189.1 vs 6132.8 ms
+       The model predicted +0.55..+2.78 ms/layer at these bins; only 2 of 8 materialized
+       and 2 went the other way.  Board noise is 1-2 pct at these sizes (old arm repeats
+       differed up to 2.7 pct), so the pick surface is flat within noise.
+     - Why not shipped: the error is not the contention constant.  j(x) and the A100
+       wave cost both drift with N (qwen4 N=1632 xbusy x=20 113.1 vs model 104.8;
+       ffn x=20 121.2 vs x=21 116.8 — measured tail2-vs-tail1 gap ~4 ms vs model 2.0;
+       llama x=0 A 9.9 vs 9.15), so a constant-contention linear model cannot rank the
+       tail-leaving picks at high N.  A N-aware j/A refit needs clean fixed-x N-sweeps
+       per model first.
+     - Reverted: riscv/dense_prefill.cpp back to 0958d8c.  No lib installed (libdense.so
+       stays w144 36e1bb14d407dcf80fda3ed2c7b46813; libime2bridge.so 57dbd2b5...,
+       libds7b.so b89f07fd... untouched).  Candidate diff and logs in
+       /work/mahiru/tl-campaign/work/w145/ (w145_candidate.diff, logs/, pieces pl*/p*.log,
+       ab_llama/ab_q17/ab_q25/ab_q4.txt, regress.log).
+     - Regression (TL_PRELOAD=1 via tlrun, per file, 04:38:52-04:45:56, start load 7.25):
+       cpu 9 files 88 passed, llvm 5 files 18 passed (14 files 106).
+     - Next: (a) fixed-x clean N-sweeps (x=0/4/8/12 at N=1024/1280/1536/1792 per model)
+       to fit N-dependent A and j(x), then redo the pick refinement; (b) qwen8 N=1280
+       xbusy spread; (c) qwen8 int8 precision / DS-7B blob unchanged.
