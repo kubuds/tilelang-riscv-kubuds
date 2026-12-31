@@ -6804,3 +6804,57 @@ variant is the only lever left for the near-tie flips.
        above); (b) dense small-model selector N-term is noise-level (qwen25
        N=1536 -0.4 pct) and llama N=2048 x=24 must stay; (c) attention N<=1024 at
        floor; (d) qwen8 int8 precision / DS-7B blob unchanged.
+174. wave 144 (2026-12-31): pin the prefill caller thread off the seven X100 worker
+     cores (riscv/x100_ffn.h MainCpuPin; calls in dense_prefill_fwd, qwen_prefill_fwd,
+     ds1b_prefill_fwd, ds7b_prefill_fwd).
+     - Why: spert Future::sync hot-polls in the calling thread (~93 pct of one core,
+       wave 143) and the 7 X100 team workers are pinned to CPUs 0-6 (worker_main).
+       When the scheduler leaves the caller on one of those worker cores, that worker
+       stalls every team barrier.  Mechanism arm (qwen17 N=1024, TL_PREFILL_MAIN_CPU=6
+       forcing the caller onto the worker 6 core): xbusy 39.21/38.99 ms/layer vs
+       26.65/26.67 pinned to CPU 7, total 51.08/50.88 vs 42.77/42.93 ms/layer (+19 pct),
+       gate ratio 1.44/1.65 slow.  Unpinned (0): xbusy 27.60/27.46, total 43.07/43.00,
+       ratio 0.95-1.02.
+     - Change: RAII x100ffn::MainCpuPin pins the calling thread to the highest allowed
+       Linux CPU (7 on K3) for the prefill call and restores its mask on exit.
+       Env TL_PREFILL_MAIN_CPU: n pins CPU n, 0 disables (in-process A/B), unset =
+       default (highest CPU when >= 8 CPUs are allowed; taskset masks are left alone).
+       The constructor first touches the libgomp team once (omp atomic probe) because
+       libgomp workers inherit the creator mask: without the prewarm the one-time
+       OpenMP xor/int8 weight builds ran on CPU 7 alone (build_ms qwen17 972 -> 3667,
+       qwen8 4731 -> 17795 ms); with it build_ms is 973-978 / 4742-4764 as unpinned.
+     - A/B qwen17 N=1024 (independent processes via run_guarded/tlrun, warm min, 4 runs
+       per arm; steady-state reps exclude the one-time build): pinned xbusy
+       26.51/26.88/27.05/27.00 (avg 26.86), min 1201.0/1203.4/1203.4/1208.4; unpinned
+       xbusy 27.55/28.55/27.94/27.42 (avg 27.87), min 1212.7/1226.8/1219.9/1205.4
+       (-3.6 pct xbusy, -1.0 pct total).  Unpinned runs showed gate ratio excursions to
+       1.36-1.77 (slow transitions) in 2 of 4 runs; pinned 0 of 4.  Fixed-lib recheck:
+       pinned xbusy 26.31/26.79 vs unpinned 26.95/27.40, min 1201.7/1202.4 vs 1204.4/
+       1202.8; default (env unset) 1203.1, xbusy 26.82.
+     - qwen06 N=1024 (w115_ph, 2 arms x 2 runs, reps 2): pinned r0 439.7/439.0, r1
+       439.9/439.3, busy/l 8.40/8.37; unpinned r0 445.1/443.8, r1 468.3/449.3, busy/l
+       9.59/8.80 (-1.1 pct r0, -4.2 pct r1 with an unpinned flap).
+     - ds1b N=176: old 238.0 ms / new 235.0 ms, x100 busy 193.5 -> 168.1 ms (-13 pct),
+       logits bitwise identical, greedy ids 16/16; N=1024 pinned/unpinned neutral
+       (med 1060.4/1066.2 vs 1064.8/1069.5).
+     - qwen8 N=1024 (w125_auto): old lib flapped normal 1.07 -> slow 1.53 (xcap 0,
+       xf=1) 7295.1 ms; new stayed normal 1.12 (xf=12) 6876.3 ms (-5.7 pct; logits
+       maxdiff 0.602 rel 1.7e-2 ids 16/16, the x100 int8 vs A100 boundary).  qwen8
+       N=1280 xbusy still spreads 143-187 ms run to run even pinned (board noise),
+       no gain claim there.
+     - Correctness: qwen17 N=1024 old vs new logits and ids npy bitwise identical;
+       qwen06 N=128/1024 bitwise identical + ids; ds1b N=176 bitwise identical;
+       ds7b N=128 smoke 710.5 ms (x100 off by default, w137 smoke 709.8).
+     - State check before the A/B (22:41, w138_state_check.py): NORMAL worst ratio 1.03,
+       max IRQ 98/s (rtw89_pci on cpu7).
+     - Install: libdense.so <- w144 36e1bb14d407dcf80fda3ed2c7b46813 (backup .pre-w144.so
+       = w143 b443c6cce64eb28f4622d1a34689acf5); libime2bridge.so <- w144
+       57dbd2b575e581640de74321e51fc259 (backup w137 ef060200ae3ee10f559860863500647a);
+       libds7b.so <- w144 b89f07fdffdb081e9005d38af77c81ef (backup w137
+       9d3b90f24f3ec877f897692776bf27c2).
+     - Regression (TL_PRELOAD=1 via tlrun, per file, start load 4.23): cpu 9 files
+       88 passed, llvm 5 files 18 passed (14 files 106).
+     - Next: (a) qwen8 N=1280 xbusy run-to-run spread 143-187 ms even pinned needs a
+       separate diagnosis (not main-thread placement); (b) the 0.13 contention term in
+       the dense selector could shrink once unpinned flaps are gone; (c) qwen8 int8
+       precision / DS-7B blob unchanged.

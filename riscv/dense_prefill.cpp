@@ -383,6 +383,7 @@ extern "C" void dense_prefill_set_x100_rgo(int v) { x100ffn::set_rgo(v); }
 // st_main: the caller's 4-core stream (the decode graph's own stream).
 extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb, int n, int maxT) {
     using namespace dpf;
+    x100ffn::MainCpuPin main_cpu_pin;   // wave 144: keep the prefill caller off the X100 worker cores
     if (!st_main) return -1;
     if (g_hid <= 0 || g_nh <= 0 || g_nkv <= 0 || g_ff <= 0 || g_nl <= 0 || g_vocab <= 0) return -2;
     if (g_nl > NLMAX) return -2;

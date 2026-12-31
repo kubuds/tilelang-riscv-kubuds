@@ -2121,6 +2121,7 @@ static void prefill_attn(const float * Q, const float * KC, const float * VC, fl
 
 extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT) {
     using namespace qg;
+    x100ffn::MainCpuPin main_cpu_pin;   // wave 144: keep the prefill caller off the X100 worker cores
     if (n <= 0 || n > maxT) return -2;
     if (const char * e = getenv("TL_PREFILL_NW")) {
         const int v = atoi(e);

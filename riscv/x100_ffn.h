@@ -68,6 +68,55 @@ static inline double now_ms() {
     return t.tv_sec * 1e3 + t.tv_nsec * 1e-6;
 }
 
+// wave 144: keep the calling thread (spert's hot-polling Future::sync, ~93 pct
+// of a core during prefill in wave 143) off the seven X100 worker cores.
+// worker_main pins the team workers to CPUs 0-6; when the caller lands on one
+// of those cores that worker runs at ~half speed and every team barrier waits
+// for it (the 0.13 contention term and the qwen8 state-gate flapping between
+// ratio 1.17 and 1.52 seen at N=1280).  Pin the caller to the highest
+// Linux-visible CPU (7 on K3) for the prefill call and restore its mask on
+// exit.  Env TL_PREFILL_MAIN_CPU: n -> pin CPU n; 0 -> leave the caller alone
+// (in-process A/B); unset -> highest CPU when >= 8 CPUs are allowed.
+struct MainCpuPin {
+    int changed;
+    cpu_set_t prev;
+    MainCpuPin() : changed(0) {
+        CPU_ZERO(&prev);
+        if (sched_getaffinity(0, sizeof(prev), &prev) != 0) return;
+        const char * e = getenv("TL_PREFILL_MAIN_CPU");
+        int want = -1;
+        if (e && *e) {
+            want = atoi(e);
+        } else {
+            int hi = -1, cnt = 0;
+            for (int i = 0; i < CPU_SETSIZE; ++i)
+                if (CPU_ISSET(i, &prev)) { hi = i; ++cnt; }
+            if (cnt >= 8) want = hi;
+        }
+        if (want <= 0 || want >= CPU_SETSIZE || !CPU_ISSET(want, &prev)) return;
+        // libgomp worker threads inherit the creating thread CPU mask; touch
+        // the pool once before pinning so the one-time OpenMP weight builds
+        // keep all CPUs (wave 144: build_ms 972 -> 3667 ms if pinned first).
+        static bool omp_warm = false;
+        if (!omp_warm) {
+            omp_warm = true;
+            static volatile int omp_probe;
+#pragma omp parallel
+            {
+#pragma omp atomic
+                omp_probe++;
+            }
+        }
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(want, &cs);
+        if (sched_setaffinity(0, sizeof(cs), &cs) == 0) changed = 1;
+    }
+    ~MainCpuPin() {
+        if (changed) sched_setaffinity(0, sizeof(prev), &prev);
+    }
+};
+
 // ---- wave-94 micro-kernel (copied from bench/w94_x100_block8.cpp) ----------
 static const int32_t kIxS01[8] __attribute__((aligned(64))) = {0,0,0,0,1,1,1,1};
 static const int32_t kIxS23[8] __attribute__((aligned(64))) = {2,2,2,2,3,3,3,3};

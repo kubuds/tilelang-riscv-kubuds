@@ -209,6 +209,7 @@ static inline void add_bias16(float * y, const float * b, int N, int m) {
 
 extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT) {
     using namespace dsp;
+    x100ffn::MainCpuPin main_cpu_pin;   // wave 144: keep the prefill caller off the X100 worker cores
     if (n <= 0 || n > maxT) return -2;
     if (const char * e = getenv("TL_PREFILL_SILUF")) g_siluf = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_SILU80")) g_silu80 = atoi(e) ? 1 : 0;
