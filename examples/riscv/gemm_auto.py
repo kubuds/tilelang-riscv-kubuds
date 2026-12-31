@@ -61,8 +61,11 @@ def main() -> int:
     ref = a @ b
 
     t0 = time.time()
+    # A bare "riscv" resolves to this board's preset through the target
+    # normalizer (tilelang/riscv/target.py); the dict above only prints the
+    # values that get used.
     with tvm.target.Target(cfg):
-        kernel = tilelang.compile(gemm_kernel(n, n, n), -1, execution_backend="tvm_ffi")
+        kernel = tilelang.compile(gemm_kernel(n, n, n), -1, target="riscv", execution_backend="tvm_ffi")
     print(f"compiled in {time.time() - t0:.1f}s")
 
     kernel(a, b)  # warm up (loads the shared object)

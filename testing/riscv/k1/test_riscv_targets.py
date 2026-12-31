@@ -141,5 +141,61 @@ class ValidateTargetTests(unittest.TestCase):
         self.assertEqual(capabilities.validate_target(target_config("k3-a100"), info=X86_INFO), [])
 
 
+class TargetNormalizerTests(unittest.TestCase):
+    """``target="riscv"`` must mean "this board", an explicit preset must win."""
+
+    def _normalize(self, target):
+        from tilelang.riscv.target import normalize_riscv_target
+
+        return normalize_riscv_target(target)
+
+    def test_bare_string_resolves_to_the_board_preset(self):
+        with (
+            mock.patch.object(capabilities, "detect_soc", return_value="k1"),
+            mock.patch.object(capabilities, "validate_target", return_value=[]),
+        ):
+            cfg = self._normalize("riscv")
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg["march"], "rv64gcv")
+        self.assertEqual(cfg["vlen"], 256)
+        self.assertTrue(cfg["rvv"])
+        self.assertEqual(cfg["mtune"], "spacemit-x60")
+
+    def test_bare_dict_is_filled_in(self):
+        with (
+            mock.patch.object(capabilities, "detect_soc", return_value="k1"),
+            mock.patch.object(capabilities, "validate_target", return_value=[]),
+        ):
+            cfg = self._normalize({"kind": "riscv"})
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg["kind"], "riscv")
+        self.assertEqual(cfg["vlen"], 256)
+
+    def test_dict_with_an_isa_attr_is_left_alone(self):
+        for key, value in (("blas", "openblas"), ("vlen", 256), ("march", "rv64gc")):
+            with self.subTest(key=key):
+                self.assertIsNone(self._normalize({"kind": "riscv", key: value}))
+
+    def test_explicit_preset_is_not_touched(self):
+        for name in preset_names():
+            with self.subTest(preset=name):
+                self.assertIsNone(self._normalize(target_config(name)))
+
+    def test_unknown_board_falls_back_to_scalar(self):
+        with (
+            mock.patch.object(capabilities, "detect_soc", return_value=None),
+            mock.patch.object(capabilities, "validate_target", return_value=[]),
+        ):
+            cfg = self._normalize("riscv")
+        self.assertIsNotNone(cfg)
+        self.assertEqual(cfg["march"], "rv64gc")
+        self.assertNotIn("rvv", cfg)
+
+    def test_other_targets_are_ignored(self):
+        self.assertIsNone(self._normalize("cuda"))
+        self.assertIsNone(self._normalize({"kind": "c"}))
+        self.assertIsNone(self._normalize("riscv64"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
