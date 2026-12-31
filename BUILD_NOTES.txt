@@ -6705,3 +6705,55 @@ variant is the only lever left for the near-tie flips.
        restores the A100-only path, TL_PREFILL_X100_MEMGUARD_MB=0 disables the RAM gate.
      - Regression (TL_PRELOAD=1 via tlrun, per file, 11:34:23-11:43:48, start load 4.64):
        cpu 9 files 88 passed, llvm 5 files 18 passed (14 files 106).
+
+172. wave 142 (2026-12-31): qwen8 X100 gate at N>1024: N-aware prediction and slow-state
+     fallback limited to N<=1024 (riscv/dense_prefill.cpp).
+     - Why: wave 141 next (a) and the high-N auto default.  With the installed w141
+       library (143076a2) auto mode at N=1280/1536 flipped the state gate to slow (ratio
+       1.39-1.58 against the N=1024-calibrated qwen8 prediction XFn 20.0, 0.0620*Mff)
+       and zeroed xcap for the rest of the prefill: q8a auto N=1280 9383.5 ms xf=0
+       (ffn 233.0 ms/layer), N=1536 12052.9 ms (ffn 293.7); ab2 o1/o2 N=1280
+       9644.3/9499.1, N=1536 11852.2/12078.5 ms.
+     - Forced x sweep (q8s, reps 2, N=1024/1280/1536, xs 12/16/20/24, installed w141
+       library, warm): x=12 is the best arm at every N; x=16/20/24 are slower by 4.6-49
+       pct (min ms N=1024 7595.8 vs 10196.9/11339.9/10619.3; N=1280 8539.1 vs
+       8934.3/10202.4/11772.4; N=1536 10667.2 vs 11747.0/11355.9/12588.8).  The w141
+       cap-12 decision stands; x>=16 is closed.
+     - Changes: (a) hid>=4096 slow-state A100-only fallback is limited to N<=1024
+       (nblk<=64); at N>1024 normal/unknown/slow all keep xcap 12 (x=12 stays profitable
+       there even with a 1.45x job slowdown: xbusy 170-183 ms/layer vs A100-only ffn
+       233/294 ms/layer).  (b) the qwen8 gate prediction adds the measured N term:
+       jpred += (nblk - 64) for hid>=4096 and nblk>64 (x=12 xbusy 147-157 ms at N=1024,
+       170-183 ms at N=1280/1536), so the normal ratio stays <=1.20 (smoke 1.06-1.08) and
+       a 1.45x slow state still reads >=1.35.  Other shapes untouched.
+     - A/B (w142_ab.py, independent processes o1 n1 n2 o2, warm min ms, old = installed
+       w141 143076a2, new = w142 7f3f025e; w138_state_check at 16:33 NORMAL worst ratio
+       1.02): N=1024 both xf=12 xq=8 old 6649.8/6762.1 vs new 6433.4/6979.0 (neutral);
+       N=1280 old xf=0 9644.3/9499.1 vs new xf=12 xq=8 8150.7/8577.5 (-12.6 pct min,
+       med -13.1 pct); N=1536 old xf=0 11852.2/12078.5 vs new xf=12 xq=12 9959.1/10884.2
+       (-12.9 pct min, med -12.5 pct).  Greedy 16 ids identical in all arms.
+     - Correctness (old w141 143076a2 vs new w142 7f3f025e, logits npy + greedy 16 ids):
+       en_mixed N=1024 md 0.7450 rel 2.1e-2 ids 16/16 (old arm picked x=0 in that run),
+       N=1280 0.9266/2.7e-2 ids 16/16, N=1536 2.4576/6.2e-2 ids 16/16; zh_mix N=1024
+       (both xf=12 xq=8) bitwise md 0.0 ids 16/16; forced x=12 anchor N=1024 bitwise
+       md 0.0 ids 16/16 (pick-only change).
+     - Regression (TL_PRELOAD=1 via tlrun, per file, 16:53:24-17:02:49, start load 3.36):
+       cpu 9 files 88 passed, llvm 5 files 18 passed (14 files 106).
+     - Install: libdense.so <- w142 7f3f025ebf51ef39ddc1f19882763de3 (backup .pre-w142.so
+       = w141 143076a2419eebc2139118b2956060bc); libime2bridge.so (w137 ef060200...) and
+       libds7b.so (w137 9d3b90f2...) unchanged.  Smoke (installed): qwen8 N=1024 7013.7
+       pick 12/8, N=1280 8795.2 pick 12/8, N=1536 10233.9 pick 12/12 (gate slow 1.38 at
+       N=1280 kept cap 12 and recovered to normal 1.08); qwen17 N=445 534.7 pick 4/4
+       ids0 19, N=1024 1206.9 pick 12/14 ids0 315.
+     - Ops note: the wave-140 rtw89_pci IRQ storm returned after 14:47 (on cpu2 during
+       15:50-16:30: gate ratios 1.4-2.7, xbusy 1.2-1.4x; early q8x/q8s/q8n arms were
+       discarded).  ip link set wlP4p1s0 down; sleep 3; up via fleet sudoss.sh (wired
+       end0 192.168.1.5) re-associated to d8:31:2c:c0:d0:68; the IRQ moved to cpu7
+       (3731/s) outside the 0-6 X100 worker pin set and state_check reads NORMAL 1.02.
+       Run the state check (IRQ line) before every X100 A/B.
+     - Next: (a) high-N slow state keeps x=12 for qwen8 (profit checked at 1.45x for
+       N=1536; at N=1280 A100-only ffn 233 vs 1.45*173=251 ms/layer is marginal -- if a
+       real slow window is available, measure qwen8 x=8/12 vs x=0 there); (b) dense
+       small-model selectors still lack an N-dependent job term (qwen25 N=1536 x=20 -> 16
+       about -0.7 pct); (c) attention N<=1024 still at the floor; (d) qwen8 int8 precision
+       / DS-7B blob unchanged.

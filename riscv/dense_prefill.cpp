@@ -713,7 +713,16 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         // (N=512 -1.9 pct, 768/1024 -7.4 pct, 1280 -6.7 pct, 1536 -12.3 pct)
         // and x>=16 was not verified, so qwen8 caps at 12 in the normal/unknown
         // state and falls back to A100-only (cap 0) in the slow state.
-        const int xcap = (hid >= 4096) ? ((g_xcal_mode == 2) ? 0 : 12)
+        // wave 142: the cap-12 x sweep at N=1024/1280/1536 (q8s) has x=12 best,
+        // x=16/20/24 -4.6..-49 pct, so the cap stays 12.  The slow-state
+        // A100-only fallback is now limited to N<=1024 (nblk<=64), where the
+        // wave-141 calibration was measured: at N=1280/1536 the normal-state
+        // job ratio drifts to 1.25-1.39 and flipped the gate to slow, which
+        // zeroed the cap for the rest of the prefill (q8a auto: N=1280 9383.5 ms
+        // x=0 vs 8705.9 ms x=12; N=1536 12052.9 vs 11274.3).  At N>1024 x=12
+        // stays profitable even with a 1.45x job slowdown (xbusy 170-183 ms/layer
+        // vs A100-only ffn 233/294 ms/layer).
+        const int xcap = (hid >= 4096) ? ((g_xcal_mode == 2 && nblk <= 64) ? 0 : 12)
                                        : ((g_xcal_mode == 1) ? 24 : 12);
         // wave 99: X100 host helper (ported from qwen06 waves 95-98). The last
         // x blocks per layer run their complete o_proj+FFN sublayer (and, on
@@ -1596,7 +1605,14 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         if (x100x > 0 && g_x100 < 0 && g_xcal_force == 0 && g_xcal_xpcn > 0.0) {
             const double db = x100ffn::busy_ms() - xcal_b;
             const double dk = (double)(x100ffn::blocks() - xcal_k);
-            const double jpred = g_xcal_xfn + dk * g_xcal_xpcn + (dk - 1.0) * g_xcal_xpt;
+            double jpred = g_xcal_xfn + dk * g_xcal_xpcn + (dk - 1.0) * g_xcal_xpt;
+            // wave 142: qwen8 normal-state job cost grows past N=1024 (clean q8x/q8s
+            // arms at x=12: xbusy 147-157 ms at N=1024, 170-183 ms at N=1280/1536),
+            // which pushed the gate ratio to 1.25-1.39 and mislabelled normal as slow.
+            // Add the measured N term so normal stays near 1.0 while a real slow
+            // state (1.45x) still reads >= 1.35.
+            if (hid >= 4096 && nblk > 64) jpred += (double)(nblk - 64);
+
             if (dk > 0.5 && db > 0.0 && jpred > 0.5) {
                 const double ratio = db / jpred;
                 if (ratio <= 1.20) {
