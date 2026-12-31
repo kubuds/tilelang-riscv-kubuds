@@ -1,16 +1,19 @@
-"""K1 prefill path comparison: batched MR=8 vs TL_NO_BATCH=1 (per-token).
+"""K1 prefill path comparison: batched MR=8 vs per-token (nobatch).
 
     OMP_NUM_THREADS=8 python testing/riscv/k1/test_k1_prefill.py \
         ~/models/qwen3-0.6b-q8.bin ~/models/tokenizer.json 3 16,32,69,128
 
-The engine picks the prefill path at construction time:
-  * default          -> layer_m8, 8 prompt tokens per weight stream
-  * TL_NO_BATCH=1    -> every prompt token goes through the M=1 decode step
+The engine picks the prefill path at construction time from
+targets.RISCV_PREFILL_POLICY (K1 is ``nobatch``: measured 1.5-1.6x faster
+than the batched path there), and TL_PREFILL=batch|nobatch overrides it.
+TL_NO_BATCH=1 still forces the per-token path and is kept because older
+scripts set it.
+
 Both are timed on prefixes of the same 69-token prompt, and the first token
 each run produces is printed so the two paths can be checked for agreement
 (``first_ids`` should be a single value).
 
-Runs one configuration per process (set TL_NO_BATCH in the environment before
+Runs one configuration per process (set TL_PREFILL in the environment before
 starting the interpreter) to keep the two Engine instances from sharing RAM.
 """
 
@@ -47,11 +50,10 @@ def main() -> int:
     # is a prefix of the same id list, keeping the numbers comparable)
     ids = tok.encode(PROMPT + " " + PROMPT).ids
     lens = [n for n in lens if n <= len(ids)] or [69]
-    cfg = "nobatch" if os.environ.get("TL_NO_BATCH") else "batch"
-
     t0 = time.time()
     eng = Engine(blob, maxseq=512)
     build_s = time.time() - t0
+    cfg = "batch" if eng.pref_plans else "nobatch"
     print(f"[{cfg}] prompt={len(ids)} tok, plans={sorted(eng.pref_plans)}, "
           f"MR={eng.MR}, build={build_s:.1f}s", flush=True)
 

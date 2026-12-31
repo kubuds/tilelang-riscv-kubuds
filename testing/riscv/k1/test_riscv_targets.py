@@ -17,7 +17,13 @@ import unittest
 from unittest import mock
 
 from tilelang.riscv import capabilities
-from tilelang.riscv.targets import RISCV_TARGET_PRESETS, preset_names, target_config
+from tilelang.riscv.targets import (
+    RISCV_PREFILL_POLICY,
+    RISCV_TARGET_PRESETS,
+    prefill_policy,
+    preset_names,
+    target_config,
+)
 
 K1_INFO = {
     "machine": "riscv64",
@@ -195,6 +201,47 @@ class TargetNormalizerTests(unittest.TestCase):
         self.assertIsNone(self._normalize("cuda"))
         self.assertIsNone(self._normalize({"kind": "c"}))
         self.assertIsNone(self._normalize("riscv64"))
+
+
+class PrefillPolicyTests(unittest.TestCase):
+    """Batched prefill is a per-SoC decision: 1.4x on K3, 0.62x on K1."""
+
+    def test_table_covers_every_preset(self):
+        self.assertEqual(set(RISCV_PREFILL_POLICY), set(RISCV_TARGET_PRESETS))
+
+    def test_k1_is_nobatch_and_k3_is_batch(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TL_PREFILL", None)
+            self.assertEqual(prefill_policy("k1"), "nobatch")
+            self.assertEqual(prefill_policy("k3-x100"), "batch")
+            self.assertEqual(prefill_policy("k3-a100"), "batch")
+
+    def test_unknown_soc_is_conservative(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("TL_PREFILL", None)
+            self.assertEqual(prefill_policy("sg2042"), "nobatch")
+
+    def test_env_override_and_validation(self):
+        with mock.patch.dict(os.environ, {"TL_PREFILL": "batch"}):
+            self.assertEqual(prefill_policy("k1"), "batch")
+        with mock.patch.dict(os.environ, {"TL_PREFILL": "nobatch"}):
+            self.assertEqual(prefill_policy("k3-x100"), "nobatch")
+        with mock.patch.dict(os.environ, {"TL_PREFILL": "maybe"}), self.assertRaises(ValueError):
+            prefill_policy("k1")
+
+    def test_none_uses_detected_board(self):
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(capabilities, "detect_soc", return_value="k1"),
+        ):
+            os.environ.pop("TL_PREFILL", None)
+            self.assertEqual(prefill_policy(), "nobatch")
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(capabilities, "detect_soc", return_value="k3-x100"),
+        ):
+            os.environ.pop("TL_PREFILL", None)
+            self.assertEqual(prefill_policy(), "batch")
 
 
 if __name__ == "__main__":

@@ -134,7 +134,7 @@ class MiniTokenizer:
         return ids
 
     # -- public API ------------------------------------------------------
-    def encode(self, text: str) -> "Encoding":
+    def encode(self, text: str) -> Encoding:
         """Return an ``Encoding``-like object with ``.ids``.
 
         Mirrors ``tokenizers.Tokenizer.encode`` so callers (``run_model.py``)

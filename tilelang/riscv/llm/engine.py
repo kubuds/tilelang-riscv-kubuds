@@ -34,7 +34,8 @@ import numpy as np
 import tilelang
 import tilelang.language as T
 from tilelang import tvm
-from tilelang.riscv.capabilities import resolve_target
+from tilelang.riscv.capabilities import detect_soc, resolve_target
+from tilelang.riscv.targets import prefill_policy
 
 # Target for the LLM kernels.  This used to be the K3-X100 preset spelled out
 # inline, which meant a board that is not K3 still compiled with K3's shape and
@@ -42,6 +43,12 @@ from tilelang.riscv.capabilities import resolve_target
 # goes through the preset table: TL_RISCV_SOC wins, then board detection, and an
 # unrecognised board keeps the old K3-X100 default so K3 behaviour is unchanged.
 RISCV_TARGET = resolve_target(default="k3-x100")
+
+#: SoC preset this process resolved to.  The prefill strategy is a per-SoC
+#: decision (see targets.RISCV_PREFILL_POLICY): batched prefill is 1.4x on K3
+#: and 0.62x on K1, so picking one default for both would fix one chip and
+#: break the other.
+RISCV_SOC = detect_soc() or "k3-x100"
 
 
 @dataclass
@@ -710,6 +717,10 @@ class Engine:
                     raise RuntimeError("batched prefill disabled for large models")
                 if os.environ.get("TL_NO_BATCH"):
                     raise RuntimeError("batched prefill disabled by TL_NO_BATCH")
+                if prefill_policy(RISCV_SOC) != "batch":
+                    raise RuntimeError(
+                        f"batched prefill off for {RISCV_SOC}: measured 1.5-1.6x slower "
+                        f"than M=1 prefill there (TL_PREFILL=batch forces it)")
                 # The RVV Q8 GEMV template is hardwired to M=8 (the IME2 path is
                 # the only one with selectable MR plans), so TL_MR only applies
                 # to ime2q4 blobs; keep the row count pinned here.

@@ -31,9 +31,16 @@ falls back to ``generic-rv64gc`` on a board it does not recognise.
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
-__all__ = ["RISCV_TARGET_PRESETS", "target_config", "preset_names"]
+__all__ = [
+    "RISCV_PREFILL_POLICY",
+    "RISCV_TARGET_PRESETS",
+    "prefill_policy",
+    "preset_names",
+    "target_config",
+]
 
 #: Per-SoC target attributes.  Each entry is a full target dict (``kind``
 #: included) so callers need no defaults of their own.
@@ -81,6 +88,51 @@ RISCV_TARGET_PRESETS: dict[str, dict[str, Any]] = {
 
 def preset_names() -> list[str]:
     return sorted(RISCV_TARGET_PRESETS)
+
+
+#: Prefill strategy per SoC preset: ``"batch"`` runs the batched (MR=8) layer
+#: program, ``"nobatch"`` sends every prompt token through the M=1 decode step.
+#: The sign of the win flips between chips, which is why this is a table and
+#: not a constant:
+#:
+#:  * K3 X100, H=1024: batched prefill is 1.4x faster (0.37 relative cost per
+#:    prompt token vs 1.0 for a one-token step; measured through
+#:    testing/riscv/k1/test_k1_prefill.py's K3 twin).
+#:  * K1, H=1024: batched prefill is 1.54-1.61x SLOWER -- 196 ms per prompt
+#:    token against 127 ms for the decode step (Qwen3-0.6B, OMP=8, 16/32/69/128
+#:    token prompts, two runs each).  The RVV Q8 M=8 GEMV streams weights at
+#:    0.55 GB/s where the M=1 GEMV reaches 4 GB/s, so sharing one weight read
+#:    across eight rows buys nothing and the kernel overhead is paid eight
+#:    times.  Measured on K1: M=8 GEMV 1239.7 ms vs 8x M=1 647.4 ms (1 thread).
+#:
+#: K3 A100 (ime2q4) does not read this table: its MR=4/8/16 plans are chosen
+#: per prompt by the planner in engine.py and stay as they were.
+RISCV_PREFILL_POLICY: dict[str, str] = {
+    "generic-rv64gc": "nobatch",
+    "k1": "nobatch",
+    "k3-x100": "batch",
+    "k3-a100": "batch",
+}
+
+
+def prefill_policy(soc: str | None = None) -> str:
+    """Prefill strategy for ``soc`` (or for the detected board).
+
+    ``TL_PREFILL=batch|nobatch`` overrides the table, which is what CI and a
+    user who wants to re-measure on a new board should use.  An unknown SoC
+    takes the conservative answer (``nobatch``): the batched program is the
+    more complex of the two paths.
+    """
+    override = os.environ.get("TL_PREFILL", "").strip().lower()
+    if override in ("batch", "nobatch"):
+        return override
+    if override:
+        raise ValueError(f"TL_PREFILL={override!r} must be 'batch' or 'nobatch'")
+    if soc is None:
+        from .capabilities import detect_soc
+
+        soc = detect_soc()
+    return RISCV_PREFILL_POLICY.get(soc or "", "nobatch")
 
 
 def target_config(name: str = "auto", **overrides: Any) -> dict[str, Any]:
