@@ -339,7 +339,6 @@ def build_layer_m8(m: Meta, maxseq: int, MR: int = 8):
     _KS = 1024
     DOWN_SLICES = [(si * _KS, min(_KS, IM - si * _KS))
                    for si in range((IM + _KS - 1) // _KS)]
-    GEMV_WIDE = GEMV
 
     @T.prim_func
     def layer(
