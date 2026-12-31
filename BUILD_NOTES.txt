@@ -6661,3 +6661,47 @@ variant is the only lever left for the near-tie flips.
        down/up of wlP4p1s0 cleared it); (b) qwen25 N=1536 x=20 should be 16 (-0.7 pct;
        an N-dependent job term would fix it, small); (c) qwen8 int8 knob / DS-7B
        blob unchanged.
+
+171. wave 141 (2026-12-31): Qwen3-8B (Qwen3-8B-Q4_0-pure, 7.06 GB int8 blob) X100 FFN/qkv
+     offload enabled by default behind a MemAvailable guard + a qwen8-calibrated state gate
+     (riscv/dense_prefill.cpp; commit wave 141).
+     - Why: wave 140 next (c) qwen8 int8 decision.  With the w139 lib forced via
+       TL_PREFILL_X100_CAPMB=8000, in-process alternating A/B (w141_probe.py, 3 reps,
+       old = forced x=0, new = auto) measured qwen8 warm TTFT wins of -1.9 pct at N=512
+       (auto xf=4 xq=4, 3088.6 vs 3148.4 ms), -7.4 pct at N=768 (xf=8 xq=6, 4625.3 vs
+       4994.6), -7.4 pct at N=1024 (xf=12 xq=8, 6691.6 vs 7224.4), -6.7 pct at N=1280
+       (xf=12 xq=8, 8983.0 vs 9633.1, 2 reps) and -12.3 pct at N=1536 (xf=12 xq=12,
+       11277.2 vs 12866.3, 2 reps).  ffn phase N=1024 159.38 vs 171.93 ms/layer, qkv
+       20.34 vs 22.74.  N=128/256 stay x=0 (bitwise).
+     - Independent processes o1 n1 n2 o2 (w141_ab.py, warm min ms, old = pre-w141
+       default cap 4600 -> x=0, new = w141 default): N=512 3005.8/2986.4 -> 2893.0/2868.0
+       (mean -3.9 pct), N=768 4576.4/4506.4 -> 4331.1/4251.0 (-5.5 pct), N=1024
+       6593.8/6126.1 -> 6198.9/6114.8 (mean -3.2 pct; o1/o2 drift 7.6 pct, in-process
+       alternating is the primary metric).
+     - Changes: (a) g_x100_capmb default 4600 -> 7600 MB (only qwen8's 7.06 GB blob sits
+       between 4600 and 7600; qwen4 3.69 GB / llama 2.86 / qwen25 2.82 / qwen17 1.43 were
+       already inside).  (b) memory guard before build_weights and build_weights_qkv:
+       require /proc/meminfo MemAvailable >= blob MB + 8192 MB (TL_PREFILL_X100_MEMGUARD_MB,
+       0 disables), else print and fall back to A100-only for the process (keeps a 12 GB
+       FlagGems pytest from racing the 7 GB blob into the wave-100 oomd kill).
+       (c) qwen8 job fit: the w134 constants underpredict the qwen8 first-block job cost
+       (measured xbusy/layer x=4/8/12 = 52/96-107/148-150 ms; model 44/84/125) so the state
+       gate ratio sat at 1.15-1.54 and flapped normal/slow every 2 layers.  Picks keep the
+       w134 constants (the measured x=4/8/12 picks), the gate prediction for hid>=4096 is
+       calibrated separately (XFn 20.0, XPcn 0.0620*Mff) -> ratio 0.82-0.94, stable normal.
+       (d) xcap for hid>=4096: normal/unknown 12, slow state 0 (A100-only; x>=16 was not
+       measured for qwen8 so cap 12 is the verified point; other shapes keep 24/12).
+     - Correctness (pre-w141 781ce9b4 vs w141 143076a2, logits npy + greedy 16 ids):
+       en_mixed N=128/256 bitwise (x=0) ids 16/16; N=512 md 0.9253 rel 2.27e-2 ids 2/16
+       (at step i=2 old picks 6587 "completely", old margin 0.5748, new picks 4226
+       "answer" -- new follows the repeated source paragraph text without the extra word;
+       both continuations coherent); N=1024 md 0.7450 rel 2.07e-2 ids 16/16.  zh_mix
+       N=128/256 bitwise 16/16; N=512 md 0.5946 rel 1.65e-2 ids 16/16; N=1024 md 2.7059
+       rel 6.14e-2 ids 16/16.  The N=1024 zh rel 6.1e-2 is larger than the 4 dense models
+       (1.5-4.2e-2) -- qwen8 has 36 layers at HID 4096; ids hold.  en_tail (wave 100's
+       repeated-prompt stress case, old engine rel 0.31 vs exact) was not re-run.
+     - Cost: first x>0 prefill call builds the 7.06 GB int8 blob in 4744 ms (w110 RVV
+       build) and keeps it resident; TL_PREFILL_X100_CAPMB=4600 (or dense_prefill_set_x100(0))
+       restores the A100-only path, TL_PREFILL_X100_MEMGUARD_MB=0 disables the RAM gate.
+     - Regression (TL_PRELOAD=1 via tlrun, per file, 11:34:23-11:43:48, start load 4.64):
+       cpu 9 files 88 passed, llvm 5 files 18 passed (14 files 106).

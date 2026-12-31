@@ -184,8 +184,35 @@ static int g_x100 = -1;              // wave 99: X100 host helper blocks per lay
 static int g_x100_qkv = 1;           // wave 99: X100 qkv GEMM offload for the same blocks (qk-norm models)
 static int g_x100_qkvo = 1;          // wave 123: q/k/v-only offload when the FFN stays on the A100
 static int g_x100_a8 = 1;            // wave 114: attention epilogue writes the X100 o_proj A8 blocks (0 disables)
-static int g_x100_capmb = 4600;      // wave 99: int8 weight blob cap in MB (0 = unlimited)
+static int g_x100_capmb = 7600;      // wave 99/141: int8 weight blob cap in MB (0 = unlimited)
+                                     // wave 141: 4600 -> 7600 unlocks Qwen3-8B (7.06 GB
+                                     // blob); all other dense models already fit 4600 MB.
 static int g_x100_denied = 0;        // one-shot stderr guard for cap / build refusal
+// wave 141: memory guard for the X100 int8 blob build (Qwen3-8B 7.06 GB).  Before a
+// build, require /proc/meminfo MemAvailable >= blob MB + g_memguard_mb (default
+// 8192), else fall back to the A100-only path for this process (same as the cap
+// denial).  This keeps a 12 GB FlagGems pytest or another big job from racing the
+// blob into the systemd-oomd kill that hit wave 100.  TL_PREFILL_X100_MEMGUARD_MB=0
+// disables the check.
+static long mem_avail_mb() {
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[160];
+    long kb = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
+    }
+    fclose(f);
+    return kb < 0 ? -1 : kb / 1024;
+}
+static int g_memguard_mb = -1;
+static long memguard_mb() {
+    if (g_memguard_mb < 0) {
+        g_memguard_mb = 8192;
+        if (const char * e = getenv("TL_PREFILL_X100_MEMGUARD_MB")) g_memguard_mb = atoi(e);
+    }
+    return g_memguard_mb;
+}
 // wave 139: board-state gate for the X100 FFN/qkv offload.  The X100 team
 // GEMM path has two measured states (wave 128 / 138 / 139): in the slow
 // state the team jobs take ~1.3-1.5x longer (large first-block intercept)
@@ -680,7 +707,14 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
             if (nblk == 4) blk = 0;
             if (nblk >= 2 && nblk <= 4) col2 = 1;
         }
-        const int xcap = (g_xcal_mode == 1) ? 24 : 12;   // wave 139: state-gated cap
+        // wave 141: Qwen3-8B (hid 4096) calibration.  The w134 FFN job fit
+        // underpredicts its first-block cost (measured xbusy/layer at x=4/8/12 =
+        // 52/96-107/148-150 ms), the measured wins are at the cap-12 picks
+        // (N=512 -1.9 pct, 768/1024 -7.4 pct, 1280 -6.7 pct, 1536 -12.3 pct)
+        // and x>=16 was not verified, so qwen8 caps at 12 in the normal/unknown
+        // state and falls back to A100-only (cap 0) in the slow state.
+        const int xcap = (hid >= 4096) ? ((g_xcal_mode == 2) ? 0 : 12)
+                                       : ((g_xcal_mode == 1) ? 24 : 12);
         // wave 99: X100 host helper (ported from qwen06 waves 95-98). The last
         // x blocks per layer run their complete o_proj+FFN sublayer (and, on
         // qk-norm models, their q/k/v GEMMs) on the otherwise idle X100 host
@@ -825,6 +859,12 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 else if (hid <= 2560) { XFn = 3.31; XPcn = 0.05954 * Mff; }
                 else { XFn = 4.04; XPcn = 0.05985 * Mff; }
                 g_xcal_xfn = XFn; g_xcal_xpcn = XPcn; g_xcal_xpt = XPt;
+                // wave 141: the state gate only classifies the board state; keep the
+                // w134 constants for the qwen8 pick, but give the gate a calibrated
+                // prediction for hid>=4096 (XFn 20.0, 0.0620*Mff) so the ratio sits
+                // at 0.84-1.04 (normal) instead of the 1.15-1.4 flap that made the
+                // gate toggle normal/slow every two layers on qwen8.
+                if (hid >= 4096) { g_xcal_xfn = 20.0; g_xcal_xpcn = 0.0620 * Mff; }
                 if (XFn != XF || XPcn != XPc) {
                     double best_n = 1e30;
                     const int bx_n = xpick(XFn, XPcn, &best_n);
@@ -942,6 +982,14 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 g_x100_denied = 1;
                 x100x = 0;
             } else if (!x100ffn::ready() &&
+                       memguard_mb() > 0 && mem_avail_mb() >= 0 &&
+                       mem_avail_mb() < (long)(est_full / 1048576ULL) + memguard_mb()) {
+                if (!g_x100_denied)
+                    fprintf(stderr, "dense_prefill: x100 int8 weights %.0f MB, %ld MB RAM avail < blob + %ld MB guard, A100 only\n",
+                            (double)est_full / 1048576.0, mem_avail_mb(), memguard_mb());
+                g_x100_denied = 1;
+                x100x = 0;
+            } else if (!x100ffn::ready() &&
                        x100ffn::build_weights(a.wq, a.wk, a.wv, a.wo, a.wg, a.wu, a.wd,
                                               hid, nh, nkv, ff, nl) != 0) {
                 if (!g_x100_denied)
@@ -958,8 +1006,8 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         // block counts (g_x100 > 0) keep qkv at the same x.
         // wave 123: qkv offload no longer requires FFN x100x > 0.  With the
         // FFN on the A100 it builds only the q/k/v int8 blob, gated by the
-        // same full-blob cap so cap-denied models (qwen8, 7.06 GB) stay
-        // A100-only until the int8 precision decision.
+        // same full-blob cap.  (wave 141: cap raised to 7600 MB so the qwen8
+        // 7.06 GB full blob is allowed; the MemAvailable guard is the gate.)
         if (blk && !col2 && (qknorm || bias) && g_qf16 && g_hfuse &&
             a.KC16 && a.VC16 && g_x100_qkv && st2 && g_x100 != 0 &&
             x100_align_ok && !g_x100_denied &&
@@ -1098,6 +1146,14 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 if (!g_x100_denied)
                     fprintf(stderr, "dense_prefill: x100 qkv int8 weights %.0f MB over cap %d MB, A100 only\n",
                             (double)estq / 1048576.0, g_x100_capmb);
+                g_x100_denied = 1;
+                qkvx = 0;
+            } else if (!x100ffn::qkv_ready() &&
+                       memguard_mb() > 0 && mem_avail_mb() >= 0 &&
+                       mem_avail_mb() < (long)(estq / 1048576ULL) + memguard_mb()) {
+                if (!g_x100_denied)
+                    fprintf(stderr, "dense_prefill: x100 qkv int8 weights %.0f MB, %ld MB RAM avail < blob + %ld MB guard, A100 only\n",
+                            (double)estq / 1048576.0, mem_avail_mb(), memguard_mb());
                 g_x100_denied = 1;
                 qkvx = 0;
             } else if (!x100ffn::qkv_ready() &&
@@ -1547,13 +1603,13 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                     g_xcal_bad = 0;
                     if (++g_xcal_ok >= 2 && g_xcal_mode != 1) {
                         g_xcal_mode = 1;
-                        fprintf(stderr, "dense_prefill: X100 state normal (ratio %.2f), xcap 24\n", ratio);
+                        fprintf(stderr, "dense_prefill: X100 state normal (ratio %.2f), xcap %d\n", ratio, (hid >= 4096) ? 12 : 24);
                     }
                 } else if (ratio >= 1.35) {
                     g_xcal_ok = 0;
                     if (++g_xcal_bad >= 2 && g_xcal_mode != 2) {
                         g_xcal_mode = 2;
-                        fprintf(stderr, "dense_prefill: X100 state slow (ratio %.2f), xcap 12\n", ratio);
+                        fprintf(stderr, "dense_prefill: X100 state slow (ratio %.2f), xcap %d\n", ratio, (hid >= 4096) ? 0 : 12);
                     }
                 } else {
                     g_xcal_ok = 0; g_xcal_bad = 0;
