@@ -6757,3 +6757,50 @@ variant is the only lever left for the near-tie flips.
        small-model selectors still lack an N-dependent job term (qwen25 N=1536 x=20 -> 16
        about -0.7 pct); (c) attention N<=1024 still at the floor; (d) qwen8 int8 precision
        / DS-7B blob unchanged.
+173. wave 143 (2026-12-31): qwen8 slow-state A100-only fallback boundary nblk<=64 ->
+     nblk<=88 (N<=1408) (riscv/dense_prefill.cpp).
+     - Why: wave 142 next (a).  Real slow-state job factor is 1.4-1.5x (w139/w142
+       xbusy ratios).  Normal-state K3 measurements on 2026-12-31 18:57-19:12
+       (qwen8 Q4_0, en_mixed, independent processes via tlrun/run_guarded,
+       taskset -c 7 main, warm min) at N=1280 nblk=80: x=0 ffn 208.53 ms/layer
+       total 245.76 (8847 ms); x=12 (qkv 8) xbusy 167.79 ffn 185.15 total 220.08
+       (7924 ms, -10.5 pct); x=8 xbusy 116.15 ffn 210.84 total 246.72 (8886 ms).
+       At N=1536 nblk=96: x=0 ffn 264.15 total 310.32 (11172 ms); x=12 (qkv 12)
+       xbusy 162.11 ffn 217.21 total 260.08 (9267 ms, -16.2 pct).  x=0 ffn rises
+       3.48 ms/layer per nblk between 80 and 96.  At the 1.45x slow factor the
+       N=1280 x=12 job becomes ~243 ms/layer vs x=0 208.5 (A100-only wins ~15
+       pct); at N=1536 the slow job ~235 is still under x=0 264 (x=12 wins ~11
+       pct).  Crossing nblk ~89 -> fallback boundary nblk<=88.
+     - Change: the hid>=4096 slow-state xcap is 0 for nblk<=88 (was <=64) and 12
+       above; the slow-state stderr line prints the nblk-dependent cap.  Normal
+       /unknown caps unchanged (12), normal pick is x=12 at all N (w142).
+     - Verification: forced slow state (TL_PREFILL_X100_STATE=2, rebuilt lib)
+       N=1024 xf=0, N=1280 xf=0 (was 12), N=1536 xf=12 (unchanged).  Normal-state
+       N=1280 old w142 vs new: both pick 12/8, greedy 16 ids identical; min
+       8466.8 vs 8530.2 ms (noise).  Old forced-slow N=1280 vs new (normal board,
+       job not actually slow): old x=12 8518.6 min vs new x=0 8650.6 (+1.5 pct,
+       expected without a slow job; the slow-state gain comes from the 1.45x case).
+     - In-process validation of w142 next (b) (no code change): qwen25 N=1536
+       auto x=20 vs forced x=16 with qkv 22 matched, 3 reps: forced 16 med -15.4
+       ms (-0.4 pct), ffn 84.58 vs 85.10 ms/layer -- the selector model error is
+       ~1 ms/layer, noise-level.  llama N=2048 auto x=24 vs forced x=16 (qkv 24
+       matched), 2 reps: auto x=24 med 5279.9 vs 5439.8 ms (-159.8 ms; x=16
+       slower), so a naive N-dependent job term would have regressed it; no
+       selector change.
+     - Emulation note: a nice-12 CPU hog on cpu3 was tried to emulate the slow
+       state; the job slowdown varied 1.2-3.4x across runs (worker sleeps on team
+       barriers rebias CFS), so the boundary rests on the normal-state
+       measurements above plus the w139 1.45x factor, not the hog numbers.
+       Observed: engine main thread (spert sync) spins ~93 pct of one core and
+       without taskset landed on an X100 worker core; taskset -c 7 main gave
+       qwen17 N=1024 xbusy 26.80 vs 27.38 ms/layer (total 42.94 vs 43.25 ms/layer).
+     - Regression (TL_PRELOAD=1 via tlrun, per file, 19:23:52-19:33:17, start load
+       9.85): cpu 9 files 88 passed, llvm 5 files 18 passed (14 files 106).
+     - Install: libdense.so <- w143 b443c6cce64eb28f4622d1a34689acf5 (backup
+       .pre-w143.so = w142 7f3f025ebf51ef39ddc1f19882763de3); libime2bridge.so
+       (w137 ef060200...) and libds7b.so (w137 9d3b90f2...) untouched.
+     - Next: (a) pin/stop the spert host spin thread sharing X100 worker cores
+       inside the engine (source of the 0.13 contention and gate flaps; see
+       above); (b) dense small-model selector N-term is noise-level (qwen25
+       N=1536 -0.4 pct) and llama N=2048 x=24 must stay; (c) attention N<=1024 at
+       floor; (d) qwen8 int8 precision / DS-7B blob unchanged.

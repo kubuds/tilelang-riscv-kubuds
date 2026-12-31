@@ -722,7 +722,14 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
         // x=0 vs 8705.9 ms x=12; N=1536 12052.9 vs 11274.3).  At N>1024 x=12
         // stays profitable even with a 1.45x job slowdown (xbusy 170-183 ms/layer
         // vs A100-only ffn 233/294 ms/layer).
-        const int xcap = (hid >= 4096) ? ((g_xcal_mode == 2 && nblk <= 64) ? 0 : 12)
+        // wave 143: slow-state break-even.  Normal-state K3 measurements at
+        // N=1280 (nblk 80): x=12 ffn 185.15 / x=0 ffn 208.53 ms/layer (xbusy
+        // 167.8); at the 1.45x slow job factor x=12 is ~244 ms/layer, so
+        // A100-only wins there.  At N=1536 (nblk 96): x=12 217.21 / x=0 264.15;
+        // 1.45x job ~235 still wins.  With x=0 ffn rising ~3.5 ms/layer per
+        // nblk the crossing is nblk ~89, so the slow fallback boundary moves
+        // from nblk<=64 to nblk<=88 (N<=1408).
+        const int xcap = (hid >= 4096) ? ((g_xcal_mode == 2 && nblk <= 88) ? 0 : 12)
                                        : ((g_xcal_mode == 1) ? 24 : 12);
         // wave 99: X100 host helper (ported from qwen06 waves 95-98). The last
         // x blocks per layer run their complete o_proj+FFN sublayer (and, on
@@ -1625,7 +1632,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                     g_xcal_ok = 0;
                     if (++g_xcal_bad >= 2 && g_xcal_mode != 2) {
                         g_xcal_mode = 2;
-                        fprintf(stderr, "dense_prefill: X100 state slow (ratio %.2f), xcap %d\n", ratio, (hid >= 4096) ? 0 : 12);
+                        fprintf(stderr, "dense_prefill: X100 state slow (ratio %.2f), xcap %d\n", ratio, (hid >= 4096) ? ((nblk <= 88) ? 0 : 12) : 12);
                     }
                 } else {
                     g_xcal_ok = 0; g_xcal_bad = 0;
