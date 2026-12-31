@@ -14,11 +14,18 @@ Two modes, both exercised here:
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
 import numpy as np
 
 from tilelang._torch_compat import TORCH_AVAILABLE, numpy_dtype_of, torch
+
+REPO = Path(__file__).resolve().parents[3]
+SHIM_DIR = REPO / "testing" / "riscv" / "k1" / "torch_shim"
 
 
 class TorchCompatTests(unittest.TestCase):
@@ -69,6 +76,14 @@ class TorchCompatTests(unittest.TestCase):
         with self.assertRaises(ImportError) as ctx:
             numpy_dtype_of("bfloat16")
         self.assertIn("ml_dtypes", str(ctx.exception))
+
+    def test_numpy_test_shim_is_not_mistaken_for_torch(self):
+        """The pytest shim declares itself; kernels must not take the torch path."""
+        env = {**os.environ, "PYTHONPATH": f"{SHIM_DIR}{os.pathsep}{REPO}"}
+        probe = "import tilelang._torch_compat as c; print(c.TORCH_AVAILABLE, type(c.torch).__name__)"
+        proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, env=env, timeout=180)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+        self.assertEqual(proc.stdout.split(), ["False", "_TorchStub"])
 
 
 if __name__ == "__main__":

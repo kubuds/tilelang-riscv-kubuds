@@ -28,7 +28,12 @@ __all__ = ["TORCH_AVAILABLE", "torch"]
 try:  # pragma: no cover - exercised on hosts with and without torch
     import torch as _torch
 
-    TORCH_AVAILABLE = True
+    # ``testing/riscv/k1/torch_shim`` declares itself; it must not be mistaken
+    # for a torch installation, or kernels would take the torch tensor path
+    # against a numpy stand-in.
+    TORCH_AVAILABLE = not getattr(_torch, "__tilelang_test_shim__", False)
+    if not TORCH_AVAILABLE:
+        _torch = None
 except ImportError:  # pragma: no cover - the K1/Bianbu case
     TORCH_AVAILABLE = False
     _torch = None

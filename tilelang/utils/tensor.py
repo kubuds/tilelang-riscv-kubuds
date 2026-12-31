@@ -1,7 +1,7 @@
 """The profiler and convert to torch utils"""
 
 from enum import Enum
-from tilelang._torch_compat import torch  # noqa: F401
+from tilelang._torch_compat import TORCH_AVAILABLE, torch  # noqa: F401
 from tvm import tirx
 import numpy as np
 
@@ -116,6 +116,42 @@ def get_tensor_supply(supply_type: TensorSupplyType = TensorSupplyType.Integer):
             raise NotImplementedError(supply_type)
 
     return get_tensor
+
+
+def _numpy_assert_close(
+    tensor_a,
+    tensor_b,
+    *,
+    rtol: float = 1e-2,
+    atol: float = 1e-3,
+    max_mismatched_ratio: float = 0.001,
+    equal_nan: bool = True,
+):
+    """``torch_assert_close`` for hosts without torch, on numpy arrays.
+
+    Same rule -- a bounded fraction of mismatched elements is tolerated -- but
+    the attribute checks (device/layout/dtype identity) only make sense for
+    torch tensors, so shape is the only structural check made here.
+    """
+    a = np.asarray(tensor_a)
+    b = np.asarray(tensor_b)
+    if a.shape != b.shape:
+        raise AssertionError(f"The values for attribute 'shape' do not match: {a.shape} != {b.shape}.")
+    if a.dtype != b.dtype:
+        common = np.result_type(a.dtype, b.dtype)
+        a, b = a.astype(common), b.astype(common)
+    mismatched = ~np.isclose(a, b, rtol=rtol, atol=atol, equal_nan=equal_nan)
+    num_mismatched = int(mismatched.sum())
+    total = int(a.size)
+    allowed = int(total * max_mismatched_ratio)
+    if num_mismatched > allowed:
+        diff = np.abs(a.astype(np.float64) - b.astype(np.float64))
+        raise AssertionError(
+            f"Too many mismatched elements: {num_mismatched} > {allowed} "
+            f"({max_mismatched_ratio * 100:.2f}% allowed, but get {num_mismatched / max(total, 1) * 100:.2f}%)."
+            f"\nGreatest absolute difference: {float(np.nanmax(diff)) if total else 0.0}"
+        )
+    return True
 
 
 # Adapted from https://github.com/pytorch/pytorch/blob/main/torch/testing/_comparison.py
@@ -240,6 +276,16 @@ def torch_assert_close(
     AssertionError:
         If the ratio of mismatched elements exceeds `max_mismatched_ratio`.
     """
+
+    if not TORCH_AVAILABLE:
+        return _numpy_assert_close(
+            tensor_a,
+            tensor_b,
+            rtol=rtol,
+            atol=atol,
+            max_mismatched_ratio=max_mismatched_ratio,
+            equal_nan=equal_nan,
+        )
 
     _compare_attributes(
         tensor_a, tensor_b, check_device=check_device, check_dtype=check_dtype, check_layout=check_layout, check_stride=check_stride

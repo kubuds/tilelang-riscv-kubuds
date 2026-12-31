@@ -1,11 +1,72 @@
 # cython: language_level=3
 
-from tilelang._torch_compat import torch as torch
+from tilelang._torch_compat import TORCH_AVAILABLE, numpy_dtype_of, torch as torch
 cimport cython
 import ctypes
 from libc.stdint cimport int64_t, uintptr_t
 from libc.stdlib cimport malloc, free
 from tvm import tirx
+import numpy as _np
+
+
+# On a torch-less board (see tilelang/_torch_compat.py) the wrapper has to work
+# with numpy arrays: allocate outputs itself and take their address.  With a
+# real torch installed every branch below is unchanged.
+cdef inline bint _is_torch_tensor(object x):
+    return TORCH_AVAILABLE and isinstance(x, torch.Tensor)
+
+
+cdef inline uintptr_t _data_ptr(object x):
+    if _is_torch_tensor(x):
+        return <uintptr_t> x.data_ptr()
+    return <uintptr_t> x.ctypes.data
+
+
+def _numpy_dtype(dtype_str):
+    try:
+        return numpy_dtype_of(dtype_str)
+    except (ImportError, TypeError):
+        # bfloat16 without ml_dtypes: leave it unmapped so an attempt to
+        # allocate says so instead of picking a wrong width.
+        return None
+
+
+# scalar argument marshalling when the dtype table above (keyed by torch dtypes)
+# has no entry: the numpy dtype of the same parameter decides the ctype.
+_np_dtype_to_ctype = {
+    _np.dtype("float16"): ctypes.c_float,
+    _np.dtype("float32"): ctypes.c_float,
+    _np.dtype("float64"): ctypes.c_double,
+    _np.dtype("int8"): ctypes.c_int8,
+    _np.dtype("int16"): ctypes.c_int16,
+    _np.dtype("int32"): ctypes.c_int32,
+    _np.dtype("int64"): ctypes.c_int64,
+    _np.dtype("uint64"): ctypes.c_uint64,
+    _np.dtype("bool"): ctypes.c_bool,
+}
+
+
+def _build_dtype_to_ctype():
+    """torch dtype -> ctype, skipping dtypes this torch build does not expose."""
+    mapping = {}
+    for name, ctype in (
+        ("float16", ctypes.c_float),
+        ("float32", ctypes.c_float),
+        ("float64", ctypes.c_double),
+        ("int8", ctypes.c_int8),
+        ("int16", ctypes.c_int16),
+        ("int32", ctypes.c_int32),
+        ("int64", ctypes.c_int64),
+        ("uint64", ctypes.c_uint64),
+        ("bool", ctypes.c_bool),
+    ):
+        dt = getattr(torch, name, None)
+        if dt is not None:
+            mapping[dt] = ctype
+    return mapping
+
+
+_TORCH_DTYPE_TO_CTYPE = _build_dtype_to_ctype()
 
 
 cdef class CythonKernelWrapper:
@@ -24,6 +85,7 @@ cdef class CythonKernelWrapper:
         object lib                     # Reference to the compiled library containing the kernel
         # Add new cache attributes
         list param_dtypes              # Cache for parameter dtypes
+        list param_np_dtypes           # Cache for parameter dtypes as numpy dtypes (torch-less hosts)
         list param_shapes              # Cache for parameter shapes as native Python lists
         object get_current_device
         object get_current_stream      # Raw-stream provider injected by the adapter (None = CUDA default)
@@ -36,9 +98,16 @@ cdef class CythonKernelWrapper:
         # Convert TVM types to native Python types during initialization
         # Convert tvm.DataType to torch.dtype for tensor creation
         self.param_dtypes = [param.torch_dtype() for param in params]
+        # numpy counterpart, used when torch is not installed on this host
+        self.param_np_dtypes = [_numpy_dtype(str(param.dtype)) for param in params]
         # Convert TVM shape arrays to native Python lists
         self.param_shapes = []
-        self.get_current_device = get_current_device if get_current_device is not None else torch.cuda.current_device
+        if get_current_device is not None:
+            self.get_current_device = get_current_device
+        elif TORCH_AVAILABLE:
+            self.get_current_device = torch.cuda.current_device
+        else:
+            self.get_current_device = None
         self.get_current_stream = get_current_stream
         for param in params:
             native_shape = []
@@ -233,7 +302,16 @@ cdef class CythonKernelWrapper:
                         f"Cannot create output tensor (name={param_name}) - 0-dimensional tensors are not supported. "
                         f"Expected shape: {shape}"
                     )
-                tensor_list[i] = torch.empty(*shape, dtype=dtype, device=device)
+                if TORCH_AVAILABLE:
+                    tensor_list[i] = torch.empty(*shape, dtype=dtype, device=device)
+                else:
+                    np_dtype = self.param_np_dtypes[i]
+                    if np_dtype is None:
+                        raise ValueError(
+                            f"Cannot allocate output for parameter {self.params[i]} with dtype {dtype} "
+                            "on a host without torch (bfloat16 needs ml_dtypes)"
+                        )
+                    tensor_list[i] = _np.empty(shape, dtype=np_dtype)
                 # TODO(chenggang): remove this check or rewrite by ourselves?
                 '''
                 if isinstance(tensor_list[i], torch.Tensor) and tensor_list[i]._base is not None and not tensor_list[i].is_contiguous():
@@ -245,30 +323,23 @@ cdef class CythonKernelWrapper:
                 '''
 
         # Convert tensor pointers to C void pointers for kernel call
-        cdef dict dtype_to_ctype = {
-            torch.float16: ctypes.c_float,
-            torch.float32: ctypes.c_float,
-            torch.float64: ctypes.c_double,
-            torch.int8: ctypes.c_int8,
-            torch.int16: ctypes.c_int16,
-            torch.int32: ctypes.c_int32,
-            torch.int64: ctypes.c_int64,
-            torch.uint64: ctypes.c_uint64,
-            torch.bool: ctypes.c_bool,
-        }
+        cdef dict dtype_to_ctype = _TORCH_DTYPE_TO_CTYPE
 
         call_args = []
         for i, tensor in enumerate(tensor_list):
-            if isinstance(tensor, torch.Tensor):
-                call_args.append(ctypes.c_void_p(tensor.data_ptr()))
+            if _is_torch_tensor(tensor) or isinstance(tensor, _np.ndarray):
+                call_args.append(ctypes.c_void_p(_data_ptr(tensor)))
             elif isinstance(tensor, (int, float, bool)):
                 if i in self.ptr_map:
                     call_args.append(ctypes.c_void_p(tensor))
                 else:
                     dtype = self.param_dtypes[i]
-                    if dtype not in dtype_to_ctype:
+                    if dtype in dtype_to_ctype:
+                        call_args.append(dtype_to_ctype[dtype](tensor))
+                    elif self.param_np_dtypes[i] in _np_dtype_to_ctype:
+                        call_args.append(_np_dtype_to_ctype[self.param_np_dtypes[i]](tensor))
+                    else:
                         raise ValueError(f"Unsupported tensor dtype: {dtype}")
-                    call_args.append(dtype_to_ctype[dtype](tensor))
             elif tensor is None:
                 call_args.append(ctypes.c_void_p(0))
             else:
