@@ -87,9 +87,6 @@ class RiscvGemm(GemmBase):
         a_cols = A_r.region[-1].extent
         b_cols = B_r.region[-1].extent
         c_cols = C_r.region[-1].extent
-        accum_dtype = self.accum_dtype
-        a_dtype, b_dtype = self.a_dtype, self.b_dtype
-        thread_nums = thread_bounds.extent
         clear_accum = self.clear_accum
 
         if self._blas_enabled(target):
@@ -140,21 +137,24 @@ class RiscvGemm(GemmBase):
 
         @T.prim_func
         def _gemm_scalar() -> None:
-            accum = T.alloc_local((1,), accum_dtype)
-            for c_flat in T.serial(thread_index, M * N, thread_nums):
-                i = c_flat // N
-                j = c_flat % N
-                if clear_accum:
-                    accum[0] = T.cast(0, accum_dtype)
-                else:
-                    accum[0] = T.cast(C_buf[tuple(r.min for r in C_r.region[:-2]) + (c0 + i, c1 + j)], accum_dtype)
-                for k in T.serial(K):
-                    accum[0] += T.cast(
-                        A_buf[tuple(r.min for r in A_r.region[:-2]) + (a0 + i, a1 + k)], accum_dtype
-                    ) * T.cast(
-                        B_buf[tuple(r.min for r in B_r.region[:-2]) + (b0 + k, b1 + j)], accum_dtype
-                    )
-                C_buf[tuple(r.min for r in C_r.region[:-2]) + (c0 + i, c1 + j)] = accum[0]
+            # Same call shape as the RVV path.  The template carries the
+            # OpenMP pragma: an equivalent TIR nest ran on the calling thread
+            # only, so OMP_NUM_THREADS changed nothing (measured on K1: 0.18
+            # GFLOP/s at 1, 2, 4 and 8 threads).
+            T.call_extern(
+                "int32",
+                "tl_riscv_gemm_scalar_f32",
+                M,
+                N,
+                K,
+                T.address_of(A_buf[tuple(r.min for r in A_r.region[:-2]) + (a0, a1)]),
+                a_cols,
+                T.address_of(B_buf[tuple(r.min for r in B_r.region[:-2]) + (b0, b1)]),
+                b_cols,
+                T.address_of(C_buf[tuple(r.min for r in C_r.region[:-2]) + (c0, c1)]),
+                c_cols,
+                0 if clear_accum else 1,
+            )
 
         return _gemm_scalar
 

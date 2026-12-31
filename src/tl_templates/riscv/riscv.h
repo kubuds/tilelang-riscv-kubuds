@@ -147,6 +147,43 @@ static inline void bind_restore(void) {
 }
 
 /* ------------------------------------------------------------------ *
+ * fp32 GEMM, scalar path: C[M,N] = A[M,K] * B[K,N], row-major, explicit
+ * strides.  Used by two callers:
+ *
+ *  * gemm_f32_impl() on an rv64gc translation unit (no V extension), where
+ *    the RVV body below is compiled out;
+ *  * tl_riscv_gemm_scalar_f32(), the lowering T.gemm emits when the target
+ *    has neither rvv nor blas.
+ *
+ * Measured on K1 (512^3, tiles 128^3): 0.18 GFLOP/s and unchanged at
+ * 1/2/4/8 threads before this had the omp pragma -- the TIR loop it replaces
+ * ran on the calling thread only.  beta follows BLAS: 0 overwrites C, 1
+ * accumulates.
+ * ------------------------------------------------------------------ */
+static inline void gemm_f32_scalar_impl(int M, int N, int K, const float *A,
+                                        int lda, const float *B, int ldb,
+                                        float *C, int ldc, int beta) {
+  if (M <= 0 || N <= 0 || K <= 0) {
+    return;
+  }
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+  for (int i = 0; i < M; ++i) {
+    bind_once();
+    const float *a = A + (size_t)i * lda;
+    float *c = C + (size_t)i * ldc;
+    for (int j = 0; j < N; ++j) {
+      float acc = (beta != 0) ? c[j] : 0.0f;
+      for (int k = 0; k < K; ++k) {
+        acc += a[k] * B[(size_t)k * ldb + j];
+      }
+      c[j] = acc;
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ *
  * fp32 GEMM: C[M,N] = A[M,K] * B[K,N], row-major, explicit strides.
  *
  * Two things matter on X100 and both were measured, not guessed:
@@ -163,6 +200,11 @@ static inline void bind_restore(void) {
  *    m1 5.5 GFLOP/s, m2 30.1-31.3 GFLOP/s at 4 threads.  Eight threads collapse
  *    the panel streaming to 5.9 GFLOP/s, so 4 is the thread count to use for
  *    this kernel (the memory-bound GEMV path is the opposite: 7).
+ *
+ * On K1 the same loop is limited by instruction issue rather than by the FMA
+ * unit: 8 flw + 1 vle32 + 8 vfmacc per k step, one vector instruction per
+ * cycle, so the L1-resident loop tops out near 14 GFLOP/s against a measured
+ * 51 GFLOP/s FMA peak.  See docs and bench_gemm_probe*.cpp for the ablations.
  *
  * beta semantics follow BLAS: beta==0 overwrites C (first k tile),
  * beta==1 accumulates (subsequent tiles).
@@ -271,24 +313,7 @@ static inline void gemm_f32_impl(int M, int N, int K, const float *A,
 #else
   /* RV64GC fallback (no V extension): the step-1 baseline and the L-A tier
    * chips (SG2042/Titan) never see the RVV intrinsics above. */
-  const int MR = 8;
-#if defined(_OPENMP)
-#pragma omp parallel for schedule(static)
-#endif
-  for (int i0 = 0; i0 < M; i0 += MR) {
-    const int imax = (i0 + MR <= M) ? (i0 + MR) : M;
-    for (int i = i0; i < imax; ++i) {
-      const float *a = A + (size_t)i * lda;
-      float *c = C + (size_t)i * ldc;
-      for (int j = 0; j < N; ++j) {
-        float acc = (beta != 0) ? c[j] : 0.0f;
-        for (int k = 0; k < K; ++k) {
-          acc += a[k] * B[(size_t)k * ldb + j];
-        }
-        c[j] = acc;
-      }
-    }
-  }
+  gemm_f32_scalar_impl(M, N, K, A, lda, B, ldb, C, ldc, beta);
 #endif
 }
 
@@ -305,6 +330,18 @@ static inline int32_t tl_riscv_gemm_f32(int32_t M, int32_t N, int32_t K,
                                         int32_t ldb, float *C, int32_t ldc,
                                         int32_t beta) {
   tl::rv::gemm_f32_impl(M, N, K, A, lda, B, ldb, C, ldc, beta);
+  tl::rv::bind_restore();
+  return 0;
+}
+
+/* Same signature, scalar body only.  This is what T.gemm lowers to when the
+ * target has neither rvv nor blas: the shared OpenMP scalar nest above, so
+ * the loop spreads over OMP_NUM_THREADS instead of running on one core. */
+static inline int32_t tl_riscv_gemm_scalar_f32(int32_t M, int32_t N, int32_t K,
+                                               float *A, int32_t lda, float *B,
+                                               int32_t ldb, float *C,
+                                               int32_t ldc, int32_t beta) {
+  tl::rv::gemm_f32_scalar_impl(M, N, K, A, lda, B, ldb, C, ldc, beta);
   tl::rv::bind_restore();
   return 0;
 }
