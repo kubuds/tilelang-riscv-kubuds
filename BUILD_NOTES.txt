@@ -6949,3 +6949,49 @@ variant is the only lever left for the near-tie flips.
      - Next: (a) qwen8 N=1280 xbusy spread (143-187 ms) against this overlap reference;
        (b) llama/qwen25 N=2048 x=20 vs 24 is tied, re-check only if a future model
        actually predicts a >=1 pct gain; (c) qwen8 int8 precision / DS-7B blob unchanged.
+177. wave 147 (2027-01-01): qwen8 N=1280 X100 xbusy spread (w144 143-187 ms) is the two-regime
+     overlap kink driven by run-to-run A100 block-FFN speed, not a selector/gate fault; no
+     engine change.
+     - Method: clean-window K3 runs via w147_guard/tlrun (state TL_PREFILL_X100_STATE=1 forcing
+       normal), installed w144 libdense 36e1bb14, per-rep xbusy/phase logging (w147_scan.py).
+       Board check NORMAL 1.02-1.03 (probe 822-827 GFLOPS) at start and end, temps 42-48 C,
+       cpufreq fixed 2.0/1.8 GHz (boost 0), DRAM read probe stable 15.2-15.5 GB/s (7 threads
+       0-6) / 4.98 GB/s (1 thread), no triton313/flag_gems during runs.
+     - Fit: qwen8 (HID 4096 FF 12288 36L) fixed-x scans N=1024/1280/1536 x=0/4/8/12/16/20/24
+       plus 3 processes N=1280 x=0/4/12/16/24 and x=0/12 repeats (32 anchored points, 8
+       processes).  With A(N) taken per process from its x=0 anchor (ffn0/acost(nb,1)):
+       j0(x)=1.03+8.486x ms/layer, slowdown s=1.717 while the A100 FFN runs (Ta=acost(nb-x,A));
+       j = s*j0 if s*j0<=Ta else j0+Ta*(1-1/s); rms 4.23 ms (2.4 pct).  s is above the w146
+       dense 1.29-1.55 (qwen8's FF 12288 streams more).
+     - A(N=1280) itself varies run to run: x=0 ffn 171.6-225.4 ms/layer (A 17.2-22.5 ms/wave;
+       N=1024/1280/1536 medians 20.5/22.4/24.1) while qkv 28.2-28.4 and attn 8.84-8.95 stay
+       flat +-0.5 pct.  All x>0 stages scale together (~0.84x: fast ffn split o 17.7 norm 1.5
+       gu 103.5 down 50.1 vs slow 21.0 1.9 121.1 59.5), i.e. a uniform block-FFN throughput
+       delta, not one kernel; not clock/temp/IRQ/probe/DRAM-bandwidth, likely the 8-worker
+       block GEMM's L2/DDR state.  (w146 saw the same 15 pct ffn0 spread on llama/qwen4.)
+     - Consequence: at N=1280 x=12 the job sits at the kink (s*j0(12)=176.6 ms, Ta=8.6A+0.2;
+       crossover A=20.5 ms/wave).  Slower A100 FFN (A>=20.5) pins xbusy at ~177; faster
+       (A=18.6) drops it to ~167 (model 170.0 vs measured 166.99).  Twelve clean N=1280 x=12
+       samples span 166.99-188.73 ms (median 178.7); w144's 143.58 sample was not reproduced
+       (its stages were 0.78-0.94x of clean and implied A~16.7, below the clean min 17.2) -
+       treat as a rare fast window.  State gate stays normal (ratio 0.89-1.17 around jpred
+       160.8 vs <=1.20/>=1.35 thresholds) so xcap 12 is unaffected.
+     - qwen8 x=16 re-check: a single-pass scan at N=1536 suggested x=16 -6.6 pct, but the
+       in-process alternating A/B (12,16,16,12, reps 2) shows x=16 4-5 pct SLOWER (min
+       10226/10072 vs 9894/9710 ms; ffn 240.1/239.6 vs 231.5/225.8 ms/layer); the scan gap was
+       board drift between configs.  The w134 model would also pick x=15 at nblk=80 if the cap
+       rose to 16.  Cap 12 stays; no .so or dense_prefill change (libdense 36e1bb14, bridge
+       57dbd2b5, ds7b b89f07fd unchanged).
+     - Contention caveat: one nice-0 busy loop pinned to CPU 3 inflates qwen8 N=1280 x=12
+       xbusy 178 -> 757 ms (4.3x) through the team barriers; clean-window guarding (no
+       triton313/flag_gems, no other CPU 0-7 load) is mandatory for X100 timing.
+     - Regression (TL_PRELOAD=1 via tlrun, per file, 11:39:43-11:46:46, start load 5.17):
+       cpu 9 files 88 passed, llvm 5 files 18 passed (14 files 106).
+     - Harness: /work/mahiru/tl-campaign/work/w147/ (w147_scan.py/sh, w147_ph.py/sh,
+       w147_guard/wrap/state, w147_regress.py, bw_probe); logs in NUC copy
+       ~/work/tilelang-w147/.
+     - Next: (a) block-FFN run-to-run variation: test whether the 8 workers' block phase drift
+       (L2 weight-panel sharing) is the cause (x=0 ffn split is uniform 0.84x); a cheap probe
+       is a block-barrier or block-order variant on a small harness; (b) qwen8 int8 precision
+       / DS-7B blob unchanged; (c) qwen8/high-FF pick A/Bs must be in-process alternating
+       (board FFN drift up to 15 pct within minutes).
