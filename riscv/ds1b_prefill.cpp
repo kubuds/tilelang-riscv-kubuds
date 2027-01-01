@@ -154,6 +154,7 @@ static int g_x100 = -1;            // wave 101: X100 host FFN helper blocks per 
 static int g_x100_capmb = 4600;    // wave 101: int8 weight blob cap in MB (0 = unlimited)
 static int g_x100_qkv = 1;         // wave 111: X100 qkv GEMM+head offload for the same x blocks
 static int g_x100_denied = 0;      // one-shot guard for cap / build refusal
+static int g_xcap = 24;            // wave 151: X100 FFN auto candidate cap (wave 150: 16); TL_PREFILL_XCAP=16 restores
 static int g_overlap = 1;          // wave 127: start the X100 FFN job while attention still runs
 // q workers per KV head: fill the slots, then reduce until nkvg divides.
 static int pick_attn_qs(int workers, int nkvh, int nkvg) {
@@ -225,6 +226,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_OA16")) g_oa16 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_NQ")) g_nq = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_X100")) g_x100 = atoi(e);
+    if (const char * e = getenv("TL_PREFILL_XCAP")) g_xcap = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_CAPMB")) g_x100_capmb = atoi(e);
     if (const char * e = getenv("TL_PREFILL_X100_QKV")) g_x100_qkv = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_OVERLAP")) g_overlap = atoi(e) ? 1 : 0;
@@ -553,8 +555,10 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 // 35.7 at x=16, 44.4 at x=24).  While the job runs the A100
                 // waves slow by 0.12 * job (x8 vs x0: +1.9 ms/layer at
                 // N=1024, +2.6 at N=640) and the attention owrite adds 0.006
-                // ms/layer per offloaded block.  Candidates x <= 16 (measured
-                // up to 16; x100ffn XMAX is 24): nblk 32/40 now pick x=8
+                // ms/layer per offloaded block.  Candidates x <= g_xcap (wave 150: 16;
+                // wave 151 raised to 24: forced-x sweep N=1040..2048 shows x=17..24 wins
+                // 20-97 ms by leaving one fewer A100 wave while the job stays hidden;
+                // TL_PREFILL_XCAP=16 restores the wave-150 picks): nblk 32/40 now pick x=8
                 // (N=512 -7.8 pct, N=640 -9.1 pct), nblk 64/72 pick x=16
                 // (N=1024 -6.3 pct, N=1152 -4..6 pct), nblk 48/56 stay x=8
                 // (x=16 job 32.7 > 6-wave A100 28.8).
@@ -578,7 +582,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 const double base = acost((int)nblk);
                 double best = 1e30;
                 int bx = 0;
-                for (int x = 1; x < nblk && x <= 16; ++x) {
+                for (int x = 1; x < nblk && x <= g_xcap; ++x) {
                     const int nr = (int)nblk - x;
                     if (nr & 7) continue;
                     const double job = X0 + (double)x * XPB;
@@ -592,6 +596,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                 // offload off): A = 4.59 ms/layer per 8-block wave,
                 // tail1/2/4 = 2.40/3.45/3.76, job = 2.82 + 1.84x, contention
                 // 0.14*job (fixed phase overhead 0.79 cancels in comparisons).
+                // Wave 151 also raised this scan's cap to g_xcap (24).
                 // The scan considers every x (tail-free or leaving rem 1/2/4;
                 // rem 3/5/6/7 costs a full wave) and only replaces the
                 // wave-130 pick when the new model predicts >= 0.35 ms/layer
@@ -616,7 +621,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
                     const int x_old = x100x;
                     double best2 = 1e30;
                     int bx2 = 0;
-                    for (int x = 1; x < nblk && x <= 16; ++x) {
+                    for (int x = 1; x < nblk && x <= g_xcap; ++x) {
                         const double w = cost2(x);
                         if (w < best2 - 1e-9) { best2 = w; bx2 = x; }
                     }
