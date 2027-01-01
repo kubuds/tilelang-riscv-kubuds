@@ -184,6 +184,7 @@ static int g_x100 = -1;              // wave 99: X100 host helper blocks per lay
 static int g_x100_qkv = 1;           // wave 99: X100 qkv GEMM offload for the same blocks (qk-norm models)
 static int g_x100_qkvo = 1;          // wave 123: q/k/v-only offload when the FFN stays on the A100
 static int g_x100_a8 = 1;            // wave 114: attention epilogue writes the X100 o_proj A8 blocks (0 disables)
+static int g_ffnsync = 1;            // wave 148: per-block stream sync in the block-mode FFN kernel (phase lock)
 static int g_x100_capmb = 7600;      // wave 99/141: int8 weight blob cap in MB (0 = unlimited)
                                      // wave 141: 4600 -> 7600 unlocks Qwen3-8B (7.06 GB
                                      // blob); all other dense models already fit 4600 MB.
@@ -460,6 +461,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
     if (const char * e = getenv("TL_PREFILL_X100_PB")) x100ffn::set_panel_budget((size_t)atoll(e));
     if (const char * e = getenv("TL_PREFILL_X100_RGO")) x100ffn::set_rgo(atoi(e));
     if (const char * e = getenv("TL_PREFILL_OVERLAP")) g_overlap = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_FFNSYNC")) g_ffnsync = atoi(e) ? 1 : 0;
     if (g_xor_want && ensure_xor(a) != 0 && !g_xor_built) {
         fprintf(stderr, "dense_prefill: pre-XOR weights unavailable, in-kernel XOR kept\n");
         g_xor_want = 0;
@@ -1425,6 +1427,7 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
             for (int i0 = blk ? 16 * (int)wid : (tail ? 16 * itail : 16 * sid); i0 < ilim;
                  i0 += istep) {
                 const int m = std::min(16, n - i0);
+                if (blk && g_ffnsync && (((ilim + 15) / 16) % nw) == 0) ctx->sync();
                 if (oa16) {
                     uint8_t *a16 = pick_a16(ctx, wid, (size_t)(ff / 128) * 2304);
                     const uint8_t *src = oa16 + (size_t)(i0 / 16) * nh * 2304;

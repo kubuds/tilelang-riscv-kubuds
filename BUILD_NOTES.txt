@@ -6995,3 +6995,43 @@ variant is the only lever left for the near-tie flips.
        is a block-barrier or block-order variant on a small harness; (b) qwen8 int8 precision
        / DS-7B blob unchanged; (c) qwen8/high-FF pick A/Bs must be in-process alternating
        (board FFN drift up to 15 pct within minutes).
+178. wave 148 (2027-01-01): dense block-FFN phase collapse found and fixed - per-block
+     stream sync (ctx->sync) in the block-mode FFN kernel; qwen8 N=1280 ffn mean 223.5 ->
+     172.5 ms/layer (-22.8 pct), qwen4/llama N=1024 -7.8/-6.2 pct; bitwise.
+     - Mechanism (instrumented probe libdense.w148probe2.so, md5 e1d33a60, from
+       work/w148/dense_prefill_w148.cpp with per-worker/block timestamps + barrier knobs;
+       clean qwen8 N=1280 x=0 run p0): inside a layer every block costs ~17.3 ms while the 4
+       workers of a cluster stay near phase; worker pid0 of each stream is ~0.9 pct slower
+       (17.5 vs 17.3 ms/block) and the block-start spread grows from ~20 us (block 0) to
+       ~1.5 ms in good layers and 5-15 ms in collapsed layers.  Once spread passes ~1.5-2 ms
+       the layer collapses to a ~1.9x slower state: blocks 33 ms, all stages scale together
+       (fast o/pack 1.78 norm 0.16 gu 10.36 down 5.03 ms vs slow 3.45 0.28 19.6 9.9), and the
+       layer stays slow to its end (L05 17.3 -> 33 ms at block 2).  Layer FFN durations span
+       173.4-314.8 ms (median 196.7 mean 215.7, 12/36 >230); qkv 28.2-29.2 and attn 8.9-9.5
+       stay flat, so only the weight-streaming FFN collapses (8 workers reading the same
+       weight panels: out-of-phase workers lose the shared L2/DRAM path).  Fast blocks <20 ms
+       mean 17.75 (n=1797), slow >28 ms mean 32.74 (n=412), 1.84x.
+     - Fix: in the ffn_kernel block loop, call ctx->sync() at each block start when the block
+       count divides nw (equal iterations; incl. tail_b0 and x100_lim shapes).  New env
+       TL_PREFILL_FFNSYNC=0 disables (default on).  qkv/attention untouched; math unchanged.
+     - Clean in-process alternating A/B (barseq 0,3,3,0, reps 4, probe2, 17:48-17:51, all
+       AB_CLEAN): qwen8 N=1280 bar0 ffn mean 231.1/215.8 (median 233.1/212.0, slow layers
+       20/36, 11/36, max 284/293) vs bar3 172.5/172.6 (median 172.0/172.1, slow 0/36, max
+       179.3/177.6): -22.8 pct ffn; per-layer phase sum 254->210 ms (-17 pct), 36 layers
+       ~-1.8 s.  qwen8 N=1024 bar0 140.1/141.8 (max layer 154.7/209.7) vs 137.4/137.4
+       (max 138.6): -1.9 pct.  qwen4 N=1024 77.8/77.0 (max 120.4/121.7) vs 71.1/71.1
+       (-7.8 pct).  llama N=1024 74.8/75.6 (max 113.3/105.9) vs 70.6/70.6 (-6.2 pct).
+       Within-cluster last-block start spread median: bar0 5.35/4.74 ms (qwen8 N=1280), 0.34-0.50
+       ms (qwen4/llama N=1024), bar3 0.19-0.37 ms everywhere.
+     - Ship: riscv/dense_prefill.cpp +3 lines (g_ffnsync, env parse, ctx->sync); libdense.so
+       <- wave-148 build fe06a2a6f735b4a4761e3bb21dcd2cf0 (old 36e1bb14 kept as
+       libdense.pre-w148.so).  Bitwise: dense_qwen3_cli --prefill --save-logits qwen8 N=123
+       (nblk=8, sync active) old vs new maxabs 0 bit_equal True (prefill 1774.9 -> 1668.9 ms).
+     - Caveat: X100 offload selector constants were fitted with the old collapsed A100 FFN;
+       x>0 auto picks need revalidation/refit after FFNSYNC ships (next wave).
+     - Regression (TL_PRELOAD=1 via tlrun, per file, 17:55:15-18:02:19, start load 2.67): cpu 9 files 88 passed, llvm 5 files 18 passed (14 files 106).
+     - Harness: /work/mahiru/tl-campaign/work/w148/ (dense_prefill_w148.cpp probe, probe2 lib,
+       w148_ab.py/abk.py, w148_ab.sh/ship.sh, seq/regress scripts, logs/dump_*); NUC copy
+       ~/work/tilelang-w148/.  Next: (a) revalidate/refit X100 offload picks with FFNSYNC on;
+       (b) port ctx->sync per block to the 0.6B/DS prefill engines (same 8-worker block FFN);
+       (c) qwen8 int8 precision / DS-7B blob unchanged.
