@@ -7078,3 +7078,40 @@ variant is the only lever left for the near-tie flips.
        w149_run.sh, w149_corr.sh, corr/, logs/, regress.py); NUC copy ~/work/tilelang-w149/.
        Next: (a) dense X100 selector picks still need revalidation with FFNSYNC on (w148 caveat);
        (b) qwen8 int8 precision / DS-7B blob unchanged.
+180. wave 150 (2027-01-01): dense X100 selector revalidated with wave-148 FFNSYNC on - no code change.
+     - Board: w138_state_check NORMAL worst 1.02 (22:53:51-22:53:55, probe 823/761/670/607 GFLOPS).
+       FlagGems w303 target/battery/copy/spacemit suites held the board most of the shift; clean
+       measurement windows were 22:53:55-22:55:03, 23:47:43-23:50:0x and 00:32:47-00:50:14.  Runs were
+       gated by w150_win.py (pgrep quiet check, runs overlapping a triton313 process discarded and
+       retried; 1 retry total).
+     - FFNSYNC flattens the A100 FFN wave cost A.  x=0 ffn/wave (ms) at N=384/512/1024/1280/1536/1792:
+       qwen17 4.66/4.62/4.56/4.56/4.54/4.53 (model 4.651); qwen25 7.73/7.70/7.66/7.64/7.64/7.63 (7.777);
+       qwen4 9.03/9.00/8.97/8.92/8.91/8.90 (9.176; pre-w148 9.71/9.76/10.11 at N=1280/1536/1792, so
+       -8.1/-8.8/-11.7 pct); llama 8.98/8.94/8.88/8.87/8.85/8.84 (9.148; pre-w148 10.53/10.79/11.81, so
+       -15.8/-18.0/-25.2 pct).  The wave-99 formula 0.264+0.1046*Mff is 1.5-3.5 pct above the new numbers.
+     - Forced-x scans under FFNSYNC (same process, reps 2, warm min/med ms, xbusy ms/layer):
+       qwen4 N=1024 x=12 3044.5/3056.0 vs x=8 3103.9/3112.2, x=0 3340.9 (-8.9 pct), x=16 3330.3;
+       qwen4 N=1280 x=16 3751.7/3806.3 vs x=12 3911.5/3918.0; qwen4 N=1536 x=16 4612.0/4615.9 vs
+       x=12 4781.9/4794.3, x=8 4854.3/4856.1; qwen4 N=1792 x=20/23/24 5452.5 vs 5445.9 vs 5451.0 (tie);
+       llama N=1024 x=12 2327.3/2327.4 vs x=8 2353.8, x=0 2527.4 (-8.0 pct), x=16 2655.6;
+       llama N=1280 x=16 2894.4/2983.4 vs x=12 2960.5/2966.3, x=0 3188.0; llama N=1536 x=16
+       3496.5/3510.3 vs x=12 3604.2/3615.6, x=8 3670.4/3672.7; llama N=1792 x=20 4146.9/4149.8 vs
+       x=16 4160.1/4160.2 (tie) vs x=24 4309.7/4338.4 (4-5 pct worse);
+       qwen17 N=1024 x=12 1216.3 vs x=8 1229.7, x=0 1346.8, x=16 1245.1; qwen25 N=1024 x=12 2279.8
+       vs x=8 2317.1, x=0 2510.1; qwen25 N=1280 x=16 2822.4 vs x=0 3156.9.
+     - Small N: qwen4 N=384 x=4 1213.5 vs x=0 1217.1 (0.3 pct), N=512 x=4 1581.9 vs 1622.3 (2.5 pct);
+       llama N=512 x=4 1208.2 vs 1244.2 (2.8 pct), but llama N=384 x=4 945.6 vs x=0 935.9
+       (x=0 better by 1.0 pct - the only common-bin miss); qwen17/qwen25 N=384/512 x=4 win 4.4-5.0 pct.
+     - Candidate A refit A=0.213+0.1034*Mff rejected: it changes 5-12 nblk picks (qwen4 nb112 23->20,
+       llama nb24 4->0, nb32 4->0, nb40 8->7, odd bins in all models).  Measured A/B at qwen4 nb112:
+       x=23 5445.9/5448.4 vs x=20 5452.5/5462.7 (no gain), and the refit would regress llama nb32 where
+       x=4 is measured 2.8 pct faster than x=0.  All other common picks (x=12 at nb64, x=16 at nb80/96,
+       x=20 at nb112) are confirmed best or tied within 0.3 pct.  qkv selector untouched (MM unchanged).
+     - Ship: no engine change; libdense.so remains w148 fe06a2a6, libime2bridge 24db4707 and libds7b
+       1d167d92 unchanged.  Harness /work/mahiru/tl-campaign/work/w150/ (w150_win.py, w150_master.sh,
+       w150_master2.sh, w150_scan.sh, w150_ab.py, win.out, win2.out, w150_regress.py); NUC copy
+       ~/work/tilelang-w150/.
+     - Regression (TL_PRELOAD=1 via tlrun, per file, 00:50:38-00:57:43, start load 8.43): cpu 9 files
+       88 passed, llvm 5 files 18 passed (14 files 106).
+     - Next: (a) llama nblk 24 small-N miss is the only model error left (1.0 pct); a nblk<=24 guard
+       is untested for qwen4 (+0.3 pct) and not shipped; (b) qwen8 int8 precision / DS-7B blob unchanged.
