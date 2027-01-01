@@ -145,6 +145,7 @@ static int g_attn_qbs_used = 1;
 static int g_siluf = 0;            // wave 29: 1 = fused silu + A16 pack in block mode (measured neutral on 1.5B, slower on 7B; default off)
 static int g_silu80 = 1;            // wave 80: fused row-major silu+quant+vpack (block mode, exp2/rec7 arithmetic)
 static int g_ffnfuse = 1;            // wave 82: fused gate+up GEMM -> silu -> A16 pack in TCM (block mode, bitwise)
+static int g_ffnsync = 1;            // wave 149: per-block stream sync in the block-mode FFN kernel (phase lock; ported from dense w148)
 static int g_hfuse = 1;            // wave 51: 1 = single-pass bias+rope+f16 head stage (bitwise)
 static int g_qf16 = 1;             // wave 58: 1 = per-head f16 QKV GEMM direct into head-major homes (block mode)
 static int g_of16 = 1;             // wave 60: 1 = f16 o_proj/down staging (block mode, f16 GEMM epilogue + RVV residual add)
@@ -214,6 +215,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     if (const char * e = getenv("TL_PREFILL_SILUF")) g_siluf = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_SILU80")) g_silu80 = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_FFNFUSE")) g_ffnfuse = atoi(e) ? 1 : 0;
+    if (const char * e = getenv("TL_PREFILL_FFNSYNC")) g_ffnsync = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_ATTN_QBS")) g_attn_qbs = atoi(e);
     if (const char * e = getenv("TL_PREFILL_HFUSE")) g_hfuse = atoi(e) ? 1 : 0;
     if (const char * e = getenv("TL_PREFILL_QF16")) g_qf16 = atoi(e) ? 1 : 0;
@@ -886,6 +888,7 @@ extern "C" int ds1b_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             for (int i0 = blk ? 16 * (int)wid : (tail ? 16 * itail : 16 * sid); i0 < ilim;
                  i0 += istep) {
                 const int m = std::min(16, n - i0);
+                if (blk && g_ffnsync && (((ilim + 15) / 16) % nw) == 0) ctx->sync();
                 if (oa16) {
                     uint8_t *a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
                     const uint8_t *src = oa16 + (size_t)(i0 / 16) * NH * 2304;

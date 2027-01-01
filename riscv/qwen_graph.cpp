@@ -2056,6 +2056,7 @@ static int     g_nq = 1;             // wave 67: fused rmsnorm + A16 pack for pr
 static int     g_silu2 = 1;          // wave 68: exp2 degree-3 + rec7 2NR silu (A16 bytes equal on probe)
 static int     g_silu3 = 1;          // wave 78: silu exp2 v78 path (TL_PREFILL_SILU3=0 falls back to wave 68 exp2)
 static int     g_ffnfuse = 1;       // wave 82: fused gate/up GEMM -> silu -> A16 in TCM (block mode, bitwise)
+static int     g_ffnsync = 0;       // wave 149: per-block stream sync in the block-mode FFN kernel (phase lock; ported from dense w148). 0.6B FFN weights (~5 MB) fit cache and measure no collapse / slight barrier cost; TL_PREFILL_FFNSYNC=1 enables
 static int     g_oa16 = 1;           // wave 53: attention epilogue writes A16 for o_proj (bitwise)
 static int     g_x100 = -1;          // wave 95: X100 host FFN helper blocks per layer (0 off by env, <0 auto)
 static int     g_x100_pick_f = 0;     // wave 107: last selected FFN/qkv block counts
@@ -2184,6 +2185,9 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
     }
     if (const char * e = getenv("TL_PREFILL_OVERLAP")) {
         g_overlap = atoi(e) ? 1 : 0;
+    }
+    if (const char * e = getenv("TL_PREFILL_FFNSYNC")) {
+        g_ffnsync = atoi(e) ? 1 : 0;
     }
     // wave 105: expose the wave-102 X100 GEMM panel budget / row-group-outer
     // knobs to this engine too (dense already had them); default auto.
@@ -2909,6 +2913,7 @@ extern "C" int qwen_prefill_fwd(void * const * ptrs, float * xb, int n, int maxT
             for (int i0 = blk ? 16 * (int)wid : (tail ? 16 * itail : 16 * sid); i0 < ilim;
                  i0 += istep) {
                 const int m = std::min(16, n - i0);
+                if (blk && g_ffnsync && (((ilim + 15) / 16) % nw) == 0) ctx->sync();
                 if (oa16) {
                     uint8_t *a16 = pick_a16(ctx, wid, (size_t)(FF / 128) * 2304);
                     const uint8_t *src = oa16 + (size_t)(i0 / 16) * NH * 2304;

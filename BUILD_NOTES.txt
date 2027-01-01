@@ -7035,3 +7035,46 @@ variant is the only lever left for the near-tie flips.
        ~/work/tilelang-w148/.  Next: (a) revalidate/refit X100 offload picks with FFNSYNC on;
        (b) port ctx->sync per block to the 0.6B/DS prefill engines (same 8-worker block FFN);
        (c) qwen8 int8 precision / DS-7B blob unchanged.
+179. wave 149 (2027-01-01): wave-148 per-block stream sync (TL_PREFILL_FFNSYNC) ported to the
+     qwen06 / ds1b / ds7b prefill engines.  Measured: no collapse in qwen06 (FF weights ~5 MB
+     fit cache; default off), ds1b/ds7b collapse only at large block counts, sync default on:
+     ds7b total N=1280/1536/2048 -1.2/-2.4/-3.7 pct (ffn -1.4/-2.7/-4.1 pct), N<=1024 0.0 pct;
+     ds1b N=1536/2048 -2.1/-2.0 pct (ffn -1.9/-2.6 pct), N<=1024 neutral.  Bitwise equal (old
+     installed vs new default logits maxabs 0 at N=128/1024; knob 0 vs 1 maxabs 0 at N=128..2048).
+     - Change (riscv/qwen_graph.cpp, riscv/ds1b_prefill.cpp, riscv/ds7b_prefill.cpp): same 3-line
+       form as dense w148 - g_ffnsync + TL_PREFILL_FFNSYNC parse + ctx->sync() at the top of the
+       block-mode ffn_kernel block loop when ((ilim+15)/16) % nw == 0.  Defaults: 1 in ds1b/ds7b,
+       0 in qwen_graph (0.6B: no benefit, +0.2-0.3 pct barrier cost at N=512; knob enables).
+     - In-process alternating A/B (w149_ab.py, seq 0,1,1,0, reps 4-8, all RUN_CLEAN, board NORMAL
+       worst 1.01 at 18:38 and 19:05, load 2.4-7.8), warm min/mean ms, arm0 = TL_PREFILL_FFNSYNC=0,
+       arm1 = 1.  ds7b (libds7b.w149.so 1d167d92): N=512 2795.3/2797.6 vs 2796.2/2796.5 (ffn 2537.9
+       vs 2538.1), N=1024 5643.4/5652.5 vs 5641.6/5648.5 (ffn 5067.7/5075.9 vs 5063.7/5072.4) = 0.0
+       pct; N=1280 7219.7/7133.7 vs 7086.9/7088.8 (ffn 6464.1/6381.8 vs 6335.8/6336.0) = -1.2 pct;
+       N=1536 4 reps each: total mean 8755.9 vs 8542.8 (-2.4 pct), ffn 7810.8 vs 7602.2 (-2.7 pct);
+       N=2048 4 reps each: total 11940.3 vs 11498.1 (-3.7 pct), ffn 10561.1 vs 10126.6 (-4.1 pct);
+       N=2048 stage split arm0->arm1 ms/layer gate+up 230.24/229.07 -> 221.59/221.54, down
+       116.56/116.03 -> 112.14/112.14, o_proj 23.33/23.13 -> 22.63/22.68, res+norm+quant 3.6 -> 3.7.
+     - ds1b (libime2bridge.w149.so 24db4707; ds1b code identical to first build 5dddfafc):
+       N=512 mixed/neutral; N=1024 8+8 reps arm0 ffn mean 934.8 vs arm1 mean 931.8
+       (one arm1 rep 952.9 outlier) = neutral; N=1536 total 1745.4/1733.6 vs 1701.6/1703.4 (-2.1
+       pct, ffn 1464.3/1450.0 vs 1429.8/1429.4 -1.9 pct, xbusy/l 36.37/36.29 vs 33.77/34.34); N=2048
+       total 2428.8/2416.7 vs 2368.3/2379.0 (-2.0 pct, ffn 2011.7/1998.9 vs 1953.7/1953.7 -2.6 pct,
+       xbusy/l 37.41/36.04 vs 33.50/33.67).  Sync also cuts the overlapped X100 FFN job ~7 pct at
+       N>=1536 (phase-locked A100 weight bursts contend less with the X100 team).
+     - qwen06 (bridge 24db4707): default N=256/512/1024/1536/2048 equal within noise (clean N=512
+       arm0 ffn 125.8-126.7 vs arm1 126.7-126.9, +0.3 pct); x=0 N=512 246.6/247.0 vs 247.4/248.0,
+       N=1024 525.3/522.9 vs 524.2/524.4, no collapse at any N.  Default 0 in qwen_graph.cpp.
+     - Correctness: old installed vs new default logits maxabs 0 bit_equal True at N=128 and N=1024
+       for qwen06/ds1b/ds7b (w149_corr.sh, bench/*_prefill_cli.py --save-logits); knob 0 vs 1
+       maxabs 0 in-process at N=128/256/512/1024/1536/2048.  Synthetic scheduling-only change.
+     - Ship: libime2bridge.so <- w149 24db4707148a380710bfcc4f053169d5 (backup libime2bridge.pre-w149.so
+       = w144 57dbd2b575e581640de74321e51fc259); libds7b.so <- w149 1d167d92e97f1d5de882742ccca7d882
+       (backup libds7b.pre-w149.so = w144 b89f07fdffdb081e9005d38af77c81ef); libdense.so unchanged
+       fe06a2a6 (w148).  Smoke installed: qwen06 N=128 63.7 ms, N=1024 785.1 ms first-call (qkv
+       X100 int8 build in phase; ffn 262.7), ds1b N=1024 ffn 924.2 ms, ds7b N=128 ffn 647.6 ms.
+     - Regression (TL_PRELOAD=1 via tlrun, per file, 18:57:04-19:04:07, start load 4.78): cpu 9
+       files 88 passed, llvm 5 files 18 passed (14 files 106).
+     - Harness: /work/mahiru/tl-campaign/work/w149/ (patch149.py, build_w149.sh, w149_ab.py,
+       w149_run.sh, w149_corr.sh, corr/, logs/, regress.py); NUC copy ~/work/tilelang-w149/.
+       Next: (a) dense X100 selector picks still need revalidation with FFNSYNC on (w148 caveat);
+       (b) qwen8 int8 precision / DS-7B blob unchanged.
