@@ -7156,3 +7156,38 @@ variant is the only lever left for the near-tie flips.
      - Next: (a) nblk 88 (N=1408) x=20 measures 0.7 ms/layer faster but model predicts 0.33 < 0.35
        threshold so pick stays 16; threshold lowered only with more bins; (b) qkvx cap stays 16;
        (c) ds7b X100 model (x<=8, default off, 6.6 GB blob) and qwen8 int8 knob unchanged.
+182. wave 152 (2027-01-02): Qwen3-8B prefill X100 FFN pick refit after wave 144/148 (job 9.90 + 11.06x),
+     fixes over-offload at odd/small nblk; N=240..1024 -7.4..-15.0 pct, wave-aligned picks unchanged.
+     - Board: bench/w138_state_check NORMAL (07:51, worst ratio 1.02; qwen17/qwen25/qwen4/llama gate
+       817.7/763.2/661.2/616.7 GFLOPS); all timing via w152 guard/wrap (w150_win quiet gate per run,
+       tlrun TL_FORCE=1); loads 2.99-15.05 during runs (own spert/X100 load only, no triton313/flag_gems).
+     - Mechanism: the qwen8 (hid>=4096) pick still used the wave-134 llama constants (4.04 + 10.04x
+       ms/layer), calibrated before wave 144 MainCpuPin and wave 148 FFNSYNC.  Measured xbusy/layer at
+       N=1024 (clean forced-x scan, qkv off) is x=4/8/12 = 54.1/99.8/142.6 ms -> fit 9.90 + 11.06x
+       (0.06593*Mff).  The old fit underpriced the job by 10-18 ms/layer, so the wave-128 tail-leaving
+       scan over-offloaded: old picks x=12 at nblk 60/61/64 (xbusy 134-142 vs 6-wave A100 ~117 ms/layer)
+       and large x on odd bins.  Change (riscv/dense_prefill.cpp): hid>=4096 branch XFn=9.90,
+       XPcn=0.06593*Mff in the wave-134 refit; gate prediction (20.0, 0.0620*Mff) and qkv picker unchanged.
+     - Forced-x 2-arm scan (installed w148 lib fe06a2a6, TL_PREFILL_X100_STATE=1 TL_PREFILL_X100_QKV=0,
+       quiet-gated, 2 reps, 22 changed nblk bins N=160..1024): calibrated pick faster at every changed
+       bin, e.g. nblk 15 (N=240) 3->0 1772->1515 ms (-14.5 pct), 25 (400) 5->1 -11.3 pct, 35 (560) 7->3
+       -9.7 pct, 45 (720) 9->5 -10.2 pct, 60 (960) 12->8 -8.1 pct, 64 (1024) 12->8 -7.6 pct.  Stable
+       bins unchanged: nblk 32/48/68/72/80/88/96/104..128 (picks 4/8/12).
+     - Independent-process A/B (w152_win.py auto, o1 n1 n2 o2; warm min/mean ms; 2 reps per process):
+       N=128 755.3/756.2 vs 759.4/760.2 (+0.5 pct, same pick 0, alignment/drift); N=240 1765.7 vs
+       1501.2 (-15.0 pct; pick 3->0); N=400 2626.2 vs 2335.4 (-11.1 pct; 5->1); N=560 3497.5 vs
+       3118.8 (-10.8 pct; 7->3); N=720 4375.2 vs 3933.1 (-10.1 pct; 9->5); N=960 5658.5 vs 5218.3
+       (-7.8 pct; 12->8); N=1024 5972.3 vs 5530.4 (-7.4 pct; 12->8); N=1280 6961.7 vs 6974.6 (+0.2 pct,
+       same pick 12); N=1536 8459.0 vs 8467.9 (+0.1 pct, same pick 12).
+     - Correctness (w152_ab.py auto, logits npy + greedy 16 ids, old fe06a2a6 vs new 02666689):
+       N=128/512/1280/1536 bitwise maxabs 0 (unchanged picks); N=240/960/1024 maxabs 0.71/0.67/0.63
+       (int8 class) and greedy 16 ids identical at all seven lengths (128/240/512/960/1024/1280/1536).
+     - Install: libdense.so <- w152 026666893485ec82a0fcb4765bf1d742 (backup libdense.pre-w152.so =
+       w148 fe06a2a6f735b4a4761e3bb21dcd2cf0); libime2bridge 363e99c5 (w151), libds7b 1d167d92 (w149)
+       unchanged.  Smoke (installed): qwen8 N=240 1524 ms pick 0, N=1024 5520 ms pick 8; qwen17 N=1024
+       1199.7 ms pick 12/14 ids0 315 unchanged.
+     - Regression (TL_PRELOAD=1 via tlrun, per file, 07:52:58-08:00:02, start load 5.24): cpu 9 files
+       88 passed, llvm 5 files 18 passed (14 files 106).
+     - Next: (a) qwen8 qkv pick on odd bins (separate w129 model) revalidate; (b) dense llama nblk 24
+       small-N miss 1.0 pct unchanged; (c) ds1b nblk 88 threshold / qkvx cap 16 unchanged; ds7b X100
+       default off; qwen8 int8 precision boundary unchanged.

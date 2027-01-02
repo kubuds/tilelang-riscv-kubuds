@@ -872,14 +872,22 @@ extern "C" int dense_prefill_fwd(void * st_main, void * const * ptrs, float * xb
                 //   Qwen3-4B     3.31 + 5.073x (was 5.02 + 4.447x)
                 //   Llama-3.2-3B 4.04 + 5.081x (was 4.61 + 5.333x)
                 // Per-block rates 0.05017 / 0.05740 / 0.05954 / 0.05985 ms/M.
+                // wave 152: Qwen3-8B (hid>=4096) X100 FFN job refit after wave 144/148.
+                // Measured xbusy/layer (K3 clean window, N=1024): x=4/8/12 =
+                // 54.1/99.8/142.6 ms -> 9.90 + 11.06x (0.06593*Mff).  The wave-134
+                // else constants (4.04+10.04x) underpredicted by 10-18 ms/layer and
+                // made the tail-leaving scan over-offload odd bins (nblk 15 3->0,
+                // 35 7->3, 45 9->5, 60 12->8, 64 12->8 measured -6.4..-14.5 pct;
+                // wave-aligned picks 32/48/68..128 unchanged).
                 double XFn = XF, XPcn = XPc;
                 if (hid <= 2048 && ff >= 10240) { XFn = 0.00; XPcn = 0.05740 * Mff; }
                 else if (hid <= 2048) { XFn = 1.69; XPcn = 0.05017 * Mff; }
                 else if (hid <= 2560) { XFn = 3.31; XPcn = 0.05954 * Mff; }
+                else if (hid >= 4096) { XFn = 9.90; XPcn = 0.06593 * Mff; }
                 else { XFn = 4.04; XPcn = 0.05985 * Mff; }
                 g_xcal_xfn = XFn; g_xcal_xpcn = XPcn; g_xcal_xpt = XPt;
                 // wave 141: the state gate only classifies the board state; keep the
-                // w134 constants for the qwen8 pick, but give the gate a calibrated
+                // wave-152 pick constants for qwen8, and give the gate a calibrated
                 // prediction for hid>=4096 (XFn 20.0, 0.0620*Mff) so the ratio sits
                 // at 0.84-1.04 (normal) instead of the 1.15-1.4 flap that made the
                 // gate toggle normal/slow every two layers on qwen8.
